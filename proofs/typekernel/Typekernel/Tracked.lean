@@ -101,7 +101,7 @@ def closedForm : Term → Bool
     | .refl => true
     | _ => false
   | .node g _ _ => match g with
-    | .app .total | .field _ | .letIn _ .total | .ite | .mat _ | .fix _ | .body _ | .up | .down | .nullable | .boxOf | .resumption | .effect | .eq | .all | .ret _ => false
+    | .app .total | .field _ | .letIn _ .total | .ite | .mat _ | .fix _ | .again _ | .body _ | .up | .the | .down | .nullable | .boxOf | .resumption | .effect | .eq | .all | .ret _ => false
     | _ => true
   | .bind g _ _ => match g with
     | .lam _ | .pi _ | .such => false
@@ -149,6 +149,7 @@ inductive Tracked (M : Module) : Seen → Prop where
       ps.applyType C.ty = some T → ps.argCount ≤ i → fieldAt v (i - ps.argCount) ps.argCount T = some A → EqualIn Γ (field i v) (field i v) A → SameIn Γ A A →
       Tracked M (.term Γ (Term.field i v) A)
   | up {Γ v A B} : Tracked M (.term Γ v A) → Wider Γ A B → SameIn Γ B B → Tracked M (.term Γ (Term.up B v) B)
+  | the {Γ v B} : Tracked M (.term Γ v B) → Tracked M (.type Γ B) → SameIn Γ B B → Tracked M (.term Γ (Term.the B v) B)
   | letIn {Γ π A v u B} : Tracked M (.term Γ (u.inst v) B) → Tracked M (.term Γ (Term.letIn π A v u) B)
   | ite {Γ v P t Q u B} : Tracked M (.type Γ P) → Tracked M (.type Γ Q) → Decides Γ v P Q → Tracked M (.term (plain .erased P :: Γ) t (B.shift 1)) →
       Tracked M (.term (plain .erased Q :: Γ) u (B.shift 1)) → EqualIn Γ (Term.ite v P t Q u) (Term.ite v P t Q u) B → SameIn Γ B B →
@@ -158,11 +159,13 @@ inductive Tracked (M : Module) : Seen → Prop where
         k = ps.argCount ∧ arms.nthCase i = some arm) →
       (∀ (i : Nat) (C : Ctor) (T arm : Term), D.ctors[i]? = some C → ps.applyType C.ty = some T → arms.nthCase i = some arm → Tracked M (.term Γ arm (armFor d i C T v B ps))) →
       EqualIn Γ (Term.mat k v arms) (Term.mat k v arms) B → SameIn Γ B B → Tracked M (.term Γ (Term.mat k v arms) B)
-  /-- `S` is the type of the function as its body sees it. -/
-  | fix {Γ F T S} : Tracked M (.term Γ F (addLast .many S T)) → TotalType T → EqualIn Γ (Term.fix T.pis F) (Term.fix T.pis F) T → SameIn Γ T T →
+  /-- The body gets the function itself as its last argument, which takes one more argument, a proof of the type `Y`. -/
+  | fix {Γ F T Y} : Tracked M (.term Γ F (addLast .many (addLast .erased Y (T.shift T.pis)) T)) → TotalType T → EqualIn Γ (Term.fix T.pis F) (Term.fix T.pis F) T → SameIn Γ T T →
       Tracked M (.term Γ (Term.fix T.pis F) T)
+  | again {Γ F T Y} : Tracked M (.term Γ (Term.fix T.pis F) T) → TotalType T → EqualIn Γ (Term.again T.pis F) (Term.again T.pis F) (addLast .erased Y T) →
+      SameIn Γ (addLast .erased Y T) (addLast .erased Y T) → Tracked M (.term Γ (Term.again T.pis F) (addLast .erased Y T))
   | written {Γ t B} : written t = some B → EqualIn Γ t t B → SameIn Γ B B → Tracked M (.term Γ t B)
-  | other {Γ t A} : closedForm t = true → EqualIn Γ t t A → Tracked M (.term Γ t A)
+  | other {Γ t A} : closedForm t = true → EqualIn Γ t t A → SameIn Γ A A → Tracked M (.term Γ t A)
   -- Types
   | function {Γ T e s} : Tracked M (.tele Γ T) → T.ending = some e → EqualIn Γ T T (Term.sort s) → Tracked M (.term Γ T (Term.sort s))
   | nullable {Γ A r s} : Tracked M (.type Γ A) → EqualIn Γ (node .nullable A r) (node .nullable A r) (Term.sort s) → Tracked M (.term Γ (node .nullable A r) (Term.sort s))
@@ -200,11 +203,15 @@ theorem Tracked.equal (h : Tracked M (.term Γ t A)) : EqualIn Γ t t A := by
     intro σ τ _
     obtain ⟨P, hP, h⟩ := h
     exact ⟨P, by rwa [closed], by rwa [closed], h⟩
-  | fn _ _ h _ | app _ _ _ _ h _ | field _ _ _ _ _ _ _ h _ | written _ h _ | other _ h | ite _ _ _ _ _ h _ | mat _ _ _ _ _ h _ | fix _ _ h _ | function _ _ h | nullable _ h | boxOf _ h | resumption _ _ h | effect _ _ h | eq _ _ _ h | such _ _ h =>
+  | fn _ _ h _ | app _ _ _ _ h _ | field _ _ _ _ _ _ _ h _ | written _ h _ | other _ h _ | ite _ _ _ _ _ h _ | mat _ _ _ _ _ h _ | fix _ _ h _ | again _ _ h _ | function _ _ h | nullable _ h | boxOf _ h | resumption _ _ h | effect _ _ h | eq _ _ _ h | such _ _ h =>
     cases hj; exact h
   | @letIn _ π T v u _ _ ih =>
     cases hj
     have step : Equal Γ (u.inst v) (Term.letIn π T v u) := .symm .letIn
+    exact ((ih rfl).equal step).equalLeft step
+  | @the _ v B _ _ _ ih _ =>
+    cases hj
+    have step : Equal Γ v (Term.the B v) := .symm .the
     exact ((ih rfl).equal step).equalLeft step
   | up _ wide s ih =>
     cases hj
@@ -212,6 +219,19 @@ theorem Tracked.equal (h : Tracked M (.term Γ t A)) : EqualIn Γ t t A := by
     obtain ⟨P, h1, _, h3⟩ := ih rfl σ τ f
     obtain ⟨Q, h4, h5⟩ := (s σ τ f).means
     exact ⟨Q, h4, h5, h4.good.join (wide σ τ f P Q h1 h4 _ _ h3) (Join.one (.up (.refl _))).symm (Join.one (.up (.refl _))).symm⟩
+  | _ => cases hj
+
+/-- The type of a tracked term is the same as itself. -/
+theorem Tracked.sameType (h : Tracked M (.term Γ t A)) : SameIn Γ A A := by
+  generalize hj : Seen.term Γ t A = j at h
+  induction h generalizing t A with
+  | conv _ s => cases hj; exact s.right
+  | var hi => cases hj; exact fun σ τ f => f.same _ _ hi
+  | atom _ closed _ same => cases hj; intro σ τ _; rw [closed, closed]; exact same
+  | fn _ _ _ s | app _ _ _ _ _ s | field _ _ _ _ _ _ _ _ s | up _ _ s | the _ _ s | ite _ _ _ _ _ _ s | mat _ _ _ _ _ _ s | fix _ _ _ s | again _ _ _ s | written _ _ s | other _ _ s =>
+    cases hj; exact s
+  | letIn _ ih => cases hj; exact ih rfl
+  | function | nullable | boxOf | resumption | effect | eq | such => cases hj; exact fun _ _ _ => Same.sort _
   | _ => cases hj
 
 /-! ### Changing the variables -/
@@ -313,6 +333,26 @@ theorem pis_subst_total {T : Term} (h : TotalType T) : ∀ θ, (T.subst θ).pis 
   | all => exact fun _ => ⟨rfl, .all⟩
   | pi _ ih => exact fun _ => ⟨congrArg (· + 1) (ih _).1, .pi (ih _).2⟩
 
+/-- Goes below `n` binders. -/
+def liftMany : Nat → (Nat → Term) → Nat → Term
+  | 0, θ => θ
+  | n + 1, θ => liftMany n (liftSubst θ)
+
+theorem addLast_lift {T : Term} (h : TotalType T) (π : Count) : ∀ (S : Term) (θ : Nat → Term),
+    (addLast π S T).subst θ = addLast π (S.subst (liftMany T.pis θ)) (T.subst θ) := by
+  induction h with
+  | ret | all => intro S θ; simp only [addLast, Term.subst, shift_subst, Term.pis, liftMany]
+  | pi _ ih => intro S θ; simp only [addLast, Term.subst, ih, Term.pis, liftMany]
+
+theorem liftMany_shift (t : Term) : ∀ (n : Nat) (θ : Nat → Term), (t.shift n).subst (liftMany n θ) = (t.subst θ).shift n := by
+  intro n
+  induction n generalizing t with
+  | zero => intro θ; rw [shift_zero, shift_zero]; rfl
+  | succ n ih =>
+    intro θ
+    have split (t : Term) : t.shift (n + 1) = (t.shift 1).shift n := by simp only [shift, rename_rename]; congr; funext i; omega
+    rw [split, split, show liftMany (n + 1) θ = liftMany n (liftSubst θ) from rfl, ih, shift_subst]
+
 theorem addLast_subst {T : Term} (h : TotalType T) (π : Count) : ∀ (S : Term) (θ : Nat → Term), ∃ S', (addLast π S T).subst θ = addLast π S' (T.subst θ) := by
   induction h with
   | ret =>
@@ -346,6 +386,7 @@ theorem Tracked.moved {K : Ctx → (Nat → Term) → Ctx → Prop} (lift : ∀ 
     refine .field (ih Γ θ k) hD hC closed applied.1 (applied.2 ▸ le) ?_ (h.move (ok k).suits) (s.move (ok k).suits)
     rw [applied.2]
     exact fieldAt_subst θ hA
+  | the _ _ s ih ihB => exact fun Γ θ k => .the (ih Γ θ k) (ihB Γ θ k) (s.move (ok k).suits)
   | up _ wide s ih => exact fun Γ θ k => .up (ih Γ θ k) (fun σ τ f => by rw [subst_subst, subst_subst]; exact wide _ _ ((ok k).suits σ τ f)) (s.move (ok k).suits)
   | @letIn Γ' π A v u B _ ih =>
     intro Γ θ k
@@ -375,20 +416,37 @@ theorem Tracked.moved {K : Ctx → (Nat → Term) → Ctx → Prop} (lift : ∀ 
       have := iharms i C T arm hC hT harm Γ θ k
       rw [armType_subst ht _ _ _ _ _ _ hps] at this
       exact this
-  | fix _ total h s ih =>
+  | @fix _ F T Y _ total h s ih =>
     intro Γ θ k
     have := ih Γ θ k
-    obtain ⟨S', e⟩ := addLast_subst total .many _ θ
-    rw [e] at this
+    rw [addLast_lift total] at this
+    have shifted : TotalType (T.shift T.pis) := total.rename _
+    obtain ⟨Y', y⟩ := addLast_subst shifted .erased Y (liftMany T.pis θ)
+    rw [y, liftMany_shift] at this
     have h := h.move (ok k).suits
     have form := (pis_subst_total total θ).1
     show Tracked M (.term Γ (Term.fix _ (_ : Term)) _)
     rw [← form]
+    rw [← form] at this
     refine .fix this (pis_subst_total total θ).2 ?_ (s.move (ok k).suits)
     rw [form]
     exact h
+  | again _ total h s ih =>
+    intro Γ θ k
+    have this := ih Γ θ k
+    have h := h.move (ok k).suits
+    have s := s.move (ok k).suits
+    obtain ⟨Y', y⟩ := addLast_subst total .erased _ θ
+    rw [y] at h s
+    have form := (pis_subst_total total θ).1
+    show Tracked M (.term Γ (Term.again _ (_ : Term)) _)
+    rw [y]
+    change Tracked M (.term Γ (Term.fix _ _) _) at this
+    change EqualIn Γ (Term.again _ _) (Term.again _ _) _ at h
+    rw [← form] at this h ⊢
+    exact .again this (pis_subst_total total θ).2 h s
   | written hw h s => exact fun Γ θ k => .written (written_subst θ hw) (h.move (ok k).suits) (s.move (ok k).suits)
-  | other hc h => exact fun Γ θ k => .other (closedForm_subst θ hc) (h.move (ok k).suits)
+  | other hc h s => exact fun Γ θ k => .other (closedForm_subst θ hc) (h.move (ok k).suits) (s.move (ok k).suits)
   | function _ hb h ih => exact fun Γ θ k => .function (ih Γ θ k) (ending_subst hb) (h.move (ok k).suits)
   | nullable _ h ih => exact fun Γ θ k => .nullable (ih Γ θ k) (h.move (ok k).suits)
   | boxOf _ h ih => exact fun Γ θ k => .boxOf (ih Γ θ k) (h.move (ok k).suits)

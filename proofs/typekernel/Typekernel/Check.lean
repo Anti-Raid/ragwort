@@ -91,6 +91,7 @@ macro_rules
     | (apply app_checked; types; types; types; done)
     | (apply field_checked; types; rfl; rfl; rfl; (repeat first | exact .here | apply Typekernel.FieldType.later); rfl; types; done)
     | (apply ite_checked; types; types; types; types; done)
+    | (apply Ok.the; types; types; done)
     | (apply Ok.up; types; types; types; done)
     | exact Ok.subSuch
     | fail "not a type that these rules can check")

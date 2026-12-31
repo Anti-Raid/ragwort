@@ -130,6 +130,7 @@ inductive Par : Term → Term → Prop where
   | field {i d c cells as a a'} : as.nthArg i = some a → cells[i]? = some false → Par a a' →
       Par (Term.field i (app (Term.atom (.ctor d c cells)) as)) a'
   | up {B t t'} : Par t t' → Par (Term.up B t) t'
+  | the {B t t'} : Par t t' → Par (Term.the B t) t'
   | down {B x x' q} : Par x x' → Par (Term.down B x q) x'
   | proof {q q' r r'} : Par (Term.node .proof q r) (Term.node .proof q' r')
 
@@ -196,6 +197,7 @@ theorem subst_of {S : (Nat → Term) → (Nat → Term) → Prop} (lift : ∀ {�
     exact .caseOf (args.subst _) (nthCase_subst _ case) (iharm s) (ihas s)
   | field arg cell _ ih => intro σ τ s; exact .field (nthArg_subst _ arg) cell (ih s)
   | up _ ih => intro σ τ s; exact .up (ih s)
+  | the _ ih => intro σ τ s; exact .the (ih s)
   | down _ ih => intro σ τ s; exact .down (ih s)
   | proof => intros; exact .proof
 
@@ -224,7 +226,7 @@ theorem inst {t t' a a' : Term} (ht : Par t t') (ha : Par a a') : Par (t.inst a)
 
 /-- The forms that never take a step themselves, only in their parts. -/
 def Fixed : Tag → Bool
-  | .app _ | .letIn _ _ | .ite | .mat _ | .field _ | .up | .down | .proof => false
+  | .app _ | .letIn _ _ | .ite | .mat _ | .field _ | .up | .the | .down | .proof => false
   | _ => true
 
 theorem node_inv {g : Tag} {a b c : Term} (hg : Fixed g = true) (h : Par (Term.node g a b) c) :
@@ -550,6 +552,11 @@ theorem up_inv {B t y : Term} (h : Par (Term.up B t) y) : ∃ t', Par t t' ∧ �
   | node _ ht => exact ⟨_, ht, .up⟩
   | up ht => exact ⟨_, ht, fun h => h⟩
 
+theorem the_inv {B t y : Term} (h : Par (Term.the B t) y) : ∃ t', Par t t' ∧ ∀ {t3}, Par t' t3 → Par y t3 := by
+  cases h with
+  | node _ ht => exact ⟨_, ht, .the⟩
+  | the ht => exact ⟨_, ht, fun h => h⟩
+
 theorem down_inv {B x q y : Term} (h : Par (Term.down B x q) y) : ∃ x', Par x x' ∧ ∀ {x3}, Par x' x3 → Par y x3 := by
   cases h with
   | node _ he =>
@@ -638,6 +645,11 @@ theorem diamond (a : Term) : Meets a := by
       | up ht =>
         left
         obtain ⟨t2, ht2, finish⟩ := up_inv hy
+        obtain ⟨t3, h1, h2⟩ := ihb _ _ ht ht2
+        exact ⟨_, h1, finish h2⟩
+      | the ht =>
+        left
+        obtain ⟨t2, ht2, finish⟩ := the_inv hy
         obtain ⟨t3, h1, h2⟩ := ihb _ _ ht ht2
         exact ⟨_, h1, finish h2⟩
       | down hx =>
@@ -848,6 +860,7 @@ theorem Equal.join {Γ : Ctx} {a b : Term} (h : Equal Γ a b) :
   | caseOf args case => intros; exact step (.caseOf args case (.refl _) (.refl _))
   | field arg cell => intros; exact step (.field arg cell (.refl _))
   | up => intros; exact step (.up (.refl _))
+  | the => intros; exact step (.the (.refl _))
   | down => intros; exact step (.down (.refl _))
   | proof => intros; exact step .proof
 

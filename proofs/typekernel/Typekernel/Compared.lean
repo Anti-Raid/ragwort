@@ -122,6 +122,84 @@ theorem evalField_equal (i : Nat) (v : Term) : Equal Γ (field i v) (evalField e
   · exact .refl
 end
 
+theorem nthArg_inside {a : Term} : ∀ {as : Term} {i : Nat}, as.nthArg i = some a → i < as.argCount := by
+  intro as
+  induction as with
+  | node g x rest _ ih =>
+    intro i h
+    unfold nthArg at h
+    split at h
+    · rename_i e; cases e; exact Nat.succ_pos _
+    · rename_i e; cases e; exact Nat.succ_lt_succ (ih h)
+    · cases h
+  | _ => intro i h; unfold nthArg at h; split at h <;> first | (rename_i e; cases e; done) | cases h
+
+theorem bare_equal {Γ : Ctx} (t : Term) : Equal Γ t (bare t) := by
+  unfold bare
+  split
+  · exact .the
+  · exact .refl
+
+section
+variable {Γ : Ctx} {e : Term → Term} (he : ∀ t, Equal Γ t (e t))
+include he
+
+theorem stepCall_equal (f as : Term) : Equal Γ (app f as) (stepCall e f as) := by
+  have start := bare_equal (Γ := Γ) f
+  unfold stepCall
+  split
+  · rename_i h
+    rw [h] at start
+    split
+    · rename_i c
+      simp only [Bool.and_eq_true] at c
+      simp only
+      split
+      · exact .refl
+      · exact .trans (.node start .refl) (.trans (.fix (isArgs_iff c.1)) (he _))
+    · exact .refl
+  · rename_i h
+    rw [h] at start
+    split
+    · rename_i c
+      simp only [Bool.and_eq_true] at c
+      exact .trans (.node start .refl) (.trans (.again (isArgs_iff c.1)) (he _))
+    · exact .refl
+  · exact .refl
+
+theorem stepCase_equal {k : Nat} {v v' arms : Term} (hv : Equal Γ v v') : Equal Γ (mat k v arms) (stepCase e k v' arms (mat k v arms)) := by
+  unfold stepCase
+  split
+  · split
+    · rename_i h
+      split
+      · rename_i c
+        simp only [Bool.and_eq_true] at c
+        exact .trans (.node hv .refl) (.trans (.caseOf (isArgs_iff c.1) h) (he _))
+      · exact .refl
+    · exact .refl
+  · exact .refl
+
+theorem stepField_equal {i : Nat} {v v' : Term} (hv : Equal Γ v v') : Equal Γ (field i v) (stepField e i v' (field i v)) := by
+  unfold stepField
+  split
+  · rename_i cells as
+    split
+    · rename_i a h
+      split
+      · rename_i c
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at c
+        have inside : i < cells.length := by rw [← c.1.2]; exact nthArg_inside h
+        have cell : cells[i]? = some false := by
+          rw [List.getElem?_eq_getElem inside]
+          have := List.all_eq_true.mp c.2 _ (List.getElem_mem inside)
+          simpa using this
+        exact .trans (.node hv .refl) (.trans (.field h cell) (he _))
+      · exact .refl
+    · exact .refl
+  · exact .refl
+end
+
 /-- Evaluation gives an equal term. -/
 theorem eval_equal (deep : Bool) (n : Nat) : ∀ (Γ : Ctx) (t : Term), Equal Γ t (eval deep n Γ t) := by
   induction n generalizing deep with
@@ -141,7 +219,7 @@ theorem eval_equal (deep : Bool) (n : Nat) : ∀ (Γ : Ctx) (t : Term), Equal Γ
       · rename_i h; exact .trans (enter_equal h) (ih _ _)
       · split
         · exact evalCall_equal (ih Γ) _ _
-        · exact .refl
+        · exact stepCall_equal (ih Γ) _ _
     · split
       · rename_i h
         subst h
@@ -161,10 +239,16 @@ theorem eval_equal (deep : Bool) (n : Nat) : ∀ (Γ : Ctx) (t : Term), Equal Γ
         · exact .refl
     · split
       · exact .trans (.node (ih _ _) .refl) (evalCase_equal (ih Γ) _ _ _)
-      · exact .refl
+      · exact stepCase_equal (ih Γ) (ih _ _)
     · split
       · exact .trans (.node (ih _ _) .refl) (evalField_equal (ih Γ) _ _)
-      · exact .refl
+      · exact stepField_equal (ih Γ) (ih _ _)
+    · rename_i B v
+      have step : Equal Γ (the B v) (bare (eval deep n Γ v)) := .trans (.trans .the (ih Γ v)) (bare_equal _)
+      simp only
+      split
+      · exact .trans step (.symm .the)
+      · exact step
     · split
       · exact .trans .up (ih _ _)
       · exact .refl

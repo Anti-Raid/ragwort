@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::Problems;
-use crate::builtins::Builtins;
+use crate::builtins::{Builtin, Builtins};
 use crate::names::{TypeFailure, TypeNames};
 use crate::narrow::{Fact, Facts, Test};
 use crate::term::{
@@ -924,6 +924,9 @@ impl<'m> Checker<'m> {
             }
             Term::Builtin(id) => {
                 let builtin = self.builtins.get(*id);
+                if self.refuses(builtin, span) {
+                    return Ok(Types::NEVER);
+                }
                 self.value_of(&builtin.name, &builtin.scheme, span)
             }
             Term::SetLocal(var, value) => {
@@ -1157,6 +1160,14 @@ impl<'m> Checker<'m> {
         }
         self.problem(span, format!("`{name}` is generic: use `(inst {name} T ...)` here"));
         Types::NEVER
+    }
+
+    /// Reports a procedure that typed code must not use. Returns whether `builtin` is one.
+    pub(crate) fn refuses(&mut self, builtin: &Builtin, span: Span) -> bool {
+        if builtin.untyped_only {
+            self.problem(span, format!("`{}` is only for untyped code: call the constructor of the type", builtin.name));
+        }
+        builtin.untyped_only
     }
 
     fn instantiate(&mut self, callee: TermId, args: &[TypeExpr], span: Span) -> Step<TypeId> {

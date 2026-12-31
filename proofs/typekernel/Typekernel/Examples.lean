@@ -55,6 +55,12 @@ abbrev when (b t u : Term) : Term := ite b hole t hole u
 #guard (call2 (prim .add) (int 1) (lit (.string "a"))).shown = .wrong
 -- The same mistake in a call of an untyped value is an ordinary error.
 #guard (node .appAny (prim .add) (arg .many (int 1) (arg .many (lit (.string "a")) done))).shown = .error "wrong arguments"
+-- Writing to an address that does not exist is wrong, as reading it is. No accepted program does that.
+#guard State.step { control := .value (.lit .void), frames := [.assign 0], heap := [.hole] } matches .next _
+#guard State.step { control := .value (.lit .void), frames := [.assign 1], heap := [.hole] } matches .wrong
+#guard State.step { control := .value (.lit .void), frames := [.recIn 0 [] hole], heap := [] } matches .wrong
+#guard State.step { control := .value (.lit .void), frames := [.store 0 (.data 0 0 [.cell 3])], heap := [] } matches .wrong
+#guard State.callPrim { control := .value .hole, heap := [] } true .setBox [.hole, .box 0, .lit .void] matches .wrong
 -- Reading an erased argument is wrong.
 #guard (app (lam .erased hole (body .total (var 0))) (arg .erased hole done)).shown = .wrong
 

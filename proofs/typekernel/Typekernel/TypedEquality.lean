@@ -271,6 +271,9 @@ inductive Ok : Judg → Prop where
       Ok (term p Γ t B ε U)
   | up {p Γ t A B s ε U} : Ok (term p Γ t A ε U) → Ok (sub Γ A B) → Ok (term .erased Γ B (sort s) .total Uses.none) →
       Ok (term p Γ (up B t) B ε U)
+  /-- A term with its type written on it. The elaborator writes one on each `if`, `match` and recursive function, so that the kernel knows their types when
+  they wait for a value. -/
+  | the {p Γ t B s ε U} : Ok (term p Γ t B ε U) → Ok (term .erased Γ B (sort s) .total Uses.none) → Ok (term p Γ (the B t) B ε U)
   /-- A value of a wider type, such as a `(List Number)` from a `(List Int)`. The result is a program, since its term is another one. -/
   | widen {p Γ t A B l ε U} : Ok (term p Γ t A ε U) → Ok (wide Γ A B) → Ok (term .erased Γ B (sort (.type l)) .total Uses.none) →
       Ok (term p Γ (up B t) B .prog U)

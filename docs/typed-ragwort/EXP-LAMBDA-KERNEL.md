@@ -72,6 +72,7 @@ t, A ::= x | s | literal | primitive
        | False | absurd A p | arith
        | pack t p | value w | evidence w
        | up B t                       to a wider type
+       | the B t                      t, with its type written on it
        | down B x p̄                   to a narrower type, with evidence
        | perform | handle | cells, guards, continuations   (mode prog)
 ```
@@ -147,6 +148,9 @@ Not a part: what is inside of an `Any`, since its type does not say how it was b
 
 - `Nat` is new: an `Int` that is not negative, with the same representation. Sizes need it, since over `Int` the equation `m + 1 = 0` has a solution.
 - In types, `Nat` and `Int` are the mathematical numbers. At run time an operation returns the same number or traps, so a value that exists always fits its type.
+- So the kernel computes with exact numbers, and never with an `i64` that wraps around: with `MAX + 1 ≡ MIN` in types, one could prove `False`. If a number gets too large for
+  the kernel, it may leave the sum as it is, or say that it gave up.
+- An `Int` literal in code that runs has to fit into 63 bits. A larger one is a `BigInt`. The Lean rule does not check this yet.
 - Sums are kept in a sorted standard form (`2·n + m + 1`), and that form is part of type equality. So `n + 1` and `1 + n` are the same type index without a proof. This is a rule of the language and not a fast path, since it decides which programs are accepted.
 - Inequalities are never part of type equality. The elaborator finds the proof (which facts to add up, with which factors), and the kernel checks the sum.
 - `Float` arithmetic does not compute in types. The kernel would have to match the runtime bit for bit, including `NaN`.
@@ -348,7 +352,7 @@ Everything here has mode `prog`.
 (ι) [1]         match (C p̄ ā) {…}  ≡  the arm of C with ā,  (C ā).k ≡ aₖ,
                 if v t u ≡ t or u  for any value v: a literal, or a function
 (fix) [2]       (fix F) ā  ≡  F ā (fix F)          the kernel does this only if m[ā/x̄] evaluates to a constructor or a number
-(up) [1]        up B t  ≡  t,   down B x p̄ ≡ x,   value (pack t p) ≡ t
+(up) [1]        up B t  ≡  t,   the B t  ≡  t,   down B x p̄ ≡ x,   value (pack t p) ≡ t
 (transp) [2]    transport M p t  ≡  t
 (proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
 (prim) [1]      a primitive marked as computing, applied to values  ≡  its result, for example (int? 5) ≡ #t
@@ -373,6 +377,7 @@ kernel therefore uses `Γ ⊢ a ≡ b : A`, which says that `a` and `b` are equa
                 it is symmetric and transitive, and A may be replaced by an equal type
 (Same-C) [1]    a, b : A total, the types and known values in Γ are checked, and the comparison of section 8 says yes   ⇒  a ≡ b : A
 (Conv) [1]      Γ ⊢ε t : A ▹ U     A ≡ B : a sort               ⇒  Γ ⊢ε t : B ▹ U
+(The) [1]       Γ ⊢ε t : B ▹ U     B is a type                  ⇒  Γ ⊢ε the B t : B ▹ U
 ```
 
 The kernel does not search for a derivation with these rules. It runs the comparison of section 8 and uses (Same-C). The other rules say which
@@ -514,6 +519,19 @@ The kernel knows few things. Most of the language is defined with them, and the 
 
 A trusted signature says only that the result has the right type. Types know nothing else about it, so nothing can be proven about `(sin x)`, for example. Such an operation can get a definition later, where a proof needs one. A basic operation with the mode `total` needs a rule for its result in types. Today these are `+` and `<` on `Int`, `string-length`, and `eq?` on symbols and on boxes.
 
+### Intrinsics
+
+Typed code may call an intrinsic, as in `(rg/intr car xs)` (user, 2026-12-31). **The signatures belong to the intrinsics and not to the library procedures.** Most library
+procedures are ragwort code around intrinsics, so the kernel can check that code. Then only the signatures of the intrinsics are trusted, and a procedure such as `map`
+is not.
+
+- On 2026-12-31 there are 273 intrinsics. `builtins.rgt` has a typed entry with the same name for 227 of them. 30 are listed there as `Any`, and 16 are missing. An entry
+  describes the library procedure, so each one has to be compared with its intrinsic, which can take other numbers of arguments.
+- An intrinsic without a signature takes and returns `Any`. That is right, since untyped code can do the same call. The arguments must be AnySafe.
+- `make-typed-table` stays refused in typed code, also with `rg/intr`.
+- A test calls each intrinsic with values of its parameter types and compares the result with the signature. It also compares the signature with the arity, `returns` and
+  `needs_first` in `intrinsic.rs`.
+
 ## 6. What the source looks like
 
 ```scheme
@@ -559,6 +577,7 @@ A trusted signature says only that the result has the right type. Types know not
 ## 7. The elaborator
 
 1. **One path for all code in the end.** Stage 1 keeps the two-phase inference of `infer.rs`. Stage 2 adds general unification and runs both on the same programs. If the answers agree, `infer.rs` can be retired. No existing code is deleted without asking the user first. It is fine if this is slower at first (user, 2026-12-30): unification is then optimized, and the work limit bounds it meanwhile. Promise S5 must hold again before typed code is on by default.
+   It writes `(the B t)` around each `if`, `match` and recursive function, see section 8.
 2. **Unification solves only cases with one answer** (a variable applied to different variables). Others wait until more is known. If one is left at the end, it is an error that asks for a type.
 3. **`match` on an indexed enum** solves the equations of the indices. An arm that cannot happen is left out, and the elaborator gives the kernel the proof.
 4. **Facts for inequalities** come from the tests around the code. The search is linear arithmetic with a limit, and gives a checkable proof.
@@ -599,8 +618,11 @@ known, and their parts are compared again. All proofs are equal. Almost all comp
    or arguments. An `if` that tests a function takes its first branch, since functions always count as true.
 6. `A` is a struct with one variant and no mutable fields, and one side is a constructor call or the struct has no fields: compare field by field.
 
-Unfolding a definition, calling a function, entering a `let` and taking a known branch of an `if` all keep the types of what is inside, so the second stage goes on
-after them.
+All steps of evaluation keep the types of what is inside, so the second stage goes on after them: definitions, calls, `let`, known branches and arms, fields of a
+known struct, and steps of a recursive function. This is proven (`eval_tracked`). Only `up` and `down` are kept as they are.
+
+**The elaborator writes `(the B t)` around each `if`, `match` and recursive function.** These forms do not show their own type. If one of them waits for a value and stands
+where a function or a struct is needed, as in `((if b f g) h)`, then the kernel reads the type there. Programmers do not write it, and it is gone at run time.
 
 Two `prog` functions of the same type always count as equal in the model, since types say nothing about what a program does. Saying "equal" about them can therefore
 never break a proof. The method is stricter than it has to be, and only says "equal" if both do the same steps. That part is not a theorem.
@@ -616,10 +638,12 @@ Any of these can only turn a "yes" into a "no", so the proof still covers the re
 
 **What it does not find.** The rules say these are equal, and the kernel refuses them all the same:
 
-- Two calls `((if b f g) h)` whose arguments need types, if `b` is unknown. Nothing says which type the `if` has. The same goes for a `match` in that place, and for a
-  `match` or field access on an `if`.
-- Terms that need types inside, after a `match` took a known arm or a recursive function took a step. Only the first stage looks into such a result.
-- `a` and `c`, if one of these cases lies between them, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps.
+- Terms that need more steps than the limit. Comparison does not always end, so there has to be one.
+- Terms that need types below an `up` or `down` which only one side has, such as `(up Any (up Int t))` and `(up Any u)`, or below a `down`.
+- `a` and `c`, if one of these cases lies between them, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps. No method can find all equalities and
+  always end.
+
+Equalities such as `x + y ≡ y + x` do not come from evaluation. They need a proof, or the rule (sum) of stage 3.
 
 ### Rules for later fast paths
 
@@ -684,6 +708,8 @@ A proof of everything is a research project. S2 has to come before S1, because n
 12. The comparison that the kernel runs (section 8). **Proven on 2026-12-31**: its "yes" is right, and S1 to S3 hold for rules that use it. It is not proven that it finds
     everything, and some equalities it does not find.
 
+13. Constructors for untyped code (section 10, Gate A). **Proven on 2026-12-31**: no untyped code goes wrong with constructors that check each field. No new rule was needed.
+
 **What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `(S? x)` gives the type with all parameters `Any`, if each one is covariant or exact. No test can tell what the parameters were.
 
 **Comparing two types does not always end, so the kernel needs its limit.** In code that takes a proof of something false as an argument, such as `(Int = (=> (Int) Int))`, a total term can evaluate in a circle (`loop_accepted` and `loop_circle` in Lean). No closed program can give such a proof, but the kernel also checks code that nobody can call. Closed total terms are different: each one has a result (`closed_ends`, `closed_data_ends`). Running out of fuel refuses the program, so it cannot break S1 to S3.
@@ -712,7 +738,45 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | The number of arguments picks the clause of a `case-lambda`, and the rest arguments become a new list | It does. This has to stay the same as in section 5a |
 | Native containers behave like their definitions | Tests have to compare them, see section 5a |
 | An operation of the runtime gives a result of its declared type, or raises an error | Each signature in `builtins.rgt` is trusted. A test has to call each one |
+| `+`, `-` and `*` on `Int` give an `Int` or an error | **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Typed code needs operations that raise an error there |
+| `(int? x)` is true only for an `Int` | It has to be the test `fixnum?`. `integer?` is true for `2.0`, and `exact-integer?` for big numbers |
+| A host function gives a result of its declared type, or an error | **Gate B.** Its result is an `Any`, which typed code checks. A host function with a typed result needs a check in the code that calls it |
+| `k` takes only answers, and `effect/copy` and `effect/cancel` are operations of their own | Not yet: `effect.rg` calls `k` with the secret symbols `%copy` and `%cancel`. This is right as long as every value has the same form. It has to change before the compiler gives `k` an unboxed answer, such as a raw `f64` |
 | Only `k` answers a `perform` | The coroutine of a `handle` is hidden: `co/running` never returns it, and `co/yield` passes through it |
+
+**What Gate A needs.** Lean cannot check what the runtime does, but it proves that the following is enough (`CheckedConstructors.lean`):
+
+1. **The types of `struct:` and `enum:` get a mark, and `make-typed-table` and `push_shaped_table` refuse a marked type at run time** (user, 2026-12-31). This one check is
+   enough: a program that gets hold of such a type can only ask whether a table has it. So no part of the runtime has to keep these types secret.
+   - The compiler replaces some calls of `make-typed-table` by code that allocates the table in place, or by no table at all. It must not do so for a marked type.
+   - `struct-copy` expands to `make-typed-table`, so it is refused for these types until it uses the new form.
+   - `struct:` binds no `P-type`. Then the usual mistake is an unbound variable, before the program runs. Safety does not depend on it.
+   - Typed code has its own form: **`(make-typed-table: T v ...)`** (user, 2026-12-31). `T` is a type that is known at compile time, such as `Handler` or
+     `(Pair Int String)`. The kernel checks each value against the type of its field, so nothing is checked at run time. For the kernel, it is a call of the
+     constructor and needs no new rule. `(Handler f)` means the same.
+   - Typed code cannot use the untyped `make-typed-table`, also not as a value. `typechk` refuses it since 2026-12-31 (`untyped-only` in `builtins.rgt`). A plain
+     `define` can still call it and hand the result to typed code as an `Any`. This is why the check at run time is needed: `assert-type` would take a fake struct
+     for a real one.
+   - **Plain code may use the new form too, and it is checked there** (user, 2026-12-31). `Any` is the mark for a value that nobody checked: the kernel never lets an
+     `Any` into a field with another type. So the elaborator looks at each value. If its type is known, as for a literal, a wrong one is an error at compile time.
+     If it is an `Any`, the elaborator adds the check of point 2, and a wrong one is an error at run time. The kernel then checks the result like typed code, so a
+     check that the elaborator forgets is refused. `T` has to be known at compile time here as well. This is the checked constructor written in place, and needs no new
+     rule.
+   - A `typed-lambda` in a plain `define` has to be checked before its body may contain the form. `typechk` skips such a body today.
+   - **What the form compiles to must not be a standard intrinsic**: any module can call those with `rg/intr`, which is by design. It has to be an operation of the
+     compiler that only code which the kernel accepted can contain.
+2. For untyped code, the typed module exports a constructor that takes `Any` for each field and checks it: `assert-type` for a basic type, `S?` for another struct, and
+   a test for `#nil` for a type with `?`. A wrong field is an ordinary error.
+3. **Functions are checked at each call**, since no test can tell in advance what one returns. In a struct that untyped code may see, a field of the type
+   `(-> (Int) Int)` is stored as a `(-> (Any) Any)`. When typed code reads the field, the elaborator wraps the function so that each result is checked. When typed code
+   stores a function of its own there, the wrapper checks the arguments. So untyped code may put any function into the field and call any that it finds. A wrong
+   function is an error at the call.
+   - A call through such a wrapper costs one check for each argument or result. A struct that untyped code never sees stores its functions directly, without checks.
+   - A wrapped function is a new object, so `eq?` tells it apart from the original.
+   - A field with a total function (`=>`) stays closed to untyped code. No check at run time shows that a function always returns, and proofs rely on that.
+     The struct has to use `->` there.
+
+`make-typed-table` may also run these checks itself and accept a marked type. That is the same program.
 
 `table-freeze!` can make a mutable field read-only, also when untyped code calls it. So **a typed write keeps its check**, and only reads can do without one. This is in the Lean machine (`Prim.freeze`), which freezes a whole struct. Freezing a single key only makes fewer writes fail.
 

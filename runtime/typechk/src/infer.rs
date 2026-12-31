@@ -110,6 +110,9 @@ impl Checker<'_> {
         match module.term(callee) {
             Term::Builtin(id) => {
                 let builtin = builtins.get(*id);
+                if self.refuses(builtin, module.span(callee)) {
+                    return Ok(Types::NEVER);
+                }
                 match builtin.operation {
                     Some(operation) => self.operation(operation, builtin, args, want, span),
                     None => self.call_scheme(&builtin.name, &builtin.scheme, args, want, span),

@@ -1,6 +1,7 @@
 import Lean
 import Typekernel.Answers
 import Typekernel.Attacks
+import Typekernel.CheckedConstructors
 import Typekernel.Cleanup
 import Typekernel.CompareExamples
 import Typekernel.Containers
@@ -51,7 +52,10 @@ def proven : List Name :=
    ``Core.wrapped_same, ``Core.choose_same, ``Core.below_binder, ``Core.different, ``Core.structs_ok, ``Core.vec2_same, ``Core.pair_same,
    ``Core.facts_of_accepted, ``Core.cons_same, ``Core.not_smaller, ``Core.types_same, ``Core.Live.fitting, ``Core.Live.works,
    ``Core.Live.ready_of_accepted, ``Core.Live.never_wrong, ``Core.Live.copyTable_real, ``Core.Live.fix_real,
-   ``Core.quick_equal, ``Core.compare_right, ``Core.equalAt_right, ``Core.sound_tracked, ``Core.below_binder_compared, ``Core.never_mixed_up]
+   ``Core.quick_equal, ``Core.compare_right, ``Core.equalAt_right, ``Core.sound_tracked, ``Core.below_binder_compared, ``Core.never_mixed_up,
+   ``Core.eval_tracked, ``Core.again_equal, ``Core.chosen_compared,
+   ``Core.checkedConstructor_ok, ``Core.constructors_never_wrong, ``Core.shapeExports_never_wrong,
+   ``Core.toTyped_ok, ``Core.toStored_ok, ``Core.handlers_never_wrong]
 
 /-- Promises without a proof. Nothing may rely on them. -/
 def missing : List Name := []

@@ -169,6 +169,9 @@ macro "halves" names:(ppSpace colGt ident)+ : tactic => do
     `(tactic| (have $t := And.right $h; replace $h := And.left $h))
   `(tactic| ($[$steps]*))
 
+theorem Tracked.silent {M : Module} {Γ : Ctx} {t A : Term} (hc : closedForm t = true) (h : EqualIn Γ t t A) (kind : ∀ σ : Nat → Term, HasKind (A.subst σ) .silent) :
+    Tracked M (.term Γ t A) := .other hc h fun σ τ f => by obtain ⟨_, h1, h2, _⟩ := h σ τ f; exact .silent h1 h2 (kind σ) (kind τ)
+
 /-- What `Tracked` says about a judgment. -/
 def Track (M : Module) : Judg → Prop
   | .term _ Γ t A ε _ => ε = .total → Tracked M (.term Γ t A)
@@ -523,7 +526,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
       exact ihu h _ _ (f.learn h3 h4)
   | refl _ _ ihE ih =>
     halves ihE ih
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .eq _ _) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2⟩ := (ihE rfl σ τ f).means
     obtain ⟨Q, hQ, e⟩ := Means.eq_inv h1
@@ -532,7 +535,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨_, h1, h2, e.mpr h⟩
   | proof _ _ ihq ihP =>
     halves ihq ihP
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits) fun σ τ f => (ihP rfl σ τ f.fits).sort.same) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, extra, _⟩ := (ihP rfl σ τ f).sort
     obtain ⟨Q, h3, _, h⟩ := ihq rfl σ τ f
@@ -540,7 +543,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨P, ⟨_, h1⟩, ⟨_, h2⟩, extra _ _ _ _ h⟩
   | @passes Γ A w test _ ih =>
     halves ih
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .eq _ _) ?_
     intro _ σ τ f
     obtain ⟨P, ⟨l, h1⟩, ⟨m, h2⟩, hw⟩ := ih rfl σ τ f
     obtain ⟨Q, _, e⟩ := Interp.such_inv h1
@@ -574,9 +577,9 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     cases h3.unique h4
     cases h5.unique h6
     exact ⟨P, by rw [inst_cons]; exact h5, by rw [inst_cons]; exact h7, h3.good.join ht (down_join _ _ _) (down_join _ _ _)⟩
-  | absurd _ _ _ ihq =>
-    halves ihq
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+  | absurd _ _ ihA ihq =>
+    halves ihA ihq
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits) fun σ τ f => (ihA rfl σ τ f.fits).sort.same) ?_
     intro _ σ τ f
     obtain ⟨P, ⟨l, h⟩, _, hq⟩ := ihq rfl σ τ f
     rcases h.atom_inv with ⟨_, h, _⟩ | ⟨_, rfl⟩ | ⟨_, h, _⟩
@@ -674,7 +677,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨P, h1, h3⟩
   | @partType Γ y x A B l m _ _ _ _ ihA ihy ihB ihx =>
     halves ihA ihy ihB ihx
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ _ _ => Same.sort _) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, _⟩ := (ihA rfl σ τ f).sort
     obtain ⟨Q, h3, h4, _⟩ := (ihB rfl σ τ f).sort
@@ -695,7 +698,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact SameType.related (s := .prop (max l m)) ⟨_, left, right, fun _ _ _ _ h => flat_iff.mpr (flat_iff.mp h), .silent left right (.part _ _) (.part _ _)⟩
   | partField h frozen hC _ hT hp _ ihq ihP =>
     halves ihq ihP
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .part _ _) ?_
     intro _ σ τ f
     obtain ⟨E, hE, _, hq⟩ := ihq rfl σ τ f
     obtain ⟨P, hP, e⟩ := hE.eq_inv
@@ -707,7 +710,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨S, h1, h2, e.mpr ⟨k, n, hk, hn, less⟩⟩
   | partRead h hC _ hT hA cell _ ihv ihP =>
     halves ihv ihP
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .part _ _) ?_
     intro _ σ τ f
     obtain ⟨P, hP, _, hv⟩ := ihv rfl σ σ f.left
     obtain ⟨n, hv⟩ := hv
@@ -719,7 +722,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨S, h1, h2, e.mpr ⟨k, n, hk, hv, less⟩⟩
   | partTrans _ _ ihq ihr =>
     halves ihq ihr
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .part _ _) ?_
     intro _ σ τ f
     obtain ⟨S, h1, h2, hq⟩ := ihq rfl σ τ f
     obtain ⟨S', h3, h4, hr⟩ := ihr rfl σ τ f
@@ -735,7 +738,7 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     exact ⟨_, go h1 hq h3 hr, go h2 hq h4 hr, flat_iff.mpr trivial⟩
   | partNullable _ ihq =>
     halves ihq
-    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .part _ _) ?_
     intro _ σ τ f
     obtain ⟨S, h1, h2, hq⟩ := ihq rfl σ τ f
     have go {A B x y : Term} {S : Meaning} {a b : Term} (h1 : Means (partOf A y B x) S) (hq : S a b) : Means (partOf A y (nullable B) x) (flat fun _ _ => True) := by
@@ -759,6 +762,12 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     intro h σ τ f
     obtain ⟨P, h1, h2, h3⟩ := iht h σ τ f
     exact ⟨P, h1.join (e.join f.fills), h2.join (e.join f.fills'), h3⟩
+  | @the _ Γ t B _ _ _ _ _ iht ihB =>
+    halves iht ihB
+    refine and_of (fun sem => fun e => .the (tiht e) (.type (tihB rfl)) fun σ τ f => (ihB rfl σ τ f.fits).sort.same) ?_
+    intro h σ τ f
+    have step : Equal Γ t (the B t) := .symm .the
+    exact (iht h σ τ f).join (step.join f.fills) (step.join f.fills')
   | up _ _ _ iht ihs ihB =>
     halves iht ihs ihB
     refine and_of (fun sem => fun e => .up (tiht e) (fun σ τ f P Q hP hQ x y h => ihs σ f.fits.left P Q hP hQ x y h) fun σ τ f => (ihB rfl σ τ f.fits).sort.same) ?_

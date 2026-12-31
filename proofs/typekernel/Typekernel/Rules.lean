@@ -249,6 +249,7 @@ inductive Equal : Ctx → Term → Term → Prop where
   | field {Γ i d c cells as a} : as.nthArg i = some a → cells[i]? = some false →
       Equal Γ (field i (app (atom (.ctor d c cells)) as)) a
   | up {Γ B t} : Equal Γ (up B t) t
+  | the {Γ B t} : Equal Γ (the B t) t
   | down {Γ B x q} : Equal Γ (down B x q) x
   | proof {Γ q q'} : Equal Γ (proof q) (proof q')
 

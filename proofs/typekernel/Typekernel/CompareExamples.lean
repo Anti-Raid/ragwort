@@ -74,14 +74,57 @@ abbrev withPrint : Ctx := [param intToIntProg, param (pi .many intToInt (ret .pr
 #guard !equalAt containers 40 someList (useFirst (call1 (var 0) (var 1)) (var 1)) (useFirst (call1 (var 0) (var 1)) (lam .many (base .int) (body .total (int 5)))) (base .int)
 #guard !equalAt {} 40 withPrint (prints (var 2)) (prints (var 3)) intToIntProg
 
+/-! ## Steps that keep types
+
+The two sides are equal only after a `match`, a field or a recursive function took a step, and then `f` is written in two ways. -/
+
+/-- `f`, `g : (Int → Int) → Int`, a list of functions, and another function -/
+abbrev steps : Ctx := [param intToInt, param (pi .many intToInt (ret .total (base .int))), param (listOf intToInt), param intToInt]
+
+/-- `(match xs [(Nil) 0] [(Cons first rest) (g first)])` -/
+abbrev applyFirst (xs : Term) : Term :=
+  let I := listOf intToInt
+  mat 1 xs (case (lam .erased (eq I xs (nil intToInt)) (body .total (int 0)))
+    (case (lam .many intToInt (lam .many I (lam .erased (eq I (xs.shift 2) (consOf intToInt (var 1) (var 0))) (body .total (call1 (var 4) (var 2)))))) done))
+
+/-- `(total: (sum-with xs) (match xs [(Nil) 0] [(Cons first rest) (+ (g first) (sum-with rest))]))` -/
+abbrev sumWith : Term :=
+  let I := listOf intToInt
+  fix 1 (lam .many I (lam .many (selfType .parts (listOf intToInt) (var 0) (pi .many I (ret .total (base .int)))) (body .total
+    (mat 1 (var 1) (case (lam .erased (eq I (var 1) (nil intToInt)) (body .total (int 0)))
+      (case (lam .many intToInt (lam .many I (lam .erased (eq I (var 3) (consOf intToInt (var 1) (var 0)))
+        (body .total (call2 (prim .add) (call1 (var 6) (var 2)) (app (var 3) (arg .many (var 1) (arg .erased (proof (var 0)) done)))))))) done))))))
+
+#guard equalAt containers 40 steps (applyFirst (consOf intToInt (var 0) (var 2))) (call1 (var 1) (wrapped (var 0))) (base .int)
+#guard equalAt containers 40 steps (call1 sumWith (consOf intToInt (var 0) (var 2))) (call2 (prim .add) (call1 (var 1) (wrapped (var 0))) (call1 sumWith (var 2))) (base .int)
+#guard equalAt structs 40 steps (field 3 (pair intToInt (base .int) (var 0) (call1 (var 1) (var 0)))) (call1 (var 1) (wrapped (var 0))) (base .int)
+#guard !equalAt containers 40 steps (applyFirst (consOf intToInt (var 0) (var 2))) (call1 (var 1) (wrapped (var 3))) (base .int)
+#guard !equalAt containers 40 steps (call1 sumWith (consOf intToInt (var 0) (var 2))) (call2 (prim .add) (call1 (var 1) (wrapped (var 3))) (call1 sumWith (var 2))) (base .int)
+#guard !equalAt structs 40 steps (field 3 (pair intToInt (base .int) (var 0) (call1 (var 1) (var 0)))) (call1 (var 1) (wrapped (var 3))) (base .int)
+
+/-! ## An `if` that chooses the function of a call
+
+The type that the elaborator writes on it says which types the arguments have. -/
+
+/-- `(if b g g')` for the variable `b` -/
+abbrev chosen (g g' : Term) : Term := ite (var 0) (eq (base .bool) (var 0) yes) (g.shift 1) (eq (base .bool) (var 0) no) (g'.shift 1)
+abbrev useType : Term := pi .many intToInt (ret .total (base .int))
+abbrev choosing : Ctx := [param (base .bool), param intToInt, param useType, param useType, param intToInt]
+
+#guard equalAt {} 40 choosing (call1 (the useType (chosen (var 2) (var 3))) (var 1)) (call1 (the useType (chosen (var 2) (var 3))) (wrapped (var 1))) (base .int)
+#guard equalAt {} 60 choosing (call1 (the useType (chosen (lam .many intToInt (body .total (call1 (var 3) (var 0)))) (var 3))) (var 1))
+  (call1 (the useType (chosen (var 2) (var 3))) (wrapped (var 1))) (base .int)
+#guard !equalAt {} 40 choosing (call1 (the useType (chosen (var 2) (var 3))) (var 1)) (call1 (the useType (chosen (var 3) (var 2))) (wrapped (var 1))) (base .int)
+#guard !equalAt {} 40 choosing (call1 (the useType (chosen (var 2) (var 3))) (var 1)) (call1 (the useType (chosen (var 2) (var 3))) (wrapped (var 4))) (base .int)
+
 /-! ## Not found, although the terms are equal -/
 
--- An `if` that chooses the function of a call: nothing says which type the `if` has.
-#guard !equalAt {} 40 (param (base .bool) :: useFn)
-  (call1 (ite (var 0) (eq (base .bool) (var 0) yes) (var 3) (eq (base .bool) (var 0) no) (var 3)) (var 1))
-  (call1 (ite (var 0) (eq (base .bool) (var 0) yes) (var 3) (eq (base .bool) (var 0) no) (var 3)) (wrapped (var 1))) (base .int)
+-- The same `if` without its type. The elaborator always writes one.
+#guard !equalAt {} 40 choosing (call1 (chosen (var 2) (var 3)) (var 1)) (call1 (chosen (var 2) (var 3)) (wrapped (var 1))) (base .int)
 -- The limit is too low.
 #guard !equalAt {} 5 [] (call1 sumTo (int 4)) (int 10) (base .int)
+-- `x + y` and `y + x`: this needs a proof, and not evaluation.
+#guard !equalAt {} 40 [param (base .int), param (base .int)] (call2 (prim .add) (var 0) (var 1)) (call2 (prim .add) (var 1) (var 0)) (base .int)
 
 /-! ## In a proof -/
 
@@ -94,6 +137,18 @@ theorem empty_context : Ok M (.context []) := .contextNil
 theorem below_binder_compared : Ok {} (.same [] (lam .many intToInt (body .total (wrapped (var 0)))) (lam .many intToInt (body .total (var 0))) onFunctions) := by
   have type : Ok {} (typed [] onFunctions type0) := by types
   exact .compared (n := 20) empty_context type (by types) (by types) (by decide +kernel)
+
+/-- A call `((if b g g') f)`, and the same call with `(lambda (x) (f x))`. -/
+theorem chosen_compared : Ok {} (.same choosing (call1 (the useType (chosen (var 2) (var 3))) (var 1)) (call1 (the useType (chosen (var 2) (var 3))) (wrapped (var 1))) (base .int)) := by
+  have fn {Γ : Ctx} : Ok {} (typed Γ intToInt type0) := intToInt_type
+  have use {Γ : Ctx} : Ok {} (typed Γ useType type0) := .tele (.telePi (l := 0) fn (.teleRet (l := 0) .base))
+  have context : Ok {} (.context choosing) := .contextNew (.contextNew (.contextNew (.contextNew (.contextNew .contextNil fn rfl) use rfl) use rfl) fn rfl) .base rfl
+  have head : Ok {} (typed choosing (the useType (chosen (var 2) (var 3))) useType) :=
+    .the (ite_checked (var_checked (e := param (base .bool)) rfl rfl rfl) (var_checked (i := 3) (e := param useType) rfl rfl rfl)
+      (var_checked (i := 4) (e := param useType) rfl rfl rfl) use) use
+  have f : Ok {} (typed choosing (var 1) intToInt) := var_checked (i := 1) (e := param intToInt) rfl rfl rfl
+  have wrap : Ok {} (typed choosing (wrapped (var 1)) intToInt) := by types
+  exact .compared (n := 40) context (s := .type 0) .base (call head (.next f .argsDone) .base) (call head (.next wrap .argsDone) .base) (by decide +kernel)
 
 /-- **No limit makes the kernel mix up** `(lambda (x) x)` and `(lambda (x) 0)`. -/
 theorem never_mixed_up (hM : Accepted M) (n : Nat) :

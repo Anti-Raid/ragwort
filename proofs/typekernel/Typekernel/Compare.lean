@@ -86,8 +86,49 @@ def evalField (e : Term → Term) (i : Nat) (v : Term) : Term :=
     | _, _ => field i v
   | _ => field i v
 
-/-- Evaluates until the form of the result is known. If `deep` is false, it only unfolds definitions, enters functions and `let`s, and takes a branch of
-an `if`. These steps keep the types of all arguments, which the second stage needs. -/
+/-! ### Steps that keep types
+
+The second stage needs the types of all arguments, so it evaluates with these steps. They keep `up` and `down`, and they keep a type that is written on a
+term which waits for a value. -/
+
+/-- The term without the type that is written on it. -/
+def bare : Term → Term
+  | .node .the _ t => t
+  | t => t
+
+/-- Forms that do not show their type. -/
+def needsType : Term → Bool
+  | .node .ite _ _ | .node (.mat _) _ _ | .node (.fix _) _ _ => true
+  | _ => false
+
+def stepCall (e : Term → Term) (f as : Term) : Term :=
+  match bare f with
+  | .node (.fix k) F (.atom .done) =>
+    if isArgs as && decide (as.argCount = k) then
+      let r := e (app F (snoc .many (again k F) as))
+      if waits (bare r) then app f as else r
+    else app f as
+  | .node (.again k) F (.atom .done) => if isArgs as && decide (as.argCount = k + 1) then e (app (fix k F) (as.takeArgs k)) else app f as
+  | _ => app f as
+
+/-- `v'` is the value of `v`, and `t` is the whole `match`. -/
+def stepCase (e : Term → Term) (k : Nat) (v' arms t : Term) : Term :=
+  match v' with
+  | .node (.app .total) (.atom (.ctor _ c cells)) as =>
+    match arms.nthCase c with
+    | some arm => if isArgs as && decide (as.argCount = cells.length) then e (app arm (snoc .erased (proof (atom .refl)) (as.dropArgs k))) else t
+    | none => t
+  | _ => t
+
+def stepField (e : Term → Term) (i : Nat) (v' t : Term) : Term :=
+  match v' with
+  | .node (.app .total) (.atom (.ctor _ _ cells)) as =>
+    match as.nthArg i with
+    | some a => if isArgs as && decide (as.argCount = cells.length) && cells.all (!·) then e a else t
+    | none => t
+  | _ => t
+
+/-- Evaluates until the form of the result is known. If `deep` is false, it only takes steps that keep types. -/
 def eval (deep : Bool) : Nat → Ctx → Term → Term
   | 0, _, t => t
   | n + 1, Γ, t =>
@@ -100,15 +141,18 @@ def eval (deep : Bool) : Nat → Ctx → Term → Term
       let f := eval deep n Γ f
       match enter .total f as with
       | some r => eval deep n Γ r
-      | none => if deep then evalCall (eval deep n Γ) f as else app f as
+      | none => if deep then evalCall (eval deep n Γ) f as else stepCall (eval deep n Γ) f as
     | .node (.letIn π .total) v (.bind (.letVar ρ false) _ u) => if π = ρ then eval deep n Γ (u.inst v) else t
     | .node .ite v (.node .branches (.bind .branch P a) (.bind .branch Q b)) =>
       let w := eval true n Γ v
       match w.shape with
       | some s => if s.truthy then eval deep n Γ (a.inst (proof (atom .refl))) else eval deep n Γ (b.inst (proof (atom .refl)))
       | none => if deep then ite w P a Q b else t
-    | .node (.mat k) v arms => if deep then evalCase (eval deep n Γ) k (eval deep n Γ v) arms else t
-    | .node (.field i) v (.atom .done) => if deep then evalField (eval deep n Γ) i (eval deep n Γ v) else t
+    | .node (.mat k) v arms => if deep then evalCase (eval deep n Γ) k (eval deep n Γ v) arms else stepCase (eval deep n Γ) k (eval deep n Γ v) arms t
+    | .node (.field i) v (.atom .done) => if deep then evalField (eval deep n Γ) i (eval deep n Γ v) else stepField (eval deep n Γ) i (eval deep n Γ v) t
+    | .node .the B v =>
+      let v' := bare (eval deep n Γ v)
+      if !deep && needsType v' then the B v' else v'
     | .node .up _ v => if deep then eval deep n Γ v else t
     | .node .down _ (.node .evidence x _) => if deep then eval deep n Γ x else t
     | t => t
@@ -215,12 +259,12 @@ def compare (M : Module) : Nat → Ask → Option Term
       let A' := eval true n Γ A
       when (quick n Γ a b || isStatement A' ||
         match A' with
-        | .atom (.sort _) => holds (.types Γ a b) || holds (.waiting Γ (eval false n Γ a) (eval false n Γ b) A')
+        | .atom (.sort _) => holds (.types Γ a b) || holds (.waiting Γ (bare (eval false n Γ a)) (bare (eval false n Γ b)) A')
         | _ =>
-          if A'.ending.isSome then holds (.calls Γ a b done A')
+          if A'.ending.isSome then holds (.calls Γ a b done A') || holds (.waiting Γ (bare (eval false n Γ a)) (bare (eval false n Γ b)) A')
           -- First with the names of functions, and then with their definitions.
           else holds (.heads Γ a b) || (let a' := eval false n Γ a; let b' := eval false n Γ b
-              ((decide (a' ≠ a) || decide (b' ≠ b)) && holds (.heads Γ a' b')) || holds (.waiting Γ a' b' A')) ||
+              ((decide (a' ≠ a) || decide (b' ≠ b)) && holds (.heads Γ a' b')) || holds (.waiting Γ (bare a') (bare b') A')) ||
             match A' with
             | .node (.app .total) (.atom (.data d)) ps =>
               match M.data d with
@@ -284,6 +328,8 @@ def compare (M : Module) : Nat → Ask → Option Term
               | none => none
             | _ => none
         else none
+      | .node .the A v, .node .the B w =>
+        if (quick n Γ A B || holds (.types Γ A B)) && (quick n Γ v w || holds (.same Γ v w A)) then some A else none
       | .node .up A v, .node .up B w =>
         if quick n Γ A B && (quick n Γ v w || holds (.heads Γ (eval false n Γ v) (eval false n Γ w))) then some A else none
       | a, b => (written a).bind fun A => (written b).bind fun B => if quick n Γ a b && quick n Γ A B then some A else none
@@ -309,7 +355,7 @@ def compare (M : Module) : Nat → Ask → Option Term
             | none => none
           | _ => none
       | .node (.app .total) (.node (.fix k) F (.atom .done)) as, .node (.app .total) (.node (.fix k') G (.atom .done)) bs =>
-        match eval false n Γ F with
+        match bare (eval false n Γ F) with
         | .bind (.lam π) A t => when (decide (k = k') && decide (F = G) && holds (.params Γ as bs (lam π A t)))
         | _ => none
       | _, _ => none

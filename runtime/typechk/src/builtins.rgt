@@ -5,6 +5,7 @@
 ; (predicate name Yes)       a test that is true for exactly the kinds of values that `Yes` has
 ; (predicate name Yes Sure)  a test that is true for all values of `Sure`, and perhaps for others of `Yes`
 ; (untyped name ...)         procedures without a type here. They are `Any`, which is always right.
+; (untyped-only name)        a procedure that typed code must not use
 ;
 ; A result of `Any` must not hide a value that untyped code could misuse. So a procedure that returns part of an argument as `Any`
 ; takes that part as `Any`. For example, `assq` takes a `(List Any)`.
@@ -299,7 +300,9 @@
 (declare table->list   (forall (k v) (-> ((Table k v)) (List (Pair k v)))))
 (declare list->table   (forall (k v) (-> ((List (Pair k v))) (Table k v))))
 (declare table-for-each (forall (k v a) (-> ((-> (k v) a) (Table k v)) Void)))
-(untyped table-freeze! make-table-type make-typed-table table-of-type? variant-index table->vector table-meta table-set-meta! table-meta-ref)
+; It does not check the types of the fields. Typed code calls the constructor of the type.
+(untyped-only make-typed-table)
+(untyped table-freeze! make-table-type table-of-type? variant-index table->vector table-meta table-set-meta! table-meta-ref)
 
 (library scheme/bytevector)
 (predicate bytevector? Bytes)

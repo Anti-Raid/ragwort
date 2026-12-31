@@ -34,7 +34,7 @@ theorem Tracked.parts (h : Tracked M (.term Γ T A)) : Parts M Γ T := by
   generalize hj : Seen.term Γ T A = j at h
   induction h generalizing A with
   | conv _ _ ih => cases hj; exact ih rfl
-  | var | atom | app | field | up | letIn | ite | mat | fix => cases hj; exact trivial
+  | var | atom | app | field | up | the | letIn | ite | mat | fix | again => cases hj; exact trivial
   | fn h => cases hj; cases h <;> exact trivial
   | written h => cases hj; unfold Core.written at h; split at h <;> first | exact trivial | cases h
   | other h =>
@@ -61,7 +61,7 @@ theorem Tracked.tele_of (h : Tracked M (.term Γ T A)) {e : Bool × Nat} (he : T
   | function h => cases hj; exact h
   | fn h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
   | written h | other h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
-  | var | atom | app | field | up | letIn | ite | mat | fix | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, h⟩ <;> cases h
+  | var | atom | app | field | up | the | letIn | ite | mat | fix | again | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, h⟩ <;> cases h
   | _ => cases hj
 
 theorem Tracked.type_inv (h : Tracked M (.type Γ A)) : ∃ s, Tracked M (.term Γ A (Term.sort s)) := by cases h; exact ⟨_, ‹_›⟩

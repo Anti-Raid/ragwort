@@ -168,6 +168,10 @@ def hasBase : Base → Value → Bool
   | b, .lit l => b.holds l
   | _, _ => false
 
+/-- Writes `v` to the address `a` and goes on. Writing to an address that does not exist is wrong, as reading it is. -/
+def put (s : State) (a : Nat) (v : Value) (control : Control) : Outcome :=
+  if a < s.heap.length then .next { s with control, heap := s.heap.set a v } else .wrong
+
 /-- Whether the arguments of an operation of the runtime have the right types. -/
 def fitsAll : List Base → List Value → Bool
   | [], [] => true
@@ -191,7 +195,7 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
     match s.heap[a]? with
     | some v => s.give v
     | none => .wrong
-  | .setBox, [_, .box a, v] => .next { s with control := .value (.lit .void), heap := s.heap.set a v }
+  | .setBox, [_, .box a, v] => s.put a v (.value (.lit .void))
   | .sameBox, [_, .box a, .box b] => s.give (.lit (.bool (decide (a = b))))
   | .freeze, [v] =>
     match v with
@@ -209,7 +213,7 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
     | .data _ _ parts =>
       match partAt parts key with
       | some (.cell a) =>
-        if isLocked s.heap a then s.fail "immutable" else .next { s with control := .value (.lit .void), heap := s.heap.set a x }
+        if isLocked s.heap a then s.fail "immutable" else .next { s with control := .value x, frames := .assign a :: s.frames }
       | some _ => s.fail "immutable"
       | none => s.fail "sealed"
     | _ => s.fail "wrong type"
@@ -379,13 +383,13 @@ def resume (s : State) (v : Value) : Frame → Outcome
     | .data _ _ parts =>
       match parts[i]? with
       | some (.cell a) =>
-        if isLocked s.heap a then s.fail "immutable" else .next { s with control := .value (.lit .void), heap := s.heap.set a v }
+        if isLocked s.heap a then s.fail "immutable" else s.put a v (.value (.lit .void))
       | _ => .wrong
     | _ => .wrong
   | .letIn false env u => .next { s with control := .eval (v :: env) u }
   | .letIn true env u => .next { s with control := .eval (.cell s.heap.length :: env) u, heap := s.heap ++ [v] }
-  | .recIn address env u => .next { s with control := .eval env u, heap := s.heap.set address v }
-  | .assign address => .next { s with control := .value (.lit .void), heap := s.heap.set address v }
+  | .recIn address env u => s.put address v (.eval env u)
+  | .assign address => s.put address v (.value (.lit .void))
   | .performed env a => .next { s with control := .eval env a, frames := .request v :: s.frames }
   | .request (.effect id) => s.perform id v
   | .request _ => .wrong

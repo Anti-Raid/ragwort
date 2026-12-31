@@ -82,6 +82,8 @@ pub struct Builtin {
     pub scheme: Scheme,
     pub operation: Option<Operation>,
     pub test: Option<Test>,
+    /// Whether only untyped code may use the procedure.
+    pub untyped_only: bool,
 }
 
 #[derive(Debug, Default)]
@@ -103,6 +105,12 @@ impl Builtins {
                 Some(("untyped", untyped)) => {
                     for name in untyped {
                         builtins.add(name, &library, Scheme::mono(Types::ANY), None)?;
+                    }
+                }
+                Some(("untyped-only", [name])) => {
+                    builtins.add(name, &library, Scheme::mono(Types::ANY), None)?;
+                    if let Some(added) = builtins.list.last_mut() {
+                        added.untyped_only = true;
                     }
                 }
                 Some(("declare", [name, ty])) => {
@@ -148,7 +156,7 @@ impl Builtins {
         }
         self.ids.insert(name.clone(), BuiltinId(self.list.len() as u32));
         let operation = Operation::from_name(&name);
-        self.list.push(Builtin { name, library: library.to_string(), scheme, operation, test });
+        self.list.push(Builtin { name, library: library.to_string(), scheme, operation, test, untyped_only: false });
         Ok(())
     }
 

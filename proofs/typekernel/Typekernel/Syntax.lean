@@ -200,6 +200,8 @@ inductive Tag where
   | assign
   /-- `up B t` -/
   | up
+  /-- `the B t`: the term `t`, with its type written on it -/
+  | the
   /-- `down B (evidence x p)` -/
   | down
   | evidence
@@ -405,6 +407,7 @@ abbrev part (y x : Term) : Term := node .part y x
 abbrev fix (params : Nat) (F : Term) : Term := node (.fix params) F done
 abbrev again (params : Nat) (F : Term) : Term := node (.again params) F done
 abbrev up (B t : Term) : Term := node .up B t
+abbrev the (B t : Term) : Term := node .the B t
 abbrev down (B x p : Term) : Term := node .down B (node .evidence x p)
 abbrev ite (test P t Q u : Term) : Term := node .ite test (node .branches (bind .branch P t) (bind .branch Q u))
 /-- A `let` with a total value. -/

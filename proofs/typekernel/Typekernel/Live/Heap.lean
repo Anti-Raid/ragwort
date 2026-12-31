@@ -320,6 +320,12 @@ theorem _root_.Typekernel.Stage.Genuine.new {s : Stage} (h : s.Genuine) {heap : 
 theorem _root_.Typekernel.Stage.Genuine.read {s : Stage} (h : s.Genuine) {heap : List Value} (hh : s.Fine heap) {a : Nat} {slot : Slot} (ha : s.world[a]? = some slot) :
     ∃ v, heap[a]? = some v ∧ slot.MayHold s v := (h.fine.mp hh).2 a slot ha
 
+/-- A write to a known address does not go wrong. -/
+theorem _root_.Typekernel.Stage.Genuine.put {s : Stage} (h : s.Genuine) {c : Control} {frames : List Frame} {heap : List Value} (hh : s.Fine heap) {a : Nat} {slot : Slot}
+    (ha : s.world[a]? = some slot) (v : Value) (control : Control) : State.put ⟨c, frames, heap⟩ a v control = .next ⟨control, frames, heap.set a v⟩ := by
+  obtain ⟨_, hw, _⟩ := h.read hh ha
+  exact ite_eq_left (List.getElem?_eq_some_iff.mp hw).1
+
 theorem _root_.Typekernel.Stage.Genuine.add {s : Stage} (h : s.Genuine) {heap : List Value} (hh : s.Fine heap) {slot : Slot} {v : Value} (hv : slot.MayHold s v) :
     (s.grow slot).Fine (heap ++ [v]) := by
   have hle := s.grow_le slot

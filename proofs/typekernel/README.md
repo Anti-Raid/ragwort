@@ -23,6 +23,7 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Run` | A machine that runs erased programs, with errors, effects and `call/cc` |
 | `Modules` | Definitions, and both results for whole modules |
 | `Untyped` | An untyped language, and that all its programs are accepted |
+| `CheckedConstructors` | Constructors that check each field, which untyped code may use |
 | `Safety` | What enters `Any` |
 | `Attacks` | Attacks that the rules refuse |
 | `Examples` | Test runs of the machine, and a program that the rules accept |
@@ -45,7 +46,8 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Explained` | Which types the proof can explain |
 | `Compare` | **How the kernel compares two terms**: a function with a limit, which runs |
 | `Compared` | Its first stage, which only evaluates, is right |
-| `Tracked`, `TrackedEval` | What stays known about the type of a term while it is evaluated |
+| `Tracked`, `TrackedEval` | What is known about the types inside of a term, also after evaluation |
+| `TrackedSteps` | Each step that the second stage takes keeps the types (`eval_tracked`) |
 | `TwinLevels`, `CompareSound`, `CompareRight` | Its second stage, which looks at types, is right (`equalAt_right`) |
 | `CompareExamples` | What it finds, what it refuses, and which equal terms it does not find |
 | `SameTerms` | `f` is `(lambda (x) (f x))`, and `p` is `(Vec2 (Vec2-x p) (Vec2-y p))` |
@@ -62,6 +64,8 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
 - **The kernel's comparison can be trusted.** `equalAt` is a function that runs. If it says that two checked terms are equal, they are
   (`equalAt_right`), whatever the limit is. The rule `compared` lets a derivation use its answer, and S1 to S3 cover that rule too. It never
   mixes up `(lambda (x) x)` and `(lambda (x) 0)` (`never_mixed_up`).
+- `(the B t)` is `t` with its type written on it. The elaborator writes one on each `if`, `match` and recursive function. Then the comparison knows the type
+  of `((if b f g) h)`, too (`chosen_compared`).
 - Substitution behaves as expected (`subst_subst`, `inst_subst`).
 - The order in which types are evaluated does not matter (`Par.diamond`), so equal terms have a common result (`Equal.join`). Types of
   different form are never equal: `Int` is not `String` or a function type, and no `Type` is its own type.
@@ -84,6 +88,9 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
 - **Untyped code cannot break typed code** (`untyped_never_wrong`). `Code` is an untyped language with functions, `set!`, boxes, reading and
   writing fields, errors, `call/cc` and effects. All its programs are accepted (`embed_ok`), also when they use the exports of a typed
   module (`exports_never_wrong`). Host functions are such programs. Coroutines are one too (`coroutine_never_wrong`).
+- Untyped code may build values of a `struct:` with a constructor that checks each field (`checkedConstructor_ok`, `constructors_never_wrong`). A wrong
+  field is an ordinary error. The fields can be basic types, other structs, `Any`, and each of these or `#nil`. A field with a function
+  accepts any function, and each call checks the result (`toTyped_ok`, `toStored_ok`, `handlers_never_wrong`).
 - A type that claims to be safe for `Any` has only safe parts (`safe_data`). The rule missed the arguments of generic types at first. A
   struct with a field `(Wrap (=> (Int) Int))` was accepted, and untyped code could call the function with a string (`leaked`). It is
   refused now (`leak_refused`).
@@ -134,13 +141,15 @@ rely on it**. Not stated here at all:
 - Anything about the Rust code, or about the rules that the next section lists.
 - That the native vectors, tables, lists and calls of the runtime behave like the definitions here. Tests have to compare them.
 - That an operation of the runtime gives a result of the type in its signature.
+- That an `Int` at run time has 63 bits. The rule `lit` takes any number, while `+` in the machine raises an error for a result that is too large. The
+  Rust kernel has to refuse a larger literal in code that runs.
 
 A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). The number of constructors
 inside of each other gets smaller with each call, so recursion ends.
 
 Untyped code must not get the type of a `struct:`: with `make-typed-table` it could build a value with wrong fields. `forged` in `Examples`
-shows what happens then. This is a condition on the runtime (Gate A in the plan), and so is that Rust does no more with values than `Code`
-can.
+shows what happens then. It is proven that a constructor which checks each field is safe (`constructors_never_wrong`), but not that the runtime
+has no other way. That is a condition on the runtime (Gate A in the plan), and so is that Rust does no more with values than `Code` can.
 
 In the proofs, a box is the term `address n`, so `eq?` on boxes can be total. The kernel must refuse programs that contain an address
 (`no_address`). A total `eq?` on functions would be wrong, since functions with equal code are equal in types.

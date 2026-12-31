@@ -214,7 +214,10 @@ theorem setBox_real {R : CallMeaning} (h : Calls (Prim.ty .setBox) R) {s : Stage
   rw [Means.base_inv (b := .void) hPV]
   intro u hu frames hf c heap checked hh
   have content : (Slot.box A').MayHold u v := .inr ⟨PA, a, hPA.same j, ha, (hv.later (by decide)).mono (hPA.lasting a v) hu⟩
-  have fine := (hg.mono (le_trans hu (le_trans ht'' (le_trans ht' ht)))).write hh (lookup (le_trans hu ht'') hw) content
+  have hgu := hg.mono (le_trans hu (le_trans ht'' (le_trans ht' ht)))
+  have fine := hgu.write hh (lookup (le_trans hu ht'') hw) content
+  show OutSafe u.steps (State.put ⟨c, frames, heap⟩ n v (.value (.lit .void)))
+  rw [hgu.put hh (lookup (le_trans hu ht'') hw)]
   exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
 
 /-- The test compares addresses, and so do types. -/
@@ -425,7 +428,7 @@ theorem write_real {R : CallMeaning} (h : Calls (Prim.ty .write) R) {s : Stage} 
   | data d i parts =>
     show OutSafe u.steps (match State.partAt parts key with
       | some (.cell a) =>
-        if State.isLocked heap a then State.fail ⟨c, frames, heap⟩ "immutable" else .next ⟨.value (.lit .void), frames, heap.set a w⟩
+        if State.isLocked heap a then State.fail ⟨c, frames, heap⟩ "immutable" else .next ⟨.value w, .assign a :: frames, heap⟩
       | some _ => State.fail ⟨c, frames, heap⟩ "immutable"
       | none => State.fail ⟨c, frames, heap⟩ "sealed")
     split
@@ -434,21 +437,24 @@ theorem write_real {R : CallMeaning} (h : Calls (Prim.ty .write) R) {s : Stage} 
       · exact fail _
       · obtain ⟨i, found⟩ := partAt_some found
         -- With one step left, nothing can go wrong any more.
-        by_cases short : u.steps ≤ 1
-        · exact outSafe_next.mpr fun m hm => by
-            cases (by omega : m = 0)
-            intro h
-            cases h
-        have known : ∃ A, t.world[n]? = some (.box A) ∧ Join (base .any) A := by
-          have value := hv.later (by decide) 1 (by have := hut.steps; omega)
-          rcases (anyReal_iff.mp value).2.2.1.parts _ _ _ rfl 0 Nat.zero_lt_one _ (List.mem_of_getElem? found) with h | ⟨_, A, h, hA, j⟩ | ⟨b, hb⟩
-          · cases h
-          · cases h; exact ⟨A, hA, j⟩
-          · exact absurd rfl (hb.agrees.not_cell n)
-        obtain ⟨A, hA, j⟩ := known
-        have content : (Slot.box A).MayHold u w := .inr ⟨PX, x, hPX.join j, hx, (hw.later (by decide)).mono (hPX.lasting x w) hu⟩
-        have fine := (hg.mono (le_trans hut ht)).write hh (lookup hut hA) content
-        exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
+        refine outSafe_next.mpr (.of_step fun k hk => ?_)
+        cases k with
+        | zero => trivial
+        | succ k =>
+          have known : ∃ A, t.world[n]? = some (.box A) ∧ Join (base .any) A := by
+            have value := hv.later (by decide) 1 (by have := hut.steps; omega)
+            rcases (anyReal_iff.mp value).2.2.1.parts _ _ _ rfl 0 Nat.zero_lt_one _ (List.mem_of_getElem? found) with h | ⟨_, A, h, hA, j⟩ | ⟨b, hb⟩
+            · cases h
+            · cases h; exact ⟨A, hA, j⟩
+            · exact absurd rfl (hb.agrees.not_cell n)
+          obtain ⟨A, hA, j⟩ := known
+          have content : (Slot.box A).MayHold u w := .inr ⟨PX, x, hPX.join j, hx, (hw.later (by decide)).mono (hPX.lasting x w) hu⟩
+          have hgu := hg.mono (le_trans hut ht)
+          have fine := hgu.write hh (lookup hut hA) content
+          show OutSafe (k + 1) (State.put ⟨.value w, frames, heap⟩ n w (.value (.lit .void)))
+          rw [hgu.put hh (lookup hut hA)]
+          have safe := hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩
+          exact outSafe_next.mpr fun m hm => safe m (by omega)
     · exact fail _
     · exact fail _
   | _ => exact fail _

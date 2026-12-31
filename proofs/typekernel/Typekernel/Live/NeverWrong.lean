@@ -426,6 +426,8 @@ theorem works {M : Module} (ready : Ready M) {j : Judg} (h : Ok M j) : Works j :
     refine outSafe_next.mpr (run _ (le_refl _) (.recIn heap.length (.cell heap.length :: ρ) u.erase :: frames) _ fine
       ((hf.mono hle).push hgn (fun _ => rfl) fun x hx _ frames hf v heap' c hh' hv => ?_))
     have fine' := (hgn.mono hx).write hh' (lookup hx new) (.inr (hPA.holds (hv.prog (member ht f' hPA'))))
+    show OutSafe _ (State.put ⟨c, frames, heap'⟩ heap.length v (.eval (.cell heap.length :: ρ) u.erase))
+    rw [(hgn.mono hx).put hh' (lookup hx new)]
     exact outSafe_next.mpr (ih rfl x (hgn.mono hx) _ _ f' (envu.mono hx) P hP x (le_refl x) frames _ fine'
       (hf.weaken fun _ _ hv => hv.prog (member hbody f' hP)))
   | @declare p Γ A u B l ε V hA hbody hr _ ih _ =>
@@ -457,6 +459,8 @@ theorem works {M : Module} (ready : Ready M) {j : Judg} (h : Ok M j) : Works j :
       simp only [State.step, State.eval, hv]
     have fine := (hg.mono hle).write hh (lookup hle hw) (.inr (hPA.holds (hv.prog (member ha f hPA))))
     rw [Means.base_inv (b := .void) hP] at hf
+    show OutSafe _ (State.put ⟨c, frames, heap⟩ address v (.value (.lit .void)))
+    rw [(hg.mono hle).put hh (lookup hle hw)]
     exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
   | @perform p Γ f a Q R δ ε U V hf ha hr ihf iha _ =>
     intro hp
@@ -739,13 +743,14 @@ theorem works {M : Module} (ready : Ready M) {j : Judg} (h : Ok M j) : Works j :
       rw [List.getElem?_append_right (by simpa using hle)]
       simpa using hm
     have step : State.resume ⟨c, frames, heap⟩ y (.store i (.data d 0 (List.replicate ps.argCount .hole ++ parts))) =
-        if State.isLocked heap m then State.fail ⟨c, frames, heap⟩ "immutable" else .next ⟨.value (.lit .void), frames, heap.set m y⟩ := by
+        if State.isLocked heap m then State.fail ⟨c, frames, heap⟩ "immutable" else State.put ⟨c, frames, heap⟩ m y (.value (.lit .void)) := by
       simp only [State.resume, at_i]
     rw [step]
     split
     · exact hf.fail hh c "immutable"
     have fine := hgw.write hh hslot (.inr ((hPA.same j).holds (hy.prog (member ha f hPA))))
     rw [Means.base_inv (b := .void) hQ] at hf
+    rw [hgw.put hh hslot]
     exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
   | @downData p Γ x q d ps U D hD hT hx hq hr ihx _ _ =>
     intro hp
@@ -795,6 +800,10 @@ theorem works {M : Module} (ready : Ready M) {j : Judg} (h : Ok M j) : Works j :
     intro hp
     refine fun s hg σ ρ f r P hP => ?_
     exact iht hp s hg σ ρ f r P (hP.join (e.join f.fills).symm)
+  | the _ _ iht _ =>
+    intro hp
+    refine fun s hg σ ρ f r P hP => ?_
+    exact (iht hp s hg σ ρ f r P hP).weakenFrom fun _ _ _ hv => Out.join hP hv (Join.one (.the (.refl _))).symm
   | @up p Γ t A B _ ε U ht hs hB iht _ _ =>
     intro hp
     refine fun s hg σ ρ f r Q hQ => ?_

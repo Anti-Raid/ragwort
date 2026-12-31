@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::rejects;
+use common::{accepts, rejects};
 
 #[test]
 fn an_absent_key_gives_nil() {
@@ -375,4 +375,31 @@ fn what_an_argument_was_checked_with_stays() {
          (define: (f) -> Int (both 1 (lambda (x) (+ x 1)) (lambda () (cons \"s\" 2))))",
         "expected `(Pair Int Int)`, got `(Pair String Int)`",
     )]);
+}
+
+#[test]
+fn typed_code_cannot_use_make_typed_table() {
+    let message = "`make-typed-table` is only for untyped code";
+    rejects(&[
+        ("(define: (f [type Any]) -> Any (make-typed-table type 1))", message),
+        ("(define: (f [type Any]) -> Any (let ((make make-typed-table)) (make type 1)))", message),
+        ("(define: (f [use (-> (Any) Any)]) -> Any (use make-typed-table))", message),
+        ("(define: (f [type Any]) -> Any (apply make-typed-table type '(1)))", message),
+        ("(define: (f) -> Any (list make-typed-table))", message),
+        ("(define: f Any make-typed-table)", message),
+        ("(define: (f) -> Any (inst make-typed-table Int))", "`make-typed-table` has 0 type variables"),
+        ("(define: (f [type Any]) -> Any (lambda () (make-typed-table type 1)))", message),
+        ("(define: (g) -> Any (typed-lambda ([type Any]) -> Any (make-typed-table type 1)))", message),
+        ("(rg/typed) (define (f type) (make-typed-table type 1))", message),
+    ]);
+}
+
+#[test]
+fn untyped_code_can_use_make_typed_table() {
+    accepts(&[
+        "(define (f type) (make-typed-table type 1))",
+        "(define: (g) -> Int 1) (define (f type) (make-typed-table type (g)))",
+        "(define (f type) (make-typed-table type 1)) (define: (g [type Any]) -> Any (f type))",
+        "(define make make-typed-table)",
+    ]);
 }

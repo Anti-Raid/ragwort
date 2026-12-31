@@ -25,7 +25,7 @@ def erase : Term → Term
     | .arg .erased | .letIn .erased _ => node g hole b.erase
     | .arg _ | .letIn _ _ => node g a.erase b.erase
     | .body _ | .assert _ | .field _ | .declare | .fix _ | .again _ => node g a.erase done
-    | .up | .down => b.erase
+    | .up | .the | .down => b.erase
     | .evidence => a.erase
     | .ret _ | .all | .boxOf | .nullable | .effect | .resumption | .eq | .sides | .part | .proof | .absurd => hole
   | bind g _ b =>

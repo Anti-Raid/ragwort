@@ -47,7 +47,7 @@ theorem types_same {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : TypeSam
     rw [inst_cons, inst_cons]
     exact ih _ _ (f.add h1 h2 (sorted hA σ τ f) (fun _ => ha) (fun _ h => by cases h; exact .refl _) fun _ h => by cases h; exact .refl _)
   | iteTotal _ _ _ _ _ _ _ _ _ _ _ ih | iteTruthy _ _ _ _ _ _ _ _ _ _ _ _ _ ih | iteProg _ _ _ _ _ _ _ _ _ _ ih => exact ih
-  | refl h | proof _ h | absurd h | up _ _ h | widen _ _ h | down _ _ _ h | conv _ _ h => exact sorted h
+  | refl h | proof _ h | absurd h | up _ _ h | the _ h | widen _ _ h | down _ _ _ h | conv _ _ h => exact sorted h
   | passes h => exact silent (.passes h) fun _ => .eq _ _
   | cast _ _ hb hB =>
     intro σ τ f

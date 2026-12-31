@@ -1,4 +1,4 @@
-import Typekernel.CompareSound
+import Typekernel.TrackedSteps
 
 /-!
 # How the kernel compares: each answer is right
@@ -129,6 +129,9 @@ theorem right_args {as bs T B : Term} (h : compare M (n + 1) (.args Γ as bs T) 
 
 theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads Γ a b) = some T) : Right M (.heads Γ a b) T := by
   intro A B ha hb
+  -- If the variables have no values, then all terms are equal.
+  by_cases possible : Possible Γ
+  case neg => exact ⟨fun σ τ f => (possible ⟨σ, τ, f⟩).elim, fun σ τ f => (possible ⟨σ, τ, f⟩).elim, fun σ τ f => (possible ⟨σ, τ, f⟩).elim⟩
   simp only [compare] at h
   split at h
   · split at h
@@ -161,7 +164,7 @@ theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads
       obtain ⟨S, h1, h⟩ := Option.bind_eq_some_iff.mp h
       obtain ⟨d1, ps1, T1, A1, D1, C1, v1, hD1, hC1, hT1, _, at1, s1⟩ := ha.field_inv
       obtain ⟨d2, ps2, T2, A2, D2, C2, v2, hD2, hC2, hT2, _, at2, s2⟩ := hb.field_inv
-      obtain ⟨e, t1, t2⟩ := trusted_heads ih k h1 (eval_tracked k n v1) (eval_tracked k n v2)
+      obtain ⟨e, t1, t2⟩ := trusted_heads ih k h1 (eval_tracked hM possible k n v1) (eval_tracked hM possible k n v2)
       have e := (e.equalLeft (eval_equal false n Γ _).symm).equal (eval_equal false n Γ _).symm
       have step := eval_equal true n Γ S
       split at h
@@ -193,6 +196,24 @@ theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads
     · rename_i A' v B' w c
       cases h
       simp only [Bool.or_eq_true, Bool.and_eq_true] at c
+      obtain ⟨v1, a1, s1⟩ := ha.the_inv
+      obtain ⟨v2, b1, s2⟩ := hb.the_inv
+      have sAB : SameIn Γ T B' := by
+        rcases c.1 with q | q
+        · exact v1.sameType.equal (quick_equal n q)
+        · exact (trusted_types ih k q a1 b1).same
+      have e : EqualIn Γ v w T := by
+        rcases c.2 with q | q
+        · exact v1.equal.equal (quick_equal n q)
+        · exact trusted_same ih k q v1 (v2.conv sAB.symm) sAB.left
+      have s1' : Equal Γ v (the T v) := .symm .the
+      have s2' : Equal Γ w (the B' w) := .symm .the
+      exact ⟨(e.equal s2').equalLeft s1', s1, sAB.trans s2⟩
+    · cases h
+  · split at h
+    · rename_i A' v B' w c
+      cases h
+      simp only [Bool.or_eq_true, Bool.and_eq_true] at c
       obtain ⟨B1, v1, wide, s1⟩ := ha.up_inv
       obtain ⟨B2, v2, _, s2⟩ := hb.up_inv
       have step := quick_equal n c.1
@@ -200,7 +221,7 @@ theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads
         rcases c.2 with q | q
         · exact v1.equal.equal (quick_equal n q)
         · obtain ⟨S, q⟩ := holds_some q
-          obtain ⟨e, t1, _⟩ := trusted_heads ih k q (eval_tracked k n v1) (eval_tracked k n v2)
+          obtain ⟨e, t1, _⟩ := trusted_heads ih k q (eval_tracked hM possible k n v1) (eval_tracked hM possible k n v2)
           exact ((e.equalLeft (eval_equal false n Γ v).symm).equal (eval_equal false n Γ w).symm).conv t1
       refine ⟨fun σ τ f => ?_, s1, (s2.symm.equal step.symm).symm⟩
       obtain ⟨P, h1, _, h3⟩ := e σ τ f
@@ -269,16 +290,18 @@ theorem right_teles {T S r : Term} (h : compare M (n + 1) (.teles Γ T S) = some
           fun _ _ _ _ _ h => extra _ _ _ _ h⟩
   · cases h
 
-theorem right_types {A B r : Term} (h : compare M (n + 1) (.types Γ A B) = some r) : Right M (.types Γ A B) r := by
+theorem right_types (hM : Facts M) {A B r : Term} (h : compare M (n + 1) (.types Γ A B) = some r) : Right M (.types Γ A B) r := by
   intro hA hB
+  by_cases possible : Possible Γ
+  case neg => exact ⟨0, fun σ τ f => (possible ⟨σ, τ, f⟩).elim⟩
   simp only [compare] at h
   have h := when_true h
   obtain ⟨s, hA⟩ := hA.type_inv
   obtain ⟨s', hB⟩ := hB.type_inv
   have eA := eval_equal false n Γ A
   have eB := eval_equal false n Γ B
-  have hA' := eval_tracked k n hA
-  have hB' := eval_tracked k n hB
+  have hA' := eval_tracked hM possible k n hA
+  have hB' := eval_tracked hM possible k n hB
   simp only [Bool.or_eq_true, Bool.and_eq_true] at h
   rcases h with (h | ⟨⟨h1, h2⟩, h⟩) | h
   · exact .of_sort (hA.equal.equal (quick_equal n h))
@@ -560,6 +583,8 @@ theorem taken_right {a t A : Term} (h : taken n Γ a = some t) (ha : Tracked M (
 
 theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.waiting Γ a b A) = some r) : Right M (.waiting Γ a b A) r := by
   intro ha hb sA
+  by_cases possible : Possible Γ
+  case neg => exact fun σ τ f => (possible ⟨σ, τ, f⟩).elim
   simp only [compare] at h
   split at h
   · have step {c : Term} (hc : Tracked M (.term Γ c A)) : Tracked M (.term Γ ((taken n Γ c).getD c) A) ∧ EqualIn Γ c ((taken n Γ c).getD c) A := by
@@ -592,7 +617,7 @@ theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.w
         obtain ⟨r, h2⟩ := holds_some h2
         obtain ⟨d1, ps1, B1, D1, v1, hD1, _, arms1, _, s1⟩ := ha.mat_inv
         obtain ⟨d2, ps2, B2, D2, v2, hD2, _, arms2, _, s2⟩ := hb.mat_inv
-        obtain ⟨e, t1, t2⟩ := trusted_heads ih k h1 (eval_tracked k n v1) (eval_tracked k n v2)
+        obtain ⟨e, t1, t2⟩ := trusted_heads ih k h1 (eval_tracked hM possible k n v1) (eval_tracked hM possible k n v2)
         have step := eval_equal true n Γ S
         rw [hS] at step
         have sS := t1.left.equal step
@@ -633,10 +658,10 @@ theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.w
       obtain ⟨r, h2⟩ := holds_some h2
       obtain ⟨T1, S1, B1, f1, he1, as1, g1, _, s1⟩ := ha.app_inv
       obtain ⟨T2, S2, B2, f2, he2, as2, g2, _, s2⟩ := hb.app_inv
-      obtain ⟨U1, X1, F1, total1, _, t1⟩ := f1.fix_inv
-      obtain ⟨U2, X2, F2, total2, _, t2⟩ := f2.fix_inv
-      have F1 := eval_tracked k n F1
-      have F2 := eval_tracked k n F2
+      obtain ⟨U1, X1, _, F1, total1, _, t1⟩ := f1.fix_inv
+      obtain ⟨U2, X2, _, F2, total2, _, t2⟩ := f2.fix_inv
+      have F1 := bare_tracked (eval_tracked hM possible k n F1)
+      have F2 := bare_tracked (eval_tracked hM possible k n F2)
       rw [ht] at F1 F2
       obtain ⟨V1, _, v1, e1, w1⟩ := F1.fn_form (.inl ⟨_, _, _, rfl⟩)
       obtain ⟨V2, _, v2, e2, w2⟩ := F2.fn_form (.inl ⟨_, _, _, rfl⟩)
@@ -649,6 +674,8 @@ theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.w
 
 theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same Γ a b A) = some r) : Right M (.same Γ a b A) r := by
   intro ha hb s
+  by_cases possible : Possible Γ
+  case neg => exact fun σ τ f => (possible ⟨σ, τ, f⟩).elim
   simp only [compare] at h
   have h := when_true h
   have step := eval_equal true n Γ A
@@ -658,6 +685,7 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
   have hb := hb.conv s
   have s := s.right
   generalize eval true n Γ A = A' at h ha hb s
+  have out (t : Term) : Equal Γ (bare (eval false n Γ t)) t := .symm (.trans (eval_equal false n Γ t) (bare_equal _))
   simp only [Bool.or_eq_true] at h
   rcases h with (h | h) | h
   · exact ha.equal.equal (quick_equal n h)
@@ -667,10 +695,15 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
     rcases h with h | h
     · exact (trusted_types ih k h (.type ha) (.type hb)).at_sort ha.equal hb.equal
     · obtain ⟨r, h⟩ := holds_some h
-      exact ((ih _ r h k (eval_tracked k n ha) (eval_tracked k n hb) s).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
+      exact (((ih _ r h k (bare_tracked (eval_tracked hM possible k n ha)) (bare_tracked (eval_tracked hM possible k n hb)) s).equalLeft (out a)).equal (out b))
   · split at h
     · rename_i he
       obtain ⟨e, he⟩ := Option.isSome_iff_exists.mp he
+      simp only [Bool.or_eq_true] at h
+      rcases h with h | h
+      case inr =>
+        obtain ⟨r, h⟩ := holds_some h
+        exact (((ih _ r h k (bare_tracked (eval_tracked hM possible k n ha)) (bare_tracked (eval_tracked hM possible k n hb)) s).equalLeft (out a)).equal (out b))
       obtain ⟨r, h⟩ := holds_some h
       have calls := ih _ r h k A' e he ha hb .done (s.calls he)
       intro σ τ f
@@ -685,10 +718,10 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
         obtain ⟨e, t, _⟩ := trusted_heads ih k h ha hb
         exact e.conv t
       · obtain ⟨T, h⟩ := holds_some (Bool.and_eq_true _ _ ▸ h).2
-        obtain ⟨e, t, _⟩ := trusted_heads ih k h (eval_tracked k n ha) (eval_tracked k n hb)
+        obtain ⟨e, t, _⟩ := trusted_heads ih k h (eval_tracked hM possible k n ha) (eval_tracked hM possible k n hb)
         exact ((e.conv t).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
       · obtain ⟨r, h⟩ := holds_some h
-        exact ((ih _ r h k (eval_tracked k n ha) (eval_tracked k n hb) s).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
+        exact (((ih _ r h k (bare_tracked (eval_tracked hM possible k n ha)) (bare_tracked (eval_tracked hM possible k n hb)) s).equalLeft (out a)).equal (out b))
       · split at h
         · split at h
           · split at h
@@ -725,7 +758,7 @@ theorem compare_right {M : Module} (hM : Facts M) (n : Nat) : Trusted M n := by
     | same => exact right_same ih k hM h
     | calls => exact right_calls ih k h
     | fields => exact right_fields ih k h
-    | types => exact right_types ih k h
+    | types => exact right_types ih k hM h
     | teles => exact right_teles ih k h
     | heads => exact right_heads ih k hM h
     | args => exact right_args ih k h
