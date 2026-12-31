@@ -365,9 +365,9 @@ impl<'gc> SyntaxMeta<'gc> {
         Ok(Self(objects::SyntaxMeta::new(mc, kind.tag(), context.map(|inner| inner.0), origin.map(|inner| inner.0), Value::NULL)?))
     }
 
-    /// Returns this metadata with `notes` in place of its notes.
-    fn with_notes(self, mc: &Mutation<'gc>, notes: Value<'gc>) -> Result<Self, OutOfMemory> {
-        Ok(Self(objects::SyntaxMeta::new(mc, self.0.kind(mc), self.0.context(mc), self.0.origin(mc), notes)?))
+    /// Returns this metadata with `properties` in place of its properties.
+    fn with_properties(self, mc: &Mutation<'gc>, properties: Value<'gc>) -> Result<Self, OutOfMemory> {
+        Ok(Self(objects::SyntaxMeta::new(mc, self.0.kind(mc), self.0.context(mc), self.0.origin(mc), properties)?))
     }
 
     /// Returns `None` if the stored tag is invalid.
@@ -439,19 +439,20 @@ impl<'gc> Syntax<'gc> {
         Some(self.0.binding(mc)).filter(|&binding| binding != Value::FALSE)
     }
 
-    /// Returns the list of the notes that were written on this identifier itself, the newest first. Each is `(key)` or `(key datum)`, as a list or the syntax object of one, where
+    /// Returns the list of the properties that were written on this syntax itself, the newest first. Each is `(key)` or `(key datum)`, as a list or the syntax object of one, where
     /// `key` is an identifier.
-    pub fn notes(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        self.metadata(mc).map_or(Value::NULL, |meta| meta.0.notes(mc))
+    pub fn properties(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        self.metadata(mc).map_or(Value::NULL, |meta| meta.0.properties(mc))
     }
 
-    /// Returns this identifier with `notes` in place of its notes. See [`Syntax::notes`].
-    pub fn with_notes(self, mc: &Mutation<'gc>, notes: Value<'gc>) -> Result<Self, OutOfMemory> {
+    /// Returns this syntax with `properties` in place of its properties. See [`Syntax::properties`].
+    pub fn with_properties(self, mc: &Mutation<'gc>, properties: Value<'gc>) -> Result<Self, OutOfMemory> {
         let meta = match self.metadata(mc) {
-            Some(meta) => Some(meta.with_notes(mc, notes)?),
-            None => None,
+            Some(meta) => meta,
+            // A literal can have no metadata.
+            None => SyntaxMeta::new(mc, SyntaxKind::Literal, None, None)?,
         };
-        Self::bound(mc, self.datum(mc), self.span(mc), meta, self.binding(mc))
+        Self::bound(mc, self.datum(mc), self.span(mc), Some(meta.with_properties(mc, properties)?), self.binding(mc))
     }
 
     /// Returns `None` if the stored tag is invalid.

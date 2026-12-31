@@ -880,8 +880,8 @@ fn trim_releases_the_free_pages_that_a_collection_keeps() {
     let kept = arena.committed_bytes();
     assert!(kept >= arena.nursery(), "a collection keeps a nursery's worth of free pages: {kept} bytes committed");
     arena.trim();
-    // What is left holds the 1000 pairs of 24 bytes each: four 16 KB pages, or 64 KB of smaller pages.
-    assert!(arena.committed_bytes() <= (4 * PAGE * 8).max(64 << 10), "{} bytes committed after the trim", arena.committed_bytes());
+    // What is left holds the 1000 pairs of 24 bytes each, in at most 64 KB of pages.
+    assert!(arena.committed_bytes() <= 64 << 10, "{} bytes committed after the trim", arena.committed_bytes());
     assert!(arena.used() < kept / 4, "{} bytes charged after the trim", arena.used());
     assert_eq!(sum(&mut arena), (1000 * 999 / 2, 1000));
     // The arena allocates and collects as before.

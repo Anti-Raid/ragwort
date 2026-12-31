@@ -60,7 +60,7 @@ pub enum View<'gc> {
     Vector(Vec<Stx>),
 }
 
-/// The bytes charged for each entry of `Tree::origins` and `Tree::notes`.
+/// The bytes charged for each entry of `Tree::origins` and `Tree::properties`.
 const ORIGIN: usize = 16;
 
 pub struct Tree<'a, 'gc> {
@@ -72,13 +72,13 @@ pub struct Tree<'a, 'gc> {
     abbreviations: Vec<Symbol<'gc>>,
     /// The binding value of each identifier that came from the expansion of another module, keyed by the identifier's node. See [`Tree::origin`].
     origins: Map<u32, Value<'gc>>,
-    /// The list of the notes on each identifier that has some, keyed by the identifier's node. See [`Tree::notes`].
-    notes: Map<u32, Stx>,
+    /// The list of the properties on each part that has some, keyed by its node. See [`Tree::properties`].
+    properties: Map<u32, Stx>,
 }
 
 impl<'a, 'gc> Tree<'a, 'gc> {
     pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>, hasher: Seeded) -> Result<Self, OutOfMemory> {
-        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc, hasher)?, abbreviations, origins: Map::with_hasher(hasher), notes: Map::with_hasher(hasher) })
+        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc, hasher)?, abbreviations, origins: Map::with_hasher(hasher), properties: Map::with_hasher(hasher) })
     }
 
     /// Returns a mark of the nodes and scopes so far.
@@ -90,14 +90,14 @@ impl<'a, 'gc> Tree<'a, 'gc> {
     /// be used afterwards.
     pub fn roll_back(&mut self, mark: &Mark) {
         // The work is that of the nodes made since the mark. The maps also hold those of every earlier form.
-        let before = self.origins.len() + self.notes.len();
+        let before = self.origins.len() + self.properties.len();
         if before > 0 {
             for node in mark.nodes..self.nodes.len() as u32 {
                 self.origins.remove(&node);
-                self.notes.remove(&node);
+                self.properties.remove(&node);
             }
         }
-        self.scopes.refund((before - self.origins.len() - self.notes.len()) * ORIGIN);
+        self.scopes.refund((before - self.origins.len() - self.properties.len()) * ORIGIN);
         self.nodes.truncate(mark.nodes as usize);
         self.kids.truncate(mark.kids as usize);
         self.scopes.roll_back(&mark.scopes);
@@ -139,39 +139,58 @@ impl<'a, 'gc> Tree<'a, 'gc> {
         self.origins.get(&id.node).copied()
     }
 
-    /// Returns the list of the notes that are written on the identifier `id` itself, the newest first, if there are any. Each is `(key)` or `(key datum)`. The scopes of `id` are
-    /// also added to the names in them.
-    pub fn notes(&mut self, id: Stx) -> Result<Option<Stx>, OutOfMemory> {
-        let Some(&(mut notes)) = self.notes.get(&id.node) else { return Ok(None) };
-        notes.ops = self.scopes.compose(notes.ops, id.ops)?;
-        Ok(Some(notes))
+    /// Returns the list of the properties that are written on `stx` itself, the newest first, if there are any. Each is `(key)` or `(key datum)`. The scopes of `stx` are also added to the
+    /// names in them.
+    pub fn properties(&mut self, stx: Stx) -> Result<Option<Stx>, OutOfMemory> {
+        let Some(&(mut properties)) = self.properties.get(&stx.node) else { return Ok(None) };
+        properties.ops = self.scopes.compose(properties.ops, stx.ops)?;
+        Ok(Some(properties))
     }
 
-    /// Returns the identifier `id` with the list `notes` in place of its notes, or without notes.
-    pub fn with_notes(&mut self, id: Stx, notes: Option<Stx>) -> Result<Stx, OutOfMemory> {
-        let (scopes, origin) = (self.scopes_of(id)?, self.origin(id));
-        let node = self.node(id);
-        let made = self.make(node.shape, scopes, node.span)?;
+    /// Returns whether `stx` has properties of its own.
+    pub fn has_properties(&self, stx: Stx) -> bool {
+        self.properties.contains_key(&stx.node)
+    }
+
+    /// Returns `stx` with the list `properties` in place of its properties, or without properties.
+    pub fn with_properties(&mut self, stx: Stx, properties: Option<Stx>) -> Result<Stx, OutOfMemory> {
+        let (scopes, origin) = (self.scopes_of(stx)?, self.origin(stx));
+        let node = self.node(stx);
+        // The new node has no pending operations, since the properties have theirs already. So the items get them here.
+        let shape = match node.shape {
+            Shape::List { first, len, dotted } if stx.ops != Ops::NONE => {
+                let items = self.kids_of(stx, first, len)?;
+                let (first, len) = self.parts(items)?;
+                Shape::List { first, len, dotted }
+            }
+            Shape::Vector { first, len } if stx.ops != Ops::NONE => {
+                let items = self.kids_of(stx, first, len)?;
+                let (first, len) = self.parts(items)?;
+                Shape::Vector { first, len }
+            }
+            shape => shape,
+        };
+        let made = self.make(shape, scopes, node.span)?;
         if let Some(origin) = origin {
             self.set_origin(made, origin)?;
         }
-        if let Some(notes) = notes {
+        if let Some(properties) = properties {
             self.scopes.charge(ORIGIN)?;
-            self.notes.insert(made.node, notes);
+            self.properties.insert(made.node, properties);
         }
         Ok(made)
     }
 
-    /// Returns the identifier `id` with `note` in front of its notes.
-    pub fn with_note(&mut self, id: Stx, note: Stx) -> Result<Stx, OutOfMemory> {
-        let mut notes = vec![note];
-        if let Some(others) = self.notes(id)?
+    /// Returns `stx` with `property` in front of its properties.
+    pub fn with_property(&mut self, stx: Stx, property: Stx) -> Result<Stx, OutOfMemory> {
+        let mut properties = vec![property];
+        if let Some(others) = self.properties(stx)?
             && let View::List(others, _) = self.view(others)?
         {
-            notes.extend(others);
+            properties.extend(others);
         }
-        let notes = self.list(&notes, None, self.span(note))?;
-        self.with_notes(id, Some(notes))
+        let properties = self.list(&properties, None, self.span(property))?;
+        self.with_properties(stx, Some(properties))
     }
 
     pub fn datum(&mut self, value: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
@@ -351,16 +370,13 @@ impl<'gc> Build<'gc> for Tree<'_, 'gc> {
         Tree::list(self, &[name, datum], None, span)
     }
 
-    fn is_note(&self, node: Stx) -> bool {
+    fn is_property(&self, node: Stx) -> bool {
         let Shape::List { first, len: 1 | 2, dotted: false } = self.node(node).shape else { return false };
         self.symbol(self.kids[first as usize]).is_some()
     }
 
-    fn marked(&mut self, id: Stx, note: Stx) -> Result<Option<Stx>, OutOfMemory> {
-        if self.symbol(id).is_none() {
-            return Ok(None);
-        }
-        self.with_note(id, note).map(Some)
+    fn marked(&mut self, node: Stx, property: Stx) -> Result<Stx, OutOfMemory> {
+        self.with_property(node, property)
     }
 
     fn literal_value(&self, node: Stx) -> Option<Value<'gc>> {

@@ -82,7 +82,7 @@ work. Names in backticks are the Rust items, so you can jump straight to the cod
 
 | Unit | Words | Bytes | Constant |
 |---|---|---|---|
-| Page | 512 (2048 with the `pages-16k` feature) | 4 KiB | `PAGE` |
+| Page | 512 | 4 KiB | `PAGE` |
 | Line | 16 | 128 | `LINE` |
 | Card | 64 | 512 | `CARD` |
 

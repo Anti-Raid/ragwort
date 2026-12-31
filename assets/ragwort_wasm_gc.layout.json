@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x58049def3ca24e6e",
+  "stamp": "0x4ebfd6881e8c6880",
   "objects": {
     "pair": {
       "number": 15,
@@ -533,7 +533,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x4e47d9d003d02ca1" },
+  "intrinsics": { "type": "u64", "value": "0xfec0f44999590f68" },
   "kind_names": { "type": "u64", "value": "0x397f06e79e2d5c1f" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1138,10 +1138,10 @@
   "intrinsic.bound-identifier=?.args_max": { "type": "i32", "value": 2 },
   "intrinsic.free-identifier=?.args_min": { "type": "u64", "value": 2 },
   "intrinsic.free-identifier=?.args_max": { "type": "i32", "value": 2 },
-  "intrinsic.syntax-note.args_min": { "type": "u64", "value": 2 },
-  "intrinsic.syntax-note.args_max": { "type": "i32", "value": 2 },
-  "intrinsic.syntax-with-note.args_min": { "type": "u64", "value": 4 },
-  "intrinsic.syntax-with-note.args_max": { "type": "i32", "value": 4 },
+  "intrinsic.syntax-property.args_min": { "type": "u64", "value": 2 },
+  "intrinsic.syntax-property.args_max": { "type": "i32", "value": 2 },
+  "intrinsic.syntax-with-property.args_min": { "type": "u64", "value": 3 },
+  "intrinsic.syntax-with-property.args_max": { "type": "i32", "value": 3 },
   "intrinsic.generate-temporaries.args_min": { "type": "u64", "value": 2 },
   "intrinsic.generate-temporaries.args_max": { "type": "i32", "value": 2 },
   "intrinsic.make-syntax-error.args_min": { "type": "u64", "value": 2 },

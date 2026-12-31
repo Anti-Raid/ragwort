@@ -133,16 +133,18 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) in_transformer: bool,
     /// True while expanding code that runs during expansion: a transformer expression or a `define-for-syntax` definition.
     pub compile_time: bool,
-    /// Whether the core forms get notes, see [`Core::Note`](ragwort_compiler::front::Core::Note). A load has none.
+    /// Whether the core forms get properties, see [`Core::Property`](ragwort_compiler::front::Core::Property). A load has none.
     pub(crate) noting: bool,
-    /// The notes on each local variable as data, innermost first, if the core forms get notes.
-    pub(crate) local_notes: HashMap<Var, Vec<Value<'gc>>>,
+    /// The properties on each local variable as data, innermost first, if the core forms get properties.
+    pub(crate) local_properties: HashMap<Var, Vec<Value<'gc>>>,
     /// The box of each compile-time variable. Code reads and assigns the variable through its box, which is a constant of the code.
     pub compile_vars: Vec<Value<'gc>>,
     /// Parallel to `compile_vars`: whether another module defines the variable. Such a variable can't be assigned, as any import.
     pub(crate) compile_imported: Vec<bool>,
     /// The boxes that the procedure of a compile-time variable reads other procedures from, by the bits of the variable's own box. Only for those that keep nothing themselves. See [`Engine::keeps_nothing`].
     pub(crate) compile_keeps_nothing: Map<u64, Vec<Value<'gc>>>,
+    /// The metadata of the identifiers in packed properties. See [`Engine::settle_properties`].
+    pub(crate) plain_id: Option<SyntaxMeta<'gc>>,
     /// Cache mapping `slot` to `compile_vars` index for compile-time variables of other files of this module.
     shared_vars: Map<u32, u32>,
     /// Cache mapping `(module_bits, slot)` to `compile_vars` index for imported compile-time variables.
@@ -277,10 +279,11 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             in_transformer: false,
             compile_time: false,
             noting: false,
-            local_notes: HashMap::new(),
+            local_properties: HashMap::new(),
             compile_vars: Vec::new(),
             compile_imported: Vec::new(),
             compile_keeps_nothing: Map::with_hasher(hasher),
+            plain_id: None,
             shared_vars: Map::with_hasher(hasher),
             imported_vars: Map::with_hasher(hasher),
             fuel: MACRO_FUEL,
@@ -752,15 +755,15 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(self.bindings.bind(&mut self.tree.scopes, key(symbol, self.mc), set, binding)?)
     }
 
-    /// Allocates a local variable for the identifier `id` and binds `id` to it. The variable gets the notes on `id`. If the variable is later bound to a lambda, error reports show the lambda under this name.
+    /// Allocates a local variable for the identifier `id` and binds `id` to it. The variable gets the properties on `id`. If the variable is later bound to a lambda, error reports show the lambda under this name.
     pub fn local(&mut self, id: Stx) -> Result<Var, ExpandError> {
         let var = match self.tree.symbol(id) {
             Some(name) => self.module.locals().named(name.value(self.mc)),
             None => self.fresh(),
         };
         self.bind(id, Binding::Local(var))?;
-        let notes = self.notes_on(id)?;
-        self.note_locals(var, &notes)?;
+        let properties = self.properties_on(id)?;
+        self.add_local_properties(var, &properties)?;
         Ok(var)
     }
 
@@ -785,8 +788,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Position::of(self.mc, self.tree.span(stx))
     }
 
-    /// Returns whether the core forms being made get notes. Code that runs during expansion is compiled, so it gets none.
-    pub(crate) fn has_notes(&self) -> bool {
+    /// Returns whether the core forms being made get properties. Code that runs during expansion is compiled, so it gets none.
+    pub(crate) fn core_has_properties(&self) -> bool {
         self.noting && !self.compile_time
     }
 
@@ -860,6 +863,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
 
     /// Seals binding references, finalizes the module, and patches cached binding values.
     pub fn finish(mut self) -> Result<Gc<'gc, Module>, OutOfMemory> {
+        self.settle_properties()?;
         let sealed = self.seal();
         let module = self.module.finish(self.mc)?;
         sealed.patch(self.mc, module);

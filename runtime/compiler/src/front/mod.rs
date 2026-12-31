@@ -309,11 +309,11 @@ impl<'gc> Position<'gc> {
 }
 
 impl<'gc> Core<'gc> {
-    /// Returns the expression without the notes around it. Code that asks what kind of expression this is has to ask this one.
+    /// Returns the expression without the properties around it. Code that asks what kind of expression this is has to ask this one.
     pub fn bare(&self) -> &Self {
         let mut core = self;
-        while let Core::Note(note) = core {
-            core = &note.value;
+        while let Core::Property(property) = core {
+            core = &property.value;
         }
         core
     }
@@ -372,13 +372,13 @@ pub struct Guard<'gc> {
     pub traced: bool,
 }
 
-/// The parts of a [`Core::Note`].
+/// The parts of a [`Core::Property`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Note<'gc> {
+pub struct Property<'gc> {
     /// Where the expression is in the source.
     pub span: SyntaxSpan<'gc>,
-    /// The note as data, `(key)` or `(key datum)`, or `None` if only the place is known. Nothing here knows what a key means.
-    pub note: Option<Value<'gc>>,
+    /// The property as data, `(key)` or `(key datum)`, or `None` if only the place is known. Nothing here knows what a key means.
+    pub property: Option<Value<'gc>>,
     pub value: Core<'gc>,
 }
 
@@ -451,7 +451,7 @@ pub enum Core<'gc> {
     /// Reference to an imported binding; calls to imported procedures with an inline template are inlined.
     Import(module::Import<'gc>),
     /// An expression with what the source says about it. It means what the expression means: the compiler looks through it, see [`Core::bare`].
-    Note(Box<Note<'gc>>),
+    Property(Box<Property<'gc>>),
 }
 
 impl Core<'_> {
@@ -497,7 +497,7 @@ impl Core<'_> {
                 take(body, out);
             }
             Core::Set(_, value) => take(value, out),
-            Core::Note(note) => take(&mut note.value, out),
+            Core::Property(property) => take(&mut property.value, out),
             Core::App(function, args, _) => {
                 take(function, out);
                 args.iter_mut().for_each(|arg| take(arg, out));
@@ -537,7 +537,7 @@ impl<'gc> Core<'gc> {
                 out.push(body);
             }
             Core::Set(_, value) => out.push(value),
-            Core::Note(note) => out.push(&note.value),
+            Core::Property(property) => out.push(&property.value),
             Core::App(function, args, _) => {
                 out.push(function);
                 out.extend(args.iter());

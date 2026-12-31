@@ -12,9 +12,9 @@ ragwort-compiler = { path = "../../compiler", default-features = false }
 
 [dev-dependencies]
 # The tests load their sources, and the libraries, inside the wasm runtime, on wasmtime, and run them there.
-ragwort = { path = "../../../crates/wasm/ragwort" }
-ragwort-wasm-engine = { path = "../../../crates/wasm/engine" }
-ragwort-wasm-wasmtime = { path = "../../../crates/wasm/wasmtime" }
+ragwort = { path = "../../../host/rust/ragwort" }
+ragwort-wasm-engine = { path = "../../../host/rust/engine" }
+ragwort-wasm-wasmtime = { path = "../../../host/rust/wasmtime" }
 
 [features]
 default = ["arena"]

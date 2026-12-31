@@ -45,20 +45,9 @@ jobs:
 
   check:
     needs: runtime
-    name: test (${{ matrix.os }}, ${{ matrix.features || 'default features' }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        features: ["", "--no-default-features"]
-        include:
-          - os: ubuntu-latest
-            features: --features ragwort-wasm-wasmtime/precompile
-          - os: ubuntu-24.04-arm
-            features: ""
-          - os: macos-latest
-            features: ""
+    # Only Linux with the default features, until the host is ready to be used on other platforms.
+    name: test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -66,41 +55,8 @@ jobs:
           name: runtime
           path: assets
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --locked --workspace --all-targets ${{ matrix.features }}
-      - run: cargo test --locked --workspace ${{ matrix.features }}
-
-  pages-16k:
-    name: test the gc with 16 KB pages
-    runs-on: ubuntu-latest
-    # Only the collector's crate: the runtime asset has 4 KB pages, so the crates that run it cannot use another size.
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --locked -p ragwort-common-types --all-targets --features pages-16k
-      - run: cargo test --locked -p ragwort-common-types --features pages-16k
-
-  freebsd:
-    needs: runtime
-    name: test (freebsd, default features)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: runtime
-          path: assets
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: "15.1"
-          envs: CARGO_TERM_COLOR RUSTFLAGS
-          prepare: |
-            pkg install -y curl python3
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy
-          run: |
-            . "$HOME/.cargo/env"
-            cargo clippy --locked --workspace --all-targets
-            cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked --workspace
 
   fuzz:
     name: fuzz the gc

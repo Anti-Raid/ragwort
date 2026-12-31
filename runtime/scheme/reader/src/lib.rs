@@ -17,8 +17,7 @@
 //!   number, such as `1.5` or `+inf.0`, is not split. `|a.b|` is a single identifier.
 //! - interpolated strings written `#~"text {datum} text"`. Each `{}` holds one datum. The string stands for
 //!   `(rg/interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
-//! - notes written `#^(key datum) x` or `#^(key) x`, and `#^"text" x` for `#^(doc "text") x`. On an identifier the note is a part of the identifier. On any other datum it stands for
-//!   `(rg/note (key datum) x)`.
+//! - properties written `#^(key datum) x` or `#^(key) x`, and `#^"text" x` for `#^(doc "text") x`. The property is a part of the syntax of `x`, which stays what it is.
 //!
 //! `;` line comments, nested `#| |#` block comments and `#;` datum comments are skipped. After
 //! `#!fold-case`, identifiers, keywords and character names are read in lower case until `#!no-fold-case`.
@@ -45,8 +44,8 @@ use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token};
 /// The form and the primitive that the reader writes for a dotted name: `a.b` reads as `(rg/intr table-ref a 'b)`.
 const DOT: [&str; 2] = ["rg/intr", "table-ref"];
 
-/// The form that the reader writes for a note on a datum that is no identifier, and the key of a note that is only a text.
-const NOTE: [&str; 2] = ["rg/note", "doc"];
+/// The key of a property that is only a text.
+const DOC: &str = "doc";
 
 use ragwort_common_types::bytevector::Bytevectors;
 use ragwort_common_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
@@ -75,11 +74,11 @@ pub trait Build<'gc> {
     /// Builds an abbreviation, such as `'datum`, around `datum`.
     fn abbreviation(&mut self, abbreviation: Abbreviation, datum: Self::Node, span: SyntaxSpan<'gc>) -> Result<Self::Node, OutOfMemory>;
 
-    /// Returns whether `node` is a note: `(key)` or `(key datum)`, where `key` is an identifier.
-    fn is_note(&self, node: Self::Node) -> bool;
+    /// Returns whether `node` is a property: `(key)` or `(key datum)`, where `key` is an identifier.
+    fn is_property(&self, node: Self::Node) -> bool;
 
-    /// Returns the identifier `id` with `note` in front of its other notes, or `None` if `id` is no identifier.
-    fn marked(&mut self, id: Self::Node, note: Self::Node) -> Result<Option<Self::Node>, OutOfMemory>;
+    /// Returns `node` with `property` in front of its other properties.
+    fn marked(&mut self, node: Self::Node, property: Self::Node) -> Result<Self::Node, OutOfMemory>;
 
     /// Returns the value of `node` if it is a literal.
     fn literal_value(&self, node: Self::Node) -> Option<Value<'gc>>;
@@ -93,8 +92,8 @@ enum Open<N> {
     List { start: usize, close: Bracket, first: usize, tail: Tail<N>, shape: Shape },
     /// A quote or other abbreviation, which wraps the next datum.
     Prefix { start: usize, end: usize, abbreviation: Abbreviation },
-    /// A `#^`, which waits for its note, and then for the datum that the note is on.
-    Note { start: usize, end: usize, note: Option<N> },
+    /// A `#^`, which waits for its property, and then for the datum that the property is on.
+    Property { start: usize, end: usize, property: Option<N> },
     /// A `#;` comment, which discards the next datum.
     Skip { start: usize, end: usize },
     /// An interpolated string. `items[first..]` holds its pieces of text and the data of its holes so far. `holes` counts the holes.
@@ -231,8 +230,8 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                     self.push(Open::Skip { start, end: self.at }, start)?;
                     continue;
                 }
-                Token::Note => {
-                    self.push(Open::Note { start, end: self.at, note: None }, start)?;
+                Token::Property => {
+                    self.push(Open::Property { start, end: self.at, property: None }, start)?;
                     continue;
                 }
                 Token::Dot => {
@@ -428,7 +427,7 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
             Some(Open::Interpolation { start: open, .. }) => {
                 Err(ReadError::new(ErrorKind::Mismatched { open: open as u32 }, start, start + 1))
             }
-            Some(Open::Prefix { start, end, .. } | Open::Note { start, end, .. } | Open::Skip { start, end }) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
+            Some(Open::Prefix { start, end, .. } | Open::Property { start, end, .. } | Open::Skip { start, end }) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
             None => Err(ReadError::new(ErrorKind::UnexpectedClose, start, start + 1)),
         }
     }
@@ -442,20 +441,14 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
                     self.open.pop();
                     node = build.abbreviation(abbreviation, node, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))?;
                 }
-                Some(&mut Open::Note { start, end, note: None }) => {
-                    let read = self.note(build, node)?;
+                Some(&mut Open::Property { start, end, property: None }) => {
+                    let read = self.property(build, node)?;
                     self.open.pop();
-                    return self.push(Open::Note { start, end, note: Some(read) }, start).map(|()| None);
+                    return self.push(Open::Property { start, end, property: Some(read) }, start).map(|()| None);
                 }
-                Some(&mut Open::Note { start, note: Some(note), .. }) => {
+                Some(&mut Open::Property { start, property: Some(property), .. }) => {
                     self.open.pop();
-                    node = match build.marked(node, note).map_err(|error| ReadError::new(error, start, self.at))? {
-                        Some(marked) => marked,
-                        None => {
-                            let form = self.identifier(build, NOTE[0], start)?;
-                            build.list(&[form, note, node], None, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))?
-                        }
-                    };
+                    node = build.marked(node, property).map_err(|error| ReadError::new(error, start, self.at))?;
                 }
                 Some(Open::Skip { .. }) => {
                     self.open.pop();
@@ -488,19 +481,19 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
         }
     }
 
-    /// Returns the note that `node`, the datum after a `#^`, writes.
-    fn note<B: Build<'gc, Node = N>>(&self, build: &mut B, node: N) -> Result<N, ReadError> {
+    /// Returns the property that `node`, the datum after a `#^`, writes.
+    fn property<B: Build<'gc, Node = N>>(&self, build: &mut B, node: N) -> Result<N, ReadError> {
         let span = build.span(node);
         let (start, end) = (span.start() as usize, span.end() as usize);
         if build.literal_value(node).is_some_and(|value| matches!(Basic::of(value), Basic::String)) {
-            let symbol = self.symbols.intern_str(&self.strings, NOTE[1]).map_err(|error| ReadError::new(error, start, end))?;
+            let symbol = self.symbols.intern_str(&self.strings, DOC).map_err(|error| ReadError::new(error, start, end))?;
             let key = build.identifier(symbol, span).map_err(|error| ReadError::new(error, start, end))?;
             return build.list(&[key, node], None, span).map_err(|error| ReadError::new(error, start, end));
         }
-        if build.is_note(node) {
+        if build.is_property(node) {
             Ok(node)
         } else {
-            Err(ReadError::new(ErrorKind::BadNote, start, end))
+            Err(ReadError::new(ErrorKind::BadProperty, start, end))
         }
     }
 
@@ -510,7 +503,7 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
             None => Ok(None),
             Some(&Open::List { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 1)),
             Some(&Open::Interpolation { start, .. }) => Err(ReadError::new(ErrorKind::Unclosed, start, start + 3)),
-            Some(&(Open::Prefix { start, end, .. } | Open::Note { start, end, .. } | Open::Skip { start, end })) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
+            Some(&(Open::Prefix { start, end, .. } | Open::Property { start, end, .. } | Open::Skip { start, end })) => Err(ReadError::new(ErrorKind::EmptyQuote, start, end)),
         }
     }
 
@@ -618,19 +611,16 @@ impl<'gc> Build<'gc> for Syntaxes<'_, 'gc> {
         Syntax::new(self.mc, datum.value(self.mc), span, Some(self.abbreviations[abbreviation as usize]))
     }
 
-    fn is_note(&self, node: Syntax<'gc>) -> bool {
+    fn is_property(&self, node: Syntax<'gc>) -> bool {
         let Some(key) = Pair::of(node.datum(self.mc)).filter(|_| node.kind(self.mc) == Some(SyntaxKind::List)) else { return false };
         let is_key = Syntax::of(key.head(self.mc)).is_some_and(|key| key.kind(self.mc) == Some(SyntaxKind::Identifier));
         let rest = key.tail(self.mc);
         is_key && (rest == Value::NULL || Pair::of(rest).is_some_and(|rest| rest.tail(self.mc) == Value::NULL))
     }
 
-    fn marked(&mut self, id: Syntax<'gc>, note: Syntax<'gc>) -> Result<Option<Syntax<'gc>>, OutOfMemory> {
-        if id.kind(self.mc) != Some(SyntaxKind::Identifier) {
-            return Ok(None);
-        }
-        let notes = self.pairs.cons(note.value(self.mc), id.notes(self.mc))?.value(self.mc);
-        id.with_notes(self.mc, notes).map(Some)
+    fn marked(&mut self, node: Syntax<'gc>, property: Syntax<'gc>) -> Result<Syntax<'gc>, OutOfMemory> {
+        let properties = self.pairs.cons(property.value(self.mc), node.properties(self.mc))?.value(self.mc);
+        node.with_properties(self.mc, properties)
     }
 
     fn literal_value(&self, node: Syntax<'gc>) -> Option<Value<'gc>> {

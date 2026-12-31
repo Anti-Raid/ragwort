@@ -54,7 +54,7 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 
 - **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `runtime/common/gc-region/src/wasm.rs`, one cast in `runtime/common/gc-region/src/boxed.rs`, and the export shims and host imports of `runtime/wasm/gc/src/abi.rs`.
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On wasm it is linear memory taken with `memory.grow`, which never shrinks: a page that a collection frees is refunded to the tenant's budget and reused, not returned to the OS. Native tests use a plain `Box<[Cell<u64>]>`.
-- **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-common-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
+- **Collector (`types/src/gc`)**: 4 KiB pages, 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
 - **Typed descriptors (`runtime/common/derive`)**: `#[derive(Object)]` generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
 
 ## 5. Core Data Structures
@@ -63,23 +63,24 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 - **Numeric tower (`runtime/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
 - **Strings (`runtime/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, and interning.
 
-## 6. Compiling in the Runtime & Host Calls (`runtime/wasm/gc`, `crates/wasm/*`)
+## 6. Compiling in the Runtime & Host Calls (`runtime/wasm/gc`, `host/rust/*`)
 
 - **Compiling**: The runtime compiles source itself (`gch_load_module`) with the `Compiler` of `ragwort-compiler`, which asks the runtime to run macro transformers (`RuntimeAccess`). The host generates no wasm.
 - **Host calls**: The runtime and its compiler support functions of the host, which a host declares with `gch_set_hosts` (`docs/split/host/host-functions-and-externals.md`). A script calls one with `(rg/host name arg ...)`, or with `(rg/host/apply name arg ... list)` to pass the elements of a list. The compiler trusts the flags `DISCARD` and `REORDER` of a declaration. In Rust, `HostFunctions::define` adds a host function, and `Runtime::start` takes the set. The function gets a `HostCall`, which reads the arguments where compiled code passed them, or pushes them and returns a `Host`. Its state arrives as an external argument, so one set serves every runtime. It can load and run code on any coroutine that is not running.
 - **Host values**: `ragwort::host` has three ways to name a value. A `GcRef` is a borrowed view that no later call can outlive, a `Slot` is a place on the runtime's stack, and a `Root` is an owned handle that keeps its value alive. `Host::push_external` gives a program an opaque external that stands for a value of the host, which lives until a full collection finds the external unreachable. Data that programs read is copied: `Host::push_shaped_table` makes a table of a `Shape`, whose keys the host makes once. Large or changing data stays on the host behind an external, and host functions read it.
 - **Async hosts**: A host call can yield to the host, which resumes the coroutine later, outside any host call. A host function does it with `Reply::HostYield` (`docs/split/host/host-functions-and-externals.md`).
 - **Wasm engines**: `ragwort-wasm-engine` holds the traits that a host needs of an engine, `Engine` and the dyn-safe `Access`. It also has every layout fact, as constants that its build script generates from `assets/ragwort_wasm_gc.layout.json`. `ragwort-wasm-wasmtime` implements the traits on wasmtime; it is the only crate with a normal dependency on wasmtime.
-- **Wasm hosts**: `ragwort` is the crate that embedders use. Its module `host` is the low-level host: `Runtime` starts a runtime and gives a `Host`, `BaseHost` works on the runtime's stack and reads objects and records in place, and `Host` adds fast paths, roots, externals, tables with a shape, loading source and printing. The module `modules` lists the sources of Scheme's libraries. An engine crate knows no host: a host gives an instance its imports through the trait `Imports` of `ragwort-wasm-engine`.
+- **Wasm hosts**: `ragwort` is the crate that embedders use. Its module `host` is the low-level host: `Runtime` starts a runtime and gives a `Host`, `BaseHost` works on the runtime's stack and reads objects and records in place, and `Host` adds fast paths, roots, externals, tables with a shape, loading source and printing. The module `modules` lists the sources of Scheme's libraries, and `expanded` reads the code of a module after its macros are expanded, for programs that check or show code ([EXPANDED-MODULES.md](EXPANDED-MODULES.md)). An engine crate knows no host: a host gives an instance its imports through the trait `Imports` of `ragwort-wasm-engine`.
 
 ## 7. Workspace Crate Map
 
-Crates compiled into the runtime asset are in `runtime/`; crates that the embedder links are in `crates/`. The two sides share no crate: the layout JSON is all that `crates/` takes from the runtime. A common crate depends only on other common crates.
+Crates compiled into the runtime asset are in `runtime/`; crates that the embedder links are in `host/rust/`. The two sides share no crate: the layout JSON is all that `host/rust/` takes from the runtime. A common crate depends only on other common crates.
 
 | Section | Crates |
 |---|---|
 | **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `derive`, `types`, `num`, `string`, `core`, `intrinsics` |
 | **Compiler** (`runtime/compiler`, `ragwort-compiler`) | one crate: `front`, `passes` and `wasm` are its modules |
-| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `engine`, `wasmtime` |
+| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `layout`, `gc` (the runtime module), `inline` (fast paths); in `host/rust/*`: `engine`, `wasmtime` |
 | **Scheme** (`runtime/scheme/*`) | `parser`, `reader`, `base`, `printer` |
-| **Embedding** | `ragwort` (in `crates/wasm/ragwort`): the module `host`, with the sources of Scheme's libraries in `host::modules`; the embedding API is being redone on top of it |
+| **Embedding** | `ragwort` (in `host/rust/ragwort`): the module `host`, with the sources of Scheme's libraries in `host::modules`; the embedding API is being redone on top of it |
+| **Plugins** (`plugins/*`) | programs on top of ragwort, each a workspace of its own: [`typed-ragwort`](../plugins/typed-ragwort/README.md) checks types |

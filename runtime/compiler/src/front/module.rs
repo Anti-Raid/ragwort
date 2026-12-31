@@ -55,8 +55,8 @@ pub struct Interface {
     hidden: HashMap<u32, (Box<str>, Export)>,
     /// The export names of the exported variables that kept templates call, by slot.
     named: HashMap<u32, Box<str>>,
-    /// The variable that holds a vector of the notes on the exported variables, and the position there of those on each, by slot. See [`Import::notes`].
-    notes: Option<(u32, HashMap<u32, u32>)>,
+    /// The variable that holds a vector of the properties on the exported variables, and the position there of those on each, by slot. See [`Import::properties`].
+    properties: Option<(u32, HashMap<u32, u32>)>,
 }
 
 /// Re-export forwarded from another module stored in `holder` under its original export `name`.
@@ -219,9 +219,9 @@ impl<'gc> Import<'gc> {
         Some(Import { module: origin, export, name })
     }
 
-    /// Returns the notes on the exported variable, as the binding values of the expander hold them, if it has any.
-    pub fn notes(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
-        let (holder, positions) = interface(mc, self.module)?.notes.as_ref()?;
+    /// Returns the properties on the exported variable, as the binding values of the expander hold them, if it has any.
+    pub fn properties(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
+        let (holder, positions) = interface(mc, self.module)?.properties.as_ref()?;
         let position = *positions.get(&self.export.slot)?;
         AnyVector::of(self.module.items(mc).get(*holder as usize))?.get(mc, position as usize)
     }
@@ -753,9 +753,11 @@ pub struct ModuleBuilder<'b, 'gc> {
     own_nodes: u32,
     /// The variables whose procedures get no template. See [`ModuleBuilder::skip_unnamed_templates`].
     unnamed: HashSet<u32>,
-    /// The notes on each variable that has any, and the variable that will hold those of the exports. See [`Import::notes`].
-    notes: HashMap<u32, Value<'gc>>,
-    note_holder: Option<u32>,
+    /// The properties on each variable that has any, and the variable that will hold those of the exports. See [`Import::properties`].
+    properties: HashMap<u32, Value<'gc>>,
+    property_holder: Option<u32>,
+    /// The keys of the properties that stay, by variable. See [`ModuleBuilder::keep_properties`].
+    kept_properties: HashMap<u32, Vec<Value<'gc>>>,
 }
 
 /// The template of a procedure of the module, for a call (see [`Unit::own_template`]).
@@ -793,9 +795,28 @@ pub struct FrozenTable<'gc> {
 }
 
 impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
-    /// Sets the notes on the variable in `slot`. Call it before [`ModuleBuilder::start`].
-    pub fn set_notes(&mut self, slot: u32, notes: Value<'gc>) {
-        self.notes.insert(slot, notes);
+    /// Sets the properties on the variable in `slot`. Call it before [`ModuleBuilder::start`].
+    pub fn set_properties(&mut self, slot: u32, properties: Value<'gc>) {
+        self.properties.insert(slot, properties);
+    }
+
+    /// Returns the properties that [`ModuleBuilder::set_properties`] set, by slot.
+    pub fn all_properties(&self) -> Vec<(u32, Value<'gc>)> {
+        self.properties.iter().map(|(&slot, &properties)| (slot, properties)).collect()
+    }
+
+    /// Keeps the properties with the `keys` on the variables among the exports from number `first` on, for other modules.
+    pub fn keep_properties(&mut self, first: usize, keys: &[Value<'gc>]) {
+        for (_, provided) in &self.exports[first..] {
+            if let Provided::Variable(slot) = provided {
+                self.kept_properties.entry(*slot).or_default().extend(keys);
+            }
+        }
+    }
+
+    /// Returns whether the module keeps the property `key` on the variable in `slot` once it is loaded. Nothing else decides that.
+    pub fn keeps_property(&self, slot: u32, key: Value<'gc>) -> bool {
+        self.kept_properties.get(&slot).is_some_and(|keys| keys.contains(&key))
     }
 
     /// Returns the names of the module's variables, by slot.
@@ -860,8 +881,9 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
             own_nodes: 0,
-            notes: HashMap::default(),
-            note_holder: None,
+            properties: HashMap::default(),
+            property_holder: None,
+            kept_properties: HashMap::default(),
             unnamed: HashSet::default(),
         }
     }
@@ -1340,8 +1362,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
 
     /// Allocates and initializes the runtime [`Module`] once all definitions are declared.
     pub fn start(&mut self, mc: &Mutation<'gc>) -> Result<Gc<'gc, Module>, OutOfMemory> {
-        if !self.notes.is_empty() {
-            self.note_holder = Some(self.define_private(self.name_value, 0).map_err(|_| OutOfMemory)?);
+        if self.kept_properties.keys().any(|slot| self.properties.contains_key(slot)) {
+            self.property_holder = Some(self.define_private(self.name_value, 0).map_err(|_| OutOfMemory)?);
         }
         let module = Modules(mc).make(self.name, &self.names)?;
         for &(held, holder) in &self.holders {
@@ -1593,24 +1615,24 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Export { slot, mutable, inline, table_type: self.types.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false, keeps_nothing: !mutable && self.procedures_keep_nothing.contains_key(&slot) }
     }
 
-    /// Stores the notes on the variables of `exports` in `module`, and returns where they are. See [`Import::notes`].
+    /// Stores the properties on the variables of `exports` in `module`, and returns where they are. See [`Import::properties`].
     #[allow(clippy::type_complexity)]
-    fn export_notes(&self, mc: &Mutation<'gc>, module: Gc<'gc, Module>, exports: &HashMap<Box<str>, Export>) -> Result<Option<(u32, HashMap<u32, u32>)>, OutOfMemory> {
-        let Some(holder) = self.note_holder else { return Ok(None) };
-        let (mut notes, mut positions) = (Vec::new(), HashMap::default());
+    fn export_properties(&self, mc: &Mutation<'gc>, module: Gc<'gc, Module>, exports: &HashMap<Box<str>, Export>) -> Result<Option<(u32, HashMap<u32, u32>)>, OutOfMemory> {
+        let Some(holder) = self.property_holder else { return Ok(None) };
+        let (mut properties, mut positions) = (Vec::new(), HashMap::default());
         for export in exports.values() {
-            let Some(&held) = self.notes.get(&export.slot) else { continue };
+            let Some(&held) = self.properties.get(&export.slot).filter(|&&held| held != Value::NULL) else { continue };
             // A variable can have several names.
             if positions.contains_key(&export.slot) {
                 continue;
             }
-            positions.insert(export.slot, notes.len() as u32);
-            notes.push(held);
+            positions.insert(export.slot, properties.len() as u32);
+            properties.push(held);
         }
-        if notes.is_empty() {
+        if properties.is_empty() {
             return Ok(None);
         }
-        module.items(mc).set(mc, holder as usize, Vectors::new(mc).immutable_from_slice(&notes)?.value(mc));
+        module.items(mc).set(mc, holder as usize, Vectors::new(mc).immutable_from_slice(&properties)?.value(mc));
         Ok(Some((holder, positions)))
     }
 
@@ -1700,8 +1722,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
         let named = self.keep_templates(mc, &exports, &mut hidden);
-        let notes = self.export_notes(mc, module, &exports)?;
-        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named, notes })?;
+        let properties = self.export_properties(mc, module, &exports)?;
+        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named, properties })?;
         Ok(module)
     }
 }

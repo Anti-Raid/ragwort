@@ -1,4 +1,4 @@
-use super::{Callable, Core, Guard, Note, Prim};
+use super::{Callable, Core, Guard, Property, Prim};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_core::ExpectedArity;
@@ -42,15 +42,15 @@ fn only_a_name_that_is_taken_clashes() {
 }
 
 impl Core<'_> {
-    /// Returns the same code with a note, and a note with only a place, around every expression.
-    pub(crate) fn with_notes(mut self) -> Self {
+    /// Returns the same code with a property, and a property with only a place, around every expression.
+    pub(crate) fn with_properties(mut self) -> Self {
         let mut todo = vec![&mut self];
         while let Some(core) = todo.pop() {
             let value = std::mem::replace(core, Core::Quote(Value::VOID));
-            let placed = Core::Note(Box::new(Note { span: SyntaxSpan::default(), note: None, value }));
-            *core = Core::Note(Box::new(Note { span: SyntaxSpan::default(), note: Some(Value::NULL), value: placed }));
-            let Core::Note(outer) = core else { continue };
-            let Core::Note(inner) = &mut outer.value else { continue };
+            let placed = Core::Property(Box::new(Property { span: SyntaxSpan::default(), property: None, value }));
+            *core = Core::Property(Box::new(Property { span: SyntaxSpan::default(), property: Some(Value::NULL), value: placed }));
+            let Core::Property(outer) = core else { continue };
+            let Core::Property(inner) = &mut outer.value else { continue };
             match &mut inner.value {
                 Core::Quote(_) | Core::Ref(_) | Core::Import(_) => {}
                 Core::Continue(_, parts, _) | Core::Intrinsic(_, parts, _) | Core::ApplyIntrinsic(_, parts, _) => todo.extend(parts),
@@ -79,7 +79,7 @@ impl Core<'_> {
                     todo.extend(lambda.params.iter_mut().filter_map(|formal| formal.default.as_mut()));
                     todo.push(&mut lambda.body);
                 }
-                Core::Note(note) => todo.push(&mut note.value),
+                Core::Property(property) => todo.push(&mut property.value),
             }
         }
         self

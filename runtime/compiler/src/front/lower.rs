@@ -337,7 +337,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 self.statement(core, then);
                 return Ok(None);
             }
-            Core::Note(_) => unreachable!("notes are looked through"),
+            Core::Property(_) => unreachable!("properties are looked through"),
             // Any jump reached in value position is invalid.
             Core::Break(label, _, span) | Core::Continue(label, _, span) => return Err(jump(*label, *span)),
             // Value-position guard: jumps cannot exit. `guard.var` is only referenced in `handler` by the expander.
@@ -573,7 +573,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Core::ApplyIntrinsic(prim, args, _) => Node::ApplyIntrinsic(*prim, self.tree.list(last(vals, args.len()))),
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::CaseLambda(_) => unreachable!("optional lambdas and case lambdas have tasks of their own"),
-            Core::Note(_) => unreachable!("notes are looked through"),
+            Core::Property(_) => unreachable!("properties are looked through"),
             Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Receive(..) => unreachable!("loops, blocks, jumps and receives have tasks of their own"),
         })
     }
@@ -916,7 +916,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     todo.push(body);
                 }
                 Core::Set(_, value) => todo.push(value),
-                Core::Note(note) => todo.push(&note.value),
+                Core::Property(property) => todo.push(&property.value),
                 Core::App(function, args, _) => {
                     todo.push(function);
                     todo.extend(args);

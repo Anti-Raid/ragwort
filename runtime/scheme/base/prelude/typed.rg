@@ -4,8 +4,8 @@
 ;   (define: (scale [p Point] [by Int]) -> Int
 ;     (let (([z Int] (* p.x by))) (the Int z)))
 ;
-; Each form expands to the same code without types, with the types in notes (`#^(type T)`). Nothing here checks a type: the type checker is a
-; program of its own, and the runtime must not rely on a type. `T?` is short for `(? T)`, which is what the notes have.
+; Each form expands to the same code without types, with the types in properties (`#^(type T)`). Nothing here checks a type: the type checker is a
+; program of its own, and the runtime must not rely on a type. `T?` is short for `(? T)`, which is what the properties have.
 ;
 ; In a `lambda`, `[name x]` is also how a parameter with a default is written. It is a parameter with a type if `x` is written as a type:
 ; its first name starts with a capital letter, or is one of `->`, `case->`, `forall` and `?`.
@@ -30,6 +30,11 @@
         ((head . _) (rg/intr identifier? #'head) (type? #'head))
         (_ #f))))
 
+; Whether the list `form` has properties of its own. These macros take lists apart, which would lose them. So they leave such a list as it is, and the form that they make says that the property
+; is misplaced.
+(define-for-syntax (has-properties? form)
+  (if (rg/intr syntax? form) (if (rg/intr identifier? form) #f (rg/intr pair? (rg/intr syntax-property form #f))) #f))
+
 ; Whether `name` is a name and `form` is written as a type.
 (define-for-syntax (typed? name form) (if (rg/intr identifier? name) (type? form) #f))
 
@@ -47,21 +52,23 @@
         ((first . rest) (rg/intr cons (plain #'first) (plain #'rest)))
         (_ form))))
 
-; Returns `(name type)` or `(name type default)` with the type as a note on the name, and any other form as it is.
+; Returns `(name type)` or `(name type default)` with the type as a property on the name, and any other form as it is.
 (define-for-syntax (target form)
   (syntax-case form ()
+    (_ (has-properties? form) form)
     ((name ty) (typed? #'name #'ty) #`#^(type #,(plain #'ty)) name)
     ((name ty default) (typed? #'name #'ty) #`(#^(type #,(plain #'ty)) name default))
     (_ form)))
 
-; Returns the pair of the formals of a `lambda` with the types as notes, and the list of the types. The list is #f if a parameter has no type or has a
+; Returns the pair of the formals of a `lambda` with the types as properties, and the list of the types. The list is #f if a parameter has no type or has a
 ; default, or if there is a rest parameter.
 (define-for-syntax (typed-parameters formals)
   (syntax-case formals ()
+    (_ (has-properties? formals) (rg/intr cons formals #f))
     ((first . rest)
      (let ((others (typed-parameters #'rest)))
        (syntax-case #'first ()
-         ((name ty) (typed? #'name #'ty)
+         ((name ty) (if (has-properties? #'first) #f (typed? #'name #'ty))
           (let ((type (plain #'ty)))
             (rg/intr cons (rg/intr cons #`#^(type #,type) name (rg/intr car others)) (if (rg/intr cdr others) (rg/intr cons type (rg/intr cdr others)) #f))))
          (_ (rg/intr cons (rg/intr cons (target #'first) (rg/intr car others)) #f)))))
@@ -70,15 +77,17 @@
 
 (define-for-syntax (parameters formals) (rg/intr car (typed-parameters formals)))
 
-; Returns the body of a `lambda`, which can start with `-> type`, with the type as a note.
+; Returns the body of a `lambda`, which can start with `-> type`, with the type as a property.
 (define-for-syntax (result body)
   (syntax-case body (->)
     ((-> ty first . rest) #`(#^(type #,(plain #'ty)) (let () first . rest)))
     (_ body)))
 
-; Returns the bindings of a `let` form with the types as notes.
+; Returns the bindings of a `let` form with the types as properties.
 (define-for-syntax (bindings binds)
   (syntax-case binds ()
+    (_ (has-properties? binds) binds)
+    ((bind . rest) (has-properties? #'bind) (rg/intr cons #'bind (bindings #'rest)))
     (((name value) . rest) (rg/intr cons #`(#,(target #'name) value) (bindings #'rest)))
     (_ binds)))
 
@@ -98,6 +107,7 @@
 (define-syntax define:
   (lambda (form)
     (syntax-case form ()
+      ((_ head . _) (has-properties? #'head) #'(define head #f))
       ((_ name value) (rg/intr identifier? #'name) #'(define #^(typed) name value))
       ((_ name ty value) (rg/intr identifier? #'name) #`(define #^(typed) #^(type #,(plain #'ty)) name value))
       ((_ (name ty) value) (typed? #'name #'ty) #`(define #^(typed) #^(type #,(plain #'ty)) name value))
@@ -111,17 +121,18 @@
 (define-syntax the
   (lambda (form)
     (syntax-case form ()
-      ((_ ty value) #`(rg/note (type #,(plain #'ty)) value)))))
+      ((_ ty value) #`#^(type #,(plain #'ty)) value))))
 
 ; Returns the field of a `struct` without its type. `struct` refuses what is not a field. A field without a type is a name there, so it is refused here.
 (define-for-syntax (field form)
   (syntax-case form ()
+    (_ (has-properties? form) form)
     ((name ty) (rg/intr identifier? #'name) #'name)
     ((name ty option) (rg/intr keyword? (rg/intr syntax-e #'option)) #'(name option))
     (_ (if (rg/intr identifier? form) #f #t) form)))
 
-; Returns the field `(name type)` or `(name type #:mutable)` as the note on the type's name has it.
-(define-for-syntax (field-note form)
+; Returns the field `(name type)` or `(name type #:mutable)` as the property on the type's name has it.
+(define-for-syntax (field-property form)
   (syntax-case form ()
     ((name ty . option) #`(name #,(plain #'ty) . option))
     (_ form)))
@@ -134,7 +145,8 @@
 (define-syntax struct:
   (lambda (form)
     (syntax-case form ()
-      ((_ name specs) #`(struct #^(fields #,(each field-note #'specs)) name #,(each field #'specs))))))
+      ((_ name specs) (has-properties? #'specs) #'(struct name specs))
+      ((_ name specs) #`(struct #^(fields #,(each field-property #'specs)) name #,(each field #'specs))))))
 
 (define-syntax %lambda
   (lambda (form)

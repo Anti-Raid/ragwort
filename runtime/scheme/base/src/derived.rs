@@ -4,7 +4,6 @@
 //! identifiers resolve to base bindings (unshadowable by macro input), and per-step scope flips
 //! keep macro temporaries hygienic.
 
-use std::collections::HashSet;
 
 use ragwort_compiler::front::Core;
 use ragwort_compiler::front::steps::{self, Step};
@@ -576,7 +575,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///   =>   (with-syntax ((t0 name) ((t1 ...) items)) (syntax (define t0 (list t1 ...))))
     /// ```
     ///
-    /// A note right before a `#,` goes on the variable, and so on what the expression gives, whether that is a name or a list.
+    /// A property right before a `#,` goes on the variable, and so on what the expression gives, whether that is a name or a list.
     ///
     /// A `quasisyntax` inside the template starts a level of its own. An `unsyntax` in it belongs to that level and stays as it is.
     fn quasisyntax(&mut self, stx: Stx, template: Stx) -> Result<Stx, ExpandError> {
@@ -585,13 +584,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Done(Stx),
             List { at: Stx, count: usize, dotted: bool },
             Vector { at: Stx, count: usize },
-            /// Puts the last part made, a list of notes, on this identifier.
-            Notes(Stx),
+            /// Puts the last part made, a list of properties, on the one before it.
+            Properties,
         }
         let ellipsis = self.introduce("...", stx)?;
         let mut binds = Vec::new();
-        // The names of the variables that stand for the expressions.
-        let mut holes = HashSet::new();
         let mut done: Vec<Stx> = Vec::new();
         let mut todo = vec![Task::Visit(template, 0)];
         while let Some(task) = todo.pop() {
@@ -608,20 +605,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     } else {
                         None
                     };
-                    if let &[_, note, form] = items.as_slice()
-                        && self.is_hole(&holes, form)?
-                        && self.noted_form(at)?.is_some()
-                    {
-                        done.push(self.engine.tree.with_note(form, note)?);
-                        continue;
-                    }
                     let span = self.engine.tree.span(at);
                     done.push(self.engine.tree.list(&items, tail, span)?);
                     continue;
                 }
-                Task::Notes(id) => {
-                    let notes = done.pop();
-                    done.push(self.engine.tree.with_notes(id, notes)?);
+                Task::Properties => {
+                    let (properties, on) = (done.pop(), done.pop().expect("what the properties are on"));
+                    done.push(self.engine.tree.with_properties(on, properties)?);
                     continue;
                 }
                 Task::Vector { at, count } => {
@@ -631,15 +621,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     continue;
                 }
             };
+            if let Some(properties) = self.engine.tree.properties(part)? {
+                // The tasks of `part` itself come above these, so they run first.
+                todo.extend([Task::Properties, Task::Visit(properties, depth)]);
+            }
             let (items, tail, vector) = match self.engine.tree.view(part)? {
-                View::Id => {
-                    match self.engine.tree.notes(part)? {
-                        Some(notes) => todo.extend([Task::Notes(part), Task::Visit(notes, depth)]),
-                        None => done.push(part),
-                    }
-                    continue;
-                }
-                View::Datum(_) => {
+                View::Id | View::Datum(_) => {
                     done.push(part);
                     continue;
                 }
@@ -656,7 +643,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Some((Tag::Unquote, operand)) if depth == 0 => {
                     let variable = self.introduce(&format!("unsyntax{}", binds.len()), stx)?;
                     binds.push(self.list(&[variable, operand], part)?);
-                    holes.extend(self.engine.tree.symbol(variable).map(|name| name.value(self.engine.mc).to_bits()));
                     done.push(variable);
                     continue;
                 }
@@ -684,6 +670,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 };
                 match spliced {
                     Some((_, operand)) => {
+                        // A property would have to go on each element.
+                        self.check_no_property(item)?;
                         let variable = self.introduce(&format!("unsyntax{}", binds.len()), stx)?;
                         let pattern = self.list(&[variable, ellipsis], item)?;
                         binds.push(self.list(&[pattern, operand], item)?);
@@ -745,12 +733,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let body = this.scoped(&body, scope)?;
             Self::body_then(stx, body, move |_, body| Ok(Step::Done(Core::Let(binds, Box::new(body)))))
         })
-    }
-
-    /// Returns whether `stx` is one of the variables of [`Expander::quasisyntax`], whose names are `holes`.
-    fn is_hole(&mut self, holes: &HashSet<u64>, stx: Stx) -> Result<bool, ExpandError> {
-        let Some(name) = self.engine.tree.symbol(stx) else { return Ok(false) };
-        Ok(holes.contains(&name.value(self.engine.mc).to_bits()) && self.engine.tree.scopes_of(stx)? == self.engine.base)
     }
 
     /// Recognizes `(unsyntax x)`, `(unsyntax-splicing x)` and `(quasisyntax x)`, as [`Expander::tag`] does the forms of

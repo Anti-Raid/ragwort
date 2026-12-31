@@ -1974,23 +1974,6 @@ fn check_moved_shape(mut linked: Linked) {
 }
 
 #[test]
-fn every_export_returns_one_result() {
-    let mut linked = Linked::new();
-    for group in ragwort_wasm_gc::EXPORTS {
-        for signature in group {
-            let func = linked.runtime.get_func(&mut linked.store, signature.name).expect(signature.name);
-            let ty = func.ty(&linked.store);
-            let results: Vec<wasmtime::ValType> = ty.results().collect();
-            let expected = match signature.returns {
-                ragwort_wasm_gc::Returns::Plain => results.len() <= 1,
-                ragwort_wasm_gc::Returns::Value | ragwort_wasm_gc::Returns::Number => results.len() == 1 && results[0].is_i64(),
-            };
-            assert!(expected, "{} returns {results:?}", signature.name);
-        }
-    }
-}
-
-#[test]
 fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     const ERR_TYPE: i32 = 3;
     const ERR_OUT_OF_MEMORY: i32 = 2;

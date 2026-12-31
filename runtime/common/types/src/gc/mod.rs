@@ -2,7 +2,7 @@
 //! Each type is described by data that the collector reads, not by code that the collector runs. A wrong descriptor
 //! or a forged reference gives wrong results or a panic, but never undefined behavior.
 //!
-//! The collector has 4 KiB pages (16 KiB with the `pages-16k` feature) of 128-byte lines, 512-byte cards, sticky mark bits for minor
+//! The collector has 4 KiB pages of 128-byte lines, 512-byte cards, sticky mark bits for minor
 //! collections, major cycles marked in incremental slices, weak references and ephemerons,
 //! evacuation of fragmented pages through forwarding headers in the atomic phase, and lazy
 //! sweeping. Free pages beyond one nursery's worth are returned to the system through
@@ -323,12 +323,8 @@ pub(crate) const WORDS: usize = 2 * REGION / 8;
 type RegionWords = [Cell<u64>; WORDS + SLACK];
 /// Page metadata array, kept in its own region separate from object words.
 type RecordWords = [Cell<u64>; RECORDS];
-/// Page size in words: 4 KiB by default (matching typical OS pages to minimize RSS for small arenas),
-/// or 16 KiB with the `pages-16k` feature.
-#[cfg(not(feature = "pages-16k"))]
+/// Page size in words: 4 KiB. Larger pages keep more memory for an arena that holds little.
 pub(crate) const PAGE: usize = 512;
-#[cfg(feature = "pages-16k")]
-pub(crate) const PAGE: usize = 2048;
 const LINE: usize = 16;
 pub(crate) const CARD: usize = 64;
 const PAGES: usize = WORDS / PAGE;

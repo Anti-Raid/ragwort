@@ -675,9 +675,20 @@ pub(crate) fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value
         for bits in arguments {
             items.push(Value::from_bits(bits)).map_err(crate::code)?;
         }
+        let intrinsic = ragwort_common_intrinsics::Intrinsic::from_u16(operation);
+        // A script calls the procedure, whose arguments can differ from those of the intrinsic. A wrong count is one of the intrinsic's arguments, so that fault keeps its name.
+        if fault != Fault::Arity
+            && let Some((name, count)) = intrinsic.and_then(|intrinsic| intrinsic.procedure(&items))
+        {
+            let symbols = ragwort_common_types::symbol::Symbols::of_arena(mc).map_err(crate::code)?;
+            let name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), &name).map_err(crate::code)?;
+            let irritants = Pairs::new(mc).list(&items[..count]).map_err(crate::code)?;
+            let irritants = Pairs::new(mc).cons(name.value(mc), irritants).map_err(crate::code)?.value(mc);
+            return blamed_condition(mc, fault, Some(Operation::First), irritants);
+        }
         let irritants = Pairs::new(mc).list(&items).map_err(crate::code)?;
         // An operation that runs for its first argument is blamed on that argument when it names one, as on the VM.
-        let for_first = ragwort_common_intrinsics::Intrinsic::from_u16(operation).is_some_and(|intrinsic| intrinsic.def().runs_for_first());
+        let for_first = intrinsic.is_some_and(|intrinsic| intrinsic.def().runs_for_first());
         if for_first && items.first().is_some_and(|&first| names_operation(mc, first)) {
             return blamed_condition(mc, fault, Some(Operation::First), irritants);
         }

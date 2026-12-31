@@ -574,7 +574,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
 
 /// Expands a module as [`load_module`] does with the same arguments, but compiles and runs none of its forms.
 ///
-/// Returns `(#t . data)`, where `data` is the module as lists: see `docs/typed-ragwort/CORE-FORMS.md`. Returns `(#nil . error)` or fails as a load does.
+/// Returns `(#t . data)`, where `data` is the module as lists: see `docs/EXPANDED-MODULES.md`. Returns `(#nil . error)` or fails as a load does.
 pub fn expand_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64 {
     let options = match OPTIONS.with(OptionsRecord::options) {
         Ok(options) => options,

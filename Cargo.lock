@@ -701,7 +701,6 @@ dependencies = [
  "ragwort-common-core",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
- "ragwort-wasm-gc",
  "ragwort-wasm-inline",
  "ragwort-wasm-layout",
  "wasm-encoder",
@@ -765,6 +764,7 @@ dependencies = [
  "ragwort-scheme",
  "ragwort-wasm-layout",
  "talc",
+ "wasmparser",
 ]
 
 [[package]]
@@ -774,7 +774,6 @@ dependencies = [
  "ragwort-common-core",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
- "ragwort-wasm-gc",
  "ragwort-wasm-layout",
  "wasm-encoder",
  "wasmtime",

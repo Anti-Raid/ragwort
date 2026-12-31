@@ -1,0 +1,21 @@
+[package]
+name = "ragwort-optimizer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Checks the types of ragwort modules. It is a host like any other: it runs the normal runtime file, and ragwort knows nothing of it.
+[dependencies]
+ragwort = { path = "../../../host/rust/ragwort" }
+ragwort-typechk = { path = "../checker" }
+ragwort-wasm-engine = { path = "../../../host/rust/engine" }
+ragwort-wasm-wasmtime = { path = "../../../host/rust/wasmtime" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"

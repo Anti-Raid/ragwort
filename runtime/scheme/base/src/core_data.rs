@@ -1,9 +1,9 @@
-//! A module as data: its expanded code with its notes, as lists that a host can read. `docs/typed-ragwort/CORE-FORMS.md` describes them.
+//! A module as data: its expanded code with its properties, as lists that a host can read. `docs/EXPANDED-MODULES.md` describes them.
 //!
-//! [`expand_with`] expands a module as [`load_with`](crate::load_with) does, but compiles and runs none of its forms. The notes are syntax, where each name also says which
-//! variable of the program it refers to, if any. See [`crate::notes`].
+//! [`expand_with`] expands a module as [`load_with`](crate::load_with) does, but compiles and runs none of its forms. The properties are syntax, where each name also says which
+//! variable of the program it refers to, if any. See [`crate::properties`].
 //!
-//! The expander puts notes and places on expressions for this ([`Core::Note`]). [`Written`] holds the notes on variables, which the core forms have no place for.
+//! The expander puts properties and places on expressions for this ([`Core::Property`]). [`Written`] holds the properties on variables, which the core forms have no place for.
 
 use std::collections::HashMap;
 
@@ -19,7 +19,7 @@ use ragwort_compiler::front::table_types::{Member, Planned};
 use ragwort_compiler::front::{CompileError, Core, Place, Position, Prim, Var};
 
 use crate::expand::Expander;
-use crate::notes::Note;
+use crate::properties::Property;
 use crate::tree::Stx;
 use crate::{Error, ExpandError};
 
@@ -41,7 +41,7 @@ struct Declared {
 
 /// A field of a type that a form defines.
 pub(crate) struct Field {
-    /// The name as the form writes it, with its notes.
+    /// The name as the form writes it, with its properties.
     pub name: Stx,
     pub mutable: bool,
 }
@@ -50,15 +50,15 @@ pub(crate) struct Field {
 #[derive(Default)]
 pub(crate) struct Written<'gc> {
     on: bool,
-    /// The notes on module variables, innermost first. Each is read once the module is expanded, since it can name a later definition.
-    variables: Vec<(u32, Note<'gc>)>,
+    /// The properties on module variables, innermost first. Each is read once the module is expanded, since it can name a later definition.
+    variables: Vec<(u32, Property<'gc>)>,
     declared: Vec<Declared>,
 }
 
 impl<'gc> Written<'gc> {
-    pub fn variable(&mut self, slot: u32, note: Note<'gc>) {
+    pub fn variable(&mut self, slot: u32, property: Property<'gc>) {
         if self.on {
-            self.variables.push((slot, note));
+            self.variables.push((slot, property));
         }
     }
 
@@ -91,8 +91,8 @@ impl<'gc> Written<'gc> {
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
-    /// Makes the expander keep places and all notes, for [`Expander::data`].
-    pub(crate) fn keep_notes(&mut self) {
+    /// Makes the expander keep places and all properties, for [`Expander::data`].
+    pub(crate) fn keep_properties(&mut self) {
         self.engine.noting = true;
         self.written.on = true;
     }
@@ -101,21 +101,21 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     pub(crate) fn data(&mut self, forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
         let mut written = std::mem::take(&mut self.written);
         let mut variables: HashMap<u32, Vec<Value<'gc>>> = HashMap::new();
-        for (slot, note) in std::mem::take(&mut written.variables).into_iter().rev() {
-            let note = self.note_data(note)?;
-            variables.entry(slot).or_default().push(note);
+        for (slot, property) in std::mem::take(&mut written.variables).into_iter().rev() {
+            let property = self.property_data(property)?;
+            variables.entry(slot).or_default().push(property);
         }
         let mut fields = Vec::with_capacity(written.declared.len());
         for declared in &written.declared {
-            let mut noted = Vec::with_capacity(declared.fields.len());
+            let mut marked = Vec::with_capacity(declared.fields.len());
             for field in &declared.fields {
-                let mut notes = Vec::new();
-                for note in self.notes_on(field.name)? {
-                    notes.push(self.note_data(note)?);
+                let mut properties = Vec::new();
+                for property in self.properties_on(field.name)? {
+                    properties.push(self.property_data(property)?);
                 }
-                noted.push(notes);
+                marked.push(properties);
             }
-            fields.push(noted);
+            fields.push(marked);
         }
         Writer { expander: self, written, files: Vec::new(), file_of: HashMap::new() }.module(&variables, &fields, forms)
     }
@@ -128,7 +128,7 @@ fn slot_value<'gc>(number: u32) -> Value<'gc> {
 
 /// A step of writing an expression. The steps stand on a stack, so deeply nested code does not recurse.
 enum Step<'c, 'gc> {
-    /// Writes the expression, whose place is the value unless a note in it says otherwise.
+    /// Writes the expression, whose place is the value unless a property in it says otherwise.
     Core(&'c Core<'gc>, Value<'gc>),
     /// A part that is data already.
     Made(Value<'gc>),
@@ -166,7 +166,7 @@ impl<'gc> Writer<'_, '_, 'gc> {
         Ok(Pairs::new(self.mc()).cons(head, items)?.value(self.mc()))
     }
 
-    fn module(mut self, notes: &HashMap<u32, Vec<Value<'gc>>>, fields: &[Vec<Vec<Value<'gc>>>], forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
+    fn module(mut self, properties: &HashMap<u32, Vec<Value<'gc>>>, fields: &[Vec<Vec<Value<'gc>>>], forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
         let mut written = Vec::with_capacity(forms.len());
         for (form, defines_types) in forms {
             let core = self.expression(form.core())?;
@@ -179,9 +179,9 @@ impl<'gc> Writer<'_, '_, 'gc> {
         let names = self.expander.engine.module.variables().to_vec();
         let mut variables = Vec::with_capacity(names.len());
         for (slot, name) in (0..).zip(names) {
-            let notes = self.list(notes.get(&slot).map_or(&[], Vec::as_slice))?;
+            let properties = self.list(properties.get(&slot).map_or(&[], Vec::as_slice))?;
             let assigned = Value::boolean(self.expander.engine.module.is_assigned(slot));
-            variables.push(self.list(&[name, notes, assigned])?);
+            variables.push(self.list(&[name, properties, assigned])?);
         }
         let mut declared = Vec::with_capacity(fields.len());
         for (index, types) in fields.iter().enumerate() {
@@ -203,8 +203,8 @@ impl<'gc> Writer<'_, '_, 'gc> {
         self.list(&entries)
     }
 
-    /// Writes the type that the module declares at `index`. `notes` holds the notes on each of its fields.
-    fn declared(&mut self, index: usize, notes: &[Vec<Value<'gc>>]) -> Result<Value<'gc>, Error> {
+    /// Writes the type that the module declares at `index`. `properties` holds the properties on each of its fields.
+    fn declared(&mut self, index: usize, properties: &[Vec<Value<'gc>>]) -> Result<Value<'gc>, Error> {
         let mc = self.expander.engine.mc;
         let &Declared { name, kind, test, constructor, .. } = &self.written.declared[index];
         let module = &self.expander.engine.module;
@@ -223,9 +223,9 @@ impl<'gc> Writer<'_, '_, 'gc> {
         if !shape.is_enum(mc) {
             for position in 0..shape.len(mc) {
                 let key = shape.key(mc, position).unwrap_or(Value::FALSE);
-                let notes = self.list(notes.get(position).map_or(&[], Vec::as_slice))?;
+                let properties = self.list(properties.get(position).map_or(&[], Vec::as_slice))?;
                 let mutable = Value::boolean(self.written.declared[index].fields.get(position).is_some_and(|field| field.mutable));
-                fields.push(self.list(&[key, notes, mutable])?);
+                fields.push(self.list(&[key, properties, mutable])?);
             }
         }
         let fields = self.list(&fields)?;
@@ -291,13 +291,13 @@ impl<'gc> Writer<'_, '_, 'gc> {
         }
     }
 
-    /// Returns `(id name (note ...))`, which binds the local variable `var`.
+    /// Returns `(id name (property ...))`, which binds the local variable `var`.
     fn binder(&mut self, var: Var) -> Result<Value<'gc>, Error> {
         let name = self.expander.engine.module.locals().name(var).unwrap_or(Value::FALSE);
-        let mut notes = self.expander.engine.local_notes.remove(&var).unwrap_or_default();
-        notes.reverse();
-        let notes = self.list(&notes)?;
-        self.list(&[slot_value(var.0), name, notes])
+        let mut properties = self.expander.engine.local_properties.remove(&var).unwrap_or_default();
+        properties.reverse();
+        let properties = self.list(&properties)?;
+        self.list(&[slot_value(var.0), name, properties])
     }
 
     fn expression(&mut self, core: &Core<'gc>) -> Result<Value<'gc>, Error> {
@@ -322,16 +322,16 @@ impl<'gc> Writer<'_, '_, 'gc> {
     /// Adds the steps that write `core` to `out`.
     fn parts<'c>(&mut self, core: &'c Core<'gc>, place: Value<'gc>, out: &mut Vec<Step<'c, 'gc>>) -> Result<(), Error> {
         match core {
-            Core::Note(note) => {
-                let around = match self.span(note.span)? {
+            Core::Property(property) => {
+                let around = match self.span(property.span)? {
                     Value::FALSE => place,
                     found => found,
                 };
-                match note.note {
-                    None => out.push(Step::Core(&note.value, around)),
+                match property.property {
+                    None => out.push(Step::Core(&property.value, around)),
                     Some(data) => {
-                        self.head("note", around, out)?;
-                        out.extend([Step::Made(data), Step::Core(&note.value, around), Step::List(4)]);
+                        self.head("property", around, out)?;
+                        out.extend([Step::Made(data), Step::Core(&property.value, around), Step::List(4)]);
                     }
                 }
             }

@@ -66,3 +66,51 @@ fn the_intrinsic_reference_has_one_row_for_each_intrinsic() {
     }
     assert_eq!(rows, expected, "write these rows:\n{}", expected.join("\n"));
 }
+
+/// Each export of the runtime asset returns what its [`Signature`] says.
+#[test]
+fn every_export_returns_one_result() {
+    let asset = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
+    let bytes = std::fs::read(asset).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
+    // The type numbers of all functions, the imported ones first, as an export counts them.
+    let (mut types, mut functions, mut exported) = (Vec::new(), Vec::new(), std::collections::HashMap::new());
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        match payload.expect("a wasm module") {
+            wasmparser::Payload::TypeSection(section) => {
+                for ty in section.into_iter_err_on_gc_types() {
+                    types.push(ty.expect("a function type"));
+                }
+            }
+            wasmparser::Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    if let wasmparser::TypeRef::Func(ty) = import.expect("an import").ty {
+                        functions.push(ty);
+                    }
+                }
+            }
+            wasmparser::Payload::FunctionSection(section) => {
+                for ty in section {
+                    functions.push(ty.expect("a function"));
+                }
+            }
+            wasmparser::Payload::ExportSection(section) => {
+                for export in section {
+                    let export = export.expect("an export");
+                    if export.kind == wasmparser::ExternalKind::Func {
+                        exported.insert(export.name.to_string(), export.index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for signature in EXPORTS.into_iter().flatten() {
+        let index = exported[signature.name];
+        let results = types[functions[index as usize] as usize].results();
+        let expected = match signature.returns {
+            Returns::Plain => results.len() <= 1,
+            Returns::Value | Returns::Number => results == [wasmparser::ValType::I64],
+        };
+        assert!(expected, "{} returns {results:?}", signature.name);
+    }
+}

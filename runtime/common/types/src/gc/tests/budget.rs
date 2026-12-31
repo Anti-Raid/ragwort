@@ -381,6 +381,8 @@ fn the_arena_is_starved_once_live_data_leaves_a_full_collection_too_little_room(
 fn a_heap_three_quarters_full_of_live_data_keeps_running() {
     let limit = 4 << 20;
     let mut arena = Arena::new(limit, 1);
+    // The room gets short before this nursery is full, so minor collections alone cannot free the garbage.
+    arena.set_nursery(Some(1 << 20));
     // About three quarters of the room past the reserve is a live list. The mutations below make garbage only.
     arena.mutate(|mc| {
         for _ in 0..(limit - limit / 16) * 3 / 4 / 24 {

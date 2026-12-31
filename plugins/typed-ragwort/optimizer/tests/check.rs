@@ -1,0 +1,318 @@
+//! Modules that go through the real runtime.
+
+use std::sync::OnceLock;
+
+use ragwort_optimizer::{Compiled, Session, Verdict};
+use ragwort_typechk::{check_source, elaborate_source};
+
+fn session() -> Session {
+    static COMPILED: OnceLock<Compiled> = OnceLock::new();
+    let compiled = COMPILED.get_or_init(|| {
+        let asset = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
+        let asset = std::fs::read(asset).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
+        Compiled::new(&asset).expect("the compiled runtime")
+    });
+    Session::start(compiled).expect("a session")
+}
+
+fn typed(source: &str) -> String {
+    format!("(require scheme scheme/typed) {source}")
+}
+
+/// Returns the texts of the string literals in Rust source that hold a typed program.
+fn programs(rust: &str) -> Vec<String> {
+    let (mut programs, mut letters) = (Vec::new(), rust.chars());
+    while let Some(letter) = letters.next() {
+        match letter {
+            // A character, so that `'"'` starts no string. Lifetimes do not occur in the tests.
+            '\'' => {
+                if letters.next() == Some('\\') {
+                    letters.next();
+                }
+            }
+            '/' if letters.as_str().starts_with('/') => {
+                letters.by_ref().find(|letter| *letter == '\n');
+            }
+            '"' => {
+                let mut text = String::new();
+                while let Some(letter) = letters.next() {
+                    match letter {
+                        '"' => break,
+                        '\\' => match letters.next() {
+                            Some('n') => text.push('\n'),
+                            // The line goes on after the blanks of the next one.
+                            Some('\n') => {
+                                while letters.as_str().starts_with(' ') {
+                                    letters.next();
+                                }
+                            }
+                            Some(escaped) => text.push(escaped),
+                            None => {}
+                        },
+                        _ => text.push(letter),
+                    }
+                }
+                if text.contains("define:") || text.contains("struct:") {
+                    programs.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    programs
+}
+
+/// The programs of the checker's tests get the same verdict here, where the real expander reads them, as there.
+#[test]
+fn the_programs_of_the_checker_get_the_same_verdict() {
+    let mut session = session();
+    let sources = [
+        include_str!("../../checker/tests/elaborate.rs"),
+        include_str!("../../checker/tests/soundness.rs"),
+        include_str!("../../checker/tests/spec.rs"),
+        include_str!("../../checker/tests/accepted.rs"),
+    ];
+    let (mut compared, mut skipped, mut different) = (0, Vec::new(), Vec::new());
+    for program in sources.into_iter().flat_map(programs) {
+        let report = session.check("main", "main.rg", &typed(&program)).expect("a report");
+        let there = match elaborate_source(&program) {
+            Ok(_) => "right",
+            Err(problems) if problems.0.iter().any(|problem| problem.is_unsupported()) => match check_source(&program) {
+                Ok(_) => "right, unconfirmed",
+                Err(_) => "wrong",
+            },
+            Err(_) => "wrong",
+        };
+        let here = match &report.verdict {
+            Verdict::Untyped | Verdict::Confirmed => "right",
+            Verdict::Unconfirmed(_) => "right, unconfirmed",
+            Verdict::Wrong(problems) => {
+                // The library `scheme/typed` does not have these forms yet, and some tests are about programs that ragwort does not read.
+                if problems.iter().any(|problem| ["undefined identifier", "bad syntax", "both defined and required"].iter().any(|text| problem.message.contains(text))) {
+                    skipped.push(program);
+                    continue;
+                }
+                "wrong"
+            }
+        };
+        compared += 1;
+        // Real expansion shows the kernel what `match` does, which it does not know as a form.
+        if here != there && (here, there) != ("right", "right, unconfirmed") {
+            different.push(format!("{program}\n  there: {there}\n  here: {here}\n{report}"));
+        }
+    }
+    // The others use forms that `scheme/typed` does not have yet, such as `enum:`, or are templates.
+    assert!(compared > 280, "only {compared} programs were compared, and {} skipped: {skipped:?}", skipped.len());
+    assert!(different.is_empty(), "{} of {compared} differ:\n\n{}", different.len(), different.join("\n\n"));
+}
+
+/// Checks that `source`, a module that can require `lib`, gets a report that contains each of `parts`.
+#[track_caller]
+fn reports(session: &mut Session, source: &str, parts: &[&str]) {
+    let report = session.check("main", "main.rg", source).expect("a report").to_string();
+    for part in parts {
+        assert!(report.contains(part), "expected `{part}`:\n{source}\n\n{report}");
+    }
+}
+
+const LIBRARY: &str = "(require scheme scheme/typed)
+(provide (all-defined-out))
+(struct: Inner ([n Int]))
+(struct: Point ([x Int] [y Int #:mutable] [in Inner?]))
+(struct: Loose ([a Any]))
+(define: (scale [p Point] [by Int]) -> Point (Point (* p.x by) p.y p.in))
+(define: (inc [n Int]) -> Int (+ n 1))
+(define: (pass [n Any]) -> Any n)
+(define: start 0)
+(define: [limit Int] 10)
+(define: (listed [xs (List Int)]) -> Int (length xs))
+(define (plain x) x)
+(define-syntax-rule (scaled p) (scale p 2))";
+
+#[test]
+fn types_go_between_modules() {
+    let mut session = session();
+    let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
+    assert!(matches!(report.verdict, Verdict::Unconfirmed(_)), "{report}");
+    let without_lists = LIBRARY.replace("(define: (listed [xs (List Int)]) -> Int (length xs))", "");
+    let report = session.add("lib2", "lib2.rg", &without_lists).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let head = "(require scheme scheme/typed lib2)";
+    for source in [
+        "(define: (f [p Point]) -> Int (let* ([q (scale p 2)] [in q.in]) (if (nil? in) (inc q.y) (+ in.n q.x))))",
+        "(define: (f [p Point]) -> Point (scaled p))",
+        "(define: (f) -> Any (plain (pass 5)))",
+        "(define: (f [v Any]) -> Int (if (Inner? v) v.n 0))",
+        "(define: (f [v Any]) -> Int (match v [(Inner n) (inc n)] [_ 0]))",
+        "(define: (f) -> Int (inc start))",
+    ] {
+        reports(&mut session, &format!("{head} {source}"), &["main.rg: ok"]);
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f [p Point]) -> Int (scale p 2))", "expected `Int`, got `Point`"),
+        ("(define: (f) -> Point (Point 1 \"a\" #nil))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (plain 5))", "expected `Int`"),
+        ("(define: (f [p Point]) -> Void (set! p.x 5))", "p.x"),
+        // The same name is another type.
+        ("(struct: Inner ([n Int])) (define: (f) -> Point (Point 1 2 (Inner 5)))", "defined"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong(), "{source}\n{report}");
+        if message != "p.x" {
+            assert!(report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+        }
+    }
+    // No `Any` is a `Point`, which has a typed field that can change. The kernel's part of the checker does not know such tests yet.
+    reports(&mut session, &format!("{head} (define: (f [v Any]) -> Int (if (Point? v) v.x 0))"), &["main.rg: ok, but the kernel could not confirm it"]);
+    // The module `lib` is only checked by the checker, whose types come from what is written.
+    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int (inc (listed '(1 2))))", &["main.rg: ok, but the kernel could not confirm it"]);
+    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int start)", &["the type of `start` is not known here: write it in the module `lib`"]);
+}
+
+/// Two modules can have a struct of the same name.
+#[test]
+fn structs_of_the_same_name_are_different() {
+    let mut session = session();
+    for name in ["one", "two"] {
+        let source = typed(&format!("(provide Box: get-{name} make-{name}) (struct: Box: ([n Int])) (define: (make-{name}) -> Box: (Box: 1)) (define: (get-{name} [b Box:]) -> Int b.n)"));
+        assert_eq!(session.add(name, "lib.rg", &source).expect("a report").verdict, Verdict::Confirmed);
+    }
+    let head = "(require scheme scheme/typed (only-in one get-one make-one) (only-in two get-two make-two))";
+    reports(&mut session, &format!("{head} (define: (f) -> Int (+ (get-one (make-one)) (get-two (make-two))))"), &["main.rg: ok"]);
+    reports(&mut session, &format!("{head} (define: (f) -> Int (get-one (make-two)))"), &["expected `Box:", "got `Box:"]);
+}
+
+/// Code that looks like a form that the translation knows, but is another.
+#[test]
+fn similar_shapes_are_told_apart() {
+    let mut session = session();
+    for source in [
+        "(define: (g [b Bool]) -> Bool b) (define: (f [b Bool]) -> Bool (let ([t b]) (if t (g t) t)))",
+        "(define: (g [b Bool]) -> Bool b) (define: (f [b Bool]) -> Bool (let ([t b]) (if t t (g t))))",
+        "(define: (f [n Int]) -> Int (let ([unused \"a\"]) n))",
+    ] {
+        reports(&mut session, &typed(source), &["main.rg: ok"]);
+    }
+    // Nothing reads the variable, but it has a type.
+    reports(&mut session, &typed("(define: (f) -> Int (let (([x Int] \"a\")) 1))"), &["expected `Int`, got `String`"]);
+    reports(&mut session, &typed("(define: (f) -> Int (define: [x Int] \"a\") 1)"), &["main.rg:1:"]);
+}
+
+/// A pattern has the type of the struct as a constant, whose name does not tell which struct it is.
+#[test]
+fn patterns_know_the_struct_and_not_only_its_name() {
+    let mut session = session();
+    let typed_one = typed("(provide Inner) (struct: Inner ([n Int]))");
+    assert_eq!(session.add("typed-one", "lib.rg", &typed_one).expect("a report").verdict, Verdict::Confirmed);
+    let untyped = "(require scheme) (provide Inner make) (struct Inner (n)) (define (make) (Inner \"text\"))";
+    assert_eq!(session.add("untyped", "lib.rg", untyped).expect("a report").verdict, Verdict::Untyped);
+    let adds = "(define: (f [v Any]) -> Int (match v [(Inner n) (+ n 1)] [_ 0]))";
+    // The field of the typed struct is an `Int`, and that of the other can be anything.
+    reports(&mut session, &format!("(require scheme scheme/typed typed-one) {adds}"), &["main.rg: ok"]);
+    for required in ["untyped", "(only-in typed-one) untyped", "(rename-in typed-one [Inner Other]) untyped"] {
+        let report = session.check("main", "main.rg", &format!("(require scheme scheme/typed {required}) {adds} (f (make))")).expect("a report");
+        assert!(report.is_wrong(), "accepted with {required}\n{report}");
+    }
+    // The module's own struct is a third one.
+    let report = session.check("main", "main.rg", &typed(&format!("(struct Inner (n)) {adds}"))).expect("a report");
+    assert!(report.is_wrong(), "{report}");
+    reports(&mut session, &typed(&format!("(struct: Inner ([n Int])) {adds}")), &["main.rg: ok"]);
+    // It can also be the typed one of the two.
+    let both = format!("(require scheme scheme/typed (rename-in untyped [Inner Other])) (struct: Inner ([n Int])) {}", adds.replace("(Inner n)", "(Other n)"));
+    let report = session.check("main", "main.rg", &both).expect("a report");
+    assert!(report.is_wrong(), "{report}");
+    // The type of an untyped struct is an ordinary value, also if a typed one has its name.
+    reports(&mut session, "(require scheme untyped) (define (f p) (struct-copy Inner p (n 1)))", &["main.rg: ok"]);
+}
+
+#[test]
+fn each_module_has_a_name_of_its_own() {
+    let mut session = session();
+    assert!(!session.add("lib", "lib.rg", "(require scheme)").expect("a report").is_wrong());
+    assert!(session.add("lib", "lib.rg", "(require scheme)").is_err());
+    assert!(session.check("lib", "lib.rg", "(require scheme)").is_err());
+}
+
+/// Untyped code cannot get at anything with which it could break a type, wherever it is.
+#[test]
+fn untyped_code_cannot_break_types() {
+    let mut session = session();
+    session.add("lib", "lib.rg", LIBRARY).expect("a report");
+    session.add("between", "between.rg", "(require scheme lib) (provide (all-from-out lib))").expect("a report");
+    for head in ["(require scheme lib)", "(require scheme between)", "(require scheme scheme/typed lib)"] {
+        for source in ["(define x (plain 5))", "(define (f v) (pass (Loose v)))", "(define (f v) (list (Point? v) (Loose? v)))", "(pass 1)"] {
+            reports(&mut session, &format!("{head} {source}"), &["main.rg: ok"]);
+        }
+        for (source, message) in [
+            ("(define (f) (inc \"a\"))", "untyped code cannot use `inc`"),
+            ("(define g inc)", "untyped code cannot use `inc`"),
+            ("(define (f v) (map scale v))", "untyped code cannot use `scale`"),
+            ("(define (f v) (scaled v))", "untyped code cannot use `scale`"),
+            ("(define (f) (Point \"a\" 1 2))", "untyped code cannot use `Point`"),
+            ("(define (f) (rg/intr make-typed-table Point-type \"a\" 1 2))", "the type of `Point` cannot be used as a value"),
+            ("(define t (list Point-type))", "the type of `Point` cannot be used as a value"),
+            ("(define (f p) (struct-copy Point p (x \"a\")))", "the type of `Point` cannot be used as a value"),
+            ("(let ((f (lambda (x) (lambda () (inc x))))) (f 1))", ""),
+        ] {
+            let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+            // A top-level expression with typed code is checked as typed code, which can be right.
+            assert!(report.is_wrong() || message.is_empty(), "accepted: {source}\n{report}");
+            assert!(report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+        }
+    }
+    // The same in the module that has the types.
+    for (source, message) in [
+        ("(define (f) (inc \"a\"))", "`inc`"),
+        ("(define (f) (set! limit \"a\"))", "`limit`"),
+        ("(define t Point-type)", "the type of `Point` cannot be used as a value"),
+        ("(define (f) (Point 1 2 3))", "`Point`"),
+        ("(set! inc car)", "`car`"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{LIBRARY} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`: {source}\n{report}");
+    }
+    // Code before the definition reads the variable, and has no constant.
+    reports(&mut session, &typed("(define (f) (list P-type)) (struct: P ([x Int]))"), &["the type of `P` cannot be used as a value"]);
+}
+
+#[test]
+fn problems_have_their_places() {
+    let mut session = session();
+    session.add("lib", "lib.rg", LIBRARY).expect("a report");
+    for (source, report) in [
+        ("(require scheme scheme/typed)\n\n(define: (f [n Int]) -> Int\n  (+ n \"é\" ))", "main.rg:4:8: `+` takes numbers"),
+        ("(require scheme scheme/typed)\n(define s \"éé\") (define: (f) -> Int \"a\")", "main.rg:2:37: type mismatch"),
+        // The macro is in another module, so the place is that of its use.
+        ("(require scheme scheme/typed lib)\n(define: (f) -> Point\n   (scaled 5))", "main.rg:3:"),
+        ("(require scheme)\n(define x", "main.rg:2:1: "),
+        ("(require scheme)\n(f 1)", "main.rg:2:2: "),
+    ] {
+        reports(&mut session, source, &[report]);
+    }
+}
+
+#[test]
+fn modules_that_do_not_load() {
+    let mut session = session();
+    let report = session.add("lib", "lib.rg", "(require scheme) (car 5)").expect("a report");
+    assert!(report.to_string().contains("lib.rg:the module raised an error when it ran") || report.to_string().contains("raised an error"), "{report}");
+    let report = session.add("lib", "lib.rg", "(require scheme) (define (f) (f)) (f)");
+    assert!(report.is_err() || report.expect("a report").is_wrong(), "an endless loop ends");
+    assert!(session.add("scheme/list", "lib.rg", "(require scheme)").is_err());
+    // The session goes on.
+    let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
+    assert!(!report.is_wrong(), "{report}");
+}
+
+/// Code nested too deeply for the checker is an error, and does not overflow the stack.
+#[test]
+fn deep_code_is_an_error() {
+    let mut session = session();
+    for depth in [100, 3_000] {
+        let source = typed(&format!("(define: (f [n Int]) -> Int {}n{})", "(+ 1 ".repeat(depth), ")".repeat(depth)));
+        let report = session.check("main", "main.rg", &source).expect("a report");
+        assert_eq!(report.is_wrong(), depth > 1_000, "{report}");
+    }
+}

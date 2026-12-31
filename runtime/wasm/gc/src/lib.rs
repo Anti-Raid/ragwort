@@ -6,6 +6,10 @@
 //! (`Value::to_bits` / `Value::from_bits`). Fallible `u64`-returning functions return
 //! [`ERROR_SENTINEL`] (`1`, an impossible `Value` bit pattern because object index `0` never
 //! exists) and record a status code readable via [`last_error`].
+//!
+//! On any other target the crate is empty, except for its own unit tests. A linker there cannot export names such as `gci_<`.
+
+#![cfg(any(target_arch = "wasm32", test))]
 
 mod abi;
 #[cfg(any(target_arch = "wasm32", test))]

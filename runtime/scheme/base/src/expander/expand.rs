@@ -8,7 +8,7 @@ use std::ops::DerefMut;
 use std::rc::Rc;
 
 use ragwort_compiler::front::steps::{self, Step};
-use ragwort_compiler::front::{Core, Lambda, Note, Prim, Var};
+use ragwort_compiler::front::{Core, Lambda, Property, Prim, Var};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_core::syntax_case::SyntaxCase;
@@ -68,7 +68,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
                     return Err(self.placed(ragwort_common_types::Error::OutOfWork.into(), stx));
                 }
                 let first = self.expand(stx).map_err(|error| self.placed(error, stx))?;
-                if !self.has_notes() {
+                if !self.core_has_properties() {
                     return Ok(first);
                 }
                 let expanded = Call::Run(Box::new(move |_: &mut Self| Ok(first)));
@@ -78,21 +78,21 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         }
     }
 
-    /// Returns `core`, the expansion of `stx`, in a note with the place of `stx`. A procedure has its place already. An expression that a macro use expands to keeps its place if that
+    /// Returns `core`, the expansion of `stx`, in a property with the place of `stx`. A procedure has its place already. An expression that a macro use expands to keeps its place if that
     /// is inside the use. Else it is from the macro's definition, and gets the place of the use, which is where the program can be changed.
     fn with_place(&self, stx: Stx, mut core: Core<'gc>) -> Core<'gc> {
         let span = self.tree.span(stx);
         match &mut core {
             Core::Lambda(_) | Core::CaseLambda(_) | Core::OptionalLambda(_) => return core,
-            Core::Note(note) => {
-                if self.is_from_elsewhere(note.span, span) {
-                    note.span = span;
+            Core::Property(property) => {
+                if self.is_from_elsewhere(property.span, span) {
+                    property.span = span;
                 }
                 return core;
             }
             _ => {}
         }
-        Core::Note(Box::new(Note { span, note: None, value: core }))
+        Core::Property(Box::new(Property { span, property: None, value: core }))
     }
 
     /// Returns whether an expression with the span `own` is from the definition of the macro whose use has the span `used`, and not from the use.
@@ -105,27 +105,28 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// before [`Expand::step`] sees them.
     fn at_use(&mut self, made: Stx, used: Stx) -> Result<Stx, ExpandError> {
         let span = self.tree.span(used);
-        if !self.has_notes() || !self.is_from_elsewhere(self.tree.span(made), span) {
+        if !self.core_has_properties() || !self.is_from_elsewhere(self.tree.span(made), span) {
             return Ok(made);
         }
-        Ok(match self.tree.view(made)? {
+        let properties = self.tree.properties(made)?;
+        let placed = match self.tree.view(made)? {
             View::List(items, tail) => self.tree.list(&items, tail, span)?,
             View::Vector(items) => self.tree.vector(&items, span)?,
             View::Datum(value) => self.tree.datum(value, span)?,
             View::Id => {
                 let (Some(symbol), scopes) = (self.tree.symbol(made), self.tree.scopes_of(made)?) else { return Ok(made) };
-                let (id, notes) = (self.tree.id(symbol, scopes, span)?, self.tree.notes(made)?);
-                match notes {
-                    Some(_) => self.tree.with_notes(id, notes)?,
-                    None => id,
-                }
+                self.tree.id(symbol, scopes, span)?
             }
+        };
+        Ok(match properties {
+            Some(_) => self.tree.with_properties(placed, properties)?,
+            None => placed,
         })
     }
 
-    /// Returns `core`, the expansion of `stx`, with `note`, which is data.
-    fn noted(&self, stx: Stx, note: Value<'gc>, core: Core<'gc>) -> Core<'gc> {
-        Core::Note(Box::new(Note { span: self.tree.span(stx), note: Some(note), value: core }))
+    /// Returns `core`, the expansion of `stx`, with `property`, which is data.
+    fn marked(&self, stx: Stx, property: Value<'gc>, core: Core<'gc>) -> Core<'gc> {
+        Core::Property(Box::new(Property { span: self.tree.span(stx), property: Some(property), value: core }))
     }
 
     /// Returns a step that expands the expression `stx` and passes the core form to `then`.

@@ -25,6 +25,7 @@ pub(crate) struct Formals {
 impl<'a, 'gc> Expander<'a, 'gc> {
     /// Returns whether `formals` are plain: a single identifier, or a list of identifiers that can have an identifier as its tail.
     pub(crate) fn plain_formals(&mut self, formals: Stx) -> Result<bool, ExpandError> {
+        self.check_no_property(formals)?;
         Ok(match self.engine.tree.view(formals)? {
             View::Id => true,
             View::List(ids, rest) => ids.iter().chain(&rest).all(|&id| self.is_id(id)),
@@ -38,6 +39,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let View::List(items, rest) = self.engine.tree.view(formals)? else { return Err(self.error(ExpandErrorKind::BadSyntax, formals)) };
         let mut params: Vec<Param> = Vec::new();
         for at in items {
+            self.check_no_property(at)?;
             let (id, default) = match self.engine.tree.view(at)? {
                 View::Id => (at, None),
                 View::List(parts, None) if matches!(*parts, [id, _] if self.is_id(id)) => (parts[0], Some(parts[1])),

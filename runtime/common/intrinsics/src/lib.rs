@@ -14,6 +14,7 @@ mod intrinsic_index;
 mod lists;
 mod numeric;
 mod predicates;
+mod procedure;
 mod properties;
 pub mod simplify;
 mod syntax;

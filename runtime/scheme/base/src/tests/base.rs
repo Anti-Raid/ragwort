@@ -51,7 +51,7 @@ fn arena_of(bytes: usize) -> Repl {
 const EXPAND_KINDS: [ExpandErrorKind; 24] = [
     BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined,
     Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
-    NoSpread, Label, LabelInLambda, Language, DottedName, MisplacedNote,
+    NoSpread, Label, LabelInLambda, Language, DottedName, MisplacedProperty,
 ];
 
 /// Returns the error of a source that did not load, from what the load said.
@@ -3458,8 +3458,8 @@ mod macros;
 mod typed_syntax;
 #[path = "core_data.rs"]
 mod core_data;
-#[path = "notes.rs"]
-mod notes;
+#[path = "properties.rs"]
+mod properties;
 
 #[path = "modules.rs"]
 mod modules;

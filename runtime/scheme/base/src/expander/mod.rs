@@ -116,8 +116,8 @@ pub enum ExpandErrorKind {
     MissingVariant { missing: Box<str> },
     /// A form binds a dotted name, such as `a.b`. The reader makes such a name a read of the key `b`, so it names no variable.
     DottedName,
-    /// A note is on a list such as `[name default]`, where a form binds the name in the list.
-    MisplacedNote,
+    /// A property is on a list such as `[name default]`, where a form binds the name in the list.
+    MisplacedProperty,
     /// An arena operation that expansion needed failed, for example because the arena ran out of memory.
     Arena(ragwort_common_types::Error),
 }
@@ -161,7 +161,7 @@ impl fmt::Display for ExpandErrorKind {
         }
         formatter.write_str(match self {
             ExpandErrorKind::BadSyntax => "bad syntax",
-            ExpandErrorKind::MisplacedNote => "misplaced note: write it right before the name",
+            ExpandErrorKind::MisplacedProperty => "misplaced property: write it right before the name",
             ExpandErrorKind::DottedName => "a name cannot contain a dot",
             ExpandErrorKind::Duplicate => "duplicate identifier",
             ExpandErrorKind::Definition => "definition not allowed in expression context",

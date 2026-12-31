@@ -23,6 +23,10 @@ ragwort-printer-scheme = { path = "../../scheme/printer" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 talc = "5.2"
 
+# A test reads the types of the exports of the runtime asset.
+[dev-dependencies]
+wasmparser = { version = "0.264", default-features = false, features = ["std"] }
+
 [features]
 # For tests only: collects inside the step at every Nth call that asks for room (`RAGWORT_STRESS_EVERY` when the runtime is built,
 # 1 without it), so a test finds a value that its caller does not keep. `scripts/build-wasm-gc.sh --stress` builds it into

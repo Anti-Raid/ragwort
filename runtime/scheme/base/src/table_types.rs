@@ -104,6 +104,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let items = self.proper(form)?;
         let &[_, name, list, ref options @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
         self.check_name(name)?;
+        self.check_no_property(list)?;
         let specs = match self.engine.tree.view(list)? {
             View::List(specs, None) => specs,
             View::Datum(Value::NULL) => Vec::new(),
@@ -111,6 +112,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         };
         let (mut fields, mut ids) = (Vec::with_capacity(specs.len()), Vec::with_capacity(specs.len()));
         for spec in specs {
+            self.check_no_property(spec)?;
             let (id, mutable) = if self.is_id(spec) {
                 (spec, false)
             } else {
@@ -167,7 +169,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok((self.define_members(planned, &[parts.name], vec![fields], index)?, parts.meta))
     }
 
-    /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it, and `fields` the fields of each. The notes on a
+    /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it, and `fields` the fields of each. The properties on a
     /// name go to the variable that the name is.
     fn define_members(&mut self, planned: Planned<'gc>, names: &[Stx], fields: Vec<Vec<Field>>, index: u32) -> Result<Declared<'gc>, ExpandError> {
         let mut slots = Vec::with_capacity(planned.members.len());
@@ -175,13 +177,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let id = self.named_after(names[*number], name)?;
             slots.push(self.define_variable(id, index)?);
         }
-        // A note can name any of the variables.
+        // A property can name any of the variables.
         for (&slot, &(_, number, member)) in slots.iter().zip(&planned.members) {
             if matches!(member, Member::Name | Member::Make) {
-                let notes = self.notes_on(names[number])?;
-                self.note_slots(slot, &notes)?;
+                let properties = self.properties_on(names[number])?;
+                self.add_slot_properties(slot, &properties)?;
             }
-            self.note_defined(slot)?;
+            self.add_defined_properties(slot)?;
         }
         self.written.declared(&planned, &slots, fields);
         Ok(planned.declare(&mut self.engine.module, slots))
@@ -199,6 +201,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let (id, fields) = if self.is_id(variant) {
                 (variant, Vec::new())
             } else {
+                self.check_no_property(variant)?;
                 self.check_not_dotted(variant)?;
                 let mut parts = self.proper(variant)?;
                 if parts.is_empty() {
@@ -242,7 +245,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let enum_name = parts.name;
         let (mut names, mut variants) = (vec![parts.name], Vec::with_capacity(parts.variants.len()));
         // The enum itself has no fields.
-        let mut noted = vec![Vec::new()];
+        let mut marked = vec![Vec::new()];
         for (named, fields) in parts.variants {
             let text = self.text(named).expect("an identifier");
             let (mut symbols, mut kept) = (Vec::with_capacity(fields.len()), Vec::with_capacity(fields.len()));
@@ -252,11 +255,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             variants.push((self.symbol(&format!("{prefix}:{text}"))?.value(mc), symbols));
             names.push(named);
-            noted.push(kept);
+            marked.push(kept);
         }
         let name = self.engine.tree.symbol(enum_name).expect("an identifier").value(mc);
         let planned = Planned::enumeration(mc, name, &variants, parts.constructor).map_err(|error| self.module_error(error, form))?;
-        Ok((self.define_members(planned, &names, noted, index)?, parts.meta))
+        Ok((self.define_members(planned, &names, marked, index)?, parts.meta))
     }
 
     /// Returns the code of a declared `define-table-type` or `enum` form, which defines each of its variables.

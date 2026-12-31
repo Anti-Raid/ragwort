@@ -1,0 +1,9 @@
+# Types for ragwort: the checker, its kernel, and the program that runs them. Ragwort itself does not depend on any of it, so this is a
+# workspace of its own.
+[workspace]
+members = ["kernel", "checker", "optimizer"]
+resolver = "3"
+
+# Tests check deep terms, whose stack frames are several times larger without optimization.
+[profile.test]
+opt-level = 1

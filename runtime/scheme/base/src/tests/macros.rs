@@ -411,7 +411,7 @@ fn macros_look_at_their_input_when_they_need_it() {
         ("(lambda (s) (syntax-case s () ((_ a) (rg/intr cons #'list #'a))))", "(m (1 (+ 1 1) 3))", "(1 2 3)"),
         ("(lambda (s) (syntax-case s () ((_ a) (rg/intr cons #'list (rg/intr cons #'0 #'a)))))", "(m (1 (+ 1 1) 3))", "(0 1 2 3)"),
         ("(lambda (s) (syntax-case s () ((_ a) (with-syntax (((t ...) (rg/intr generate-temporaries #'a 't))) #'(let-values (((t ...) (values . a))) (list t ...))))))", "(m (1 (+ 1 1) 3))", "(1 2 3)"),
-        ("(lambda (s) (syntax-case s () ((_ x) (rg/intr syntax-with-note #'x 'a #'(b (c)) #'rg/note))))", "(m (+ 1 2))", "3"),
+        ("(lambda (s) (syntax-case s () ((_ x) (rg/intr syntax-with-property #'x 'a #'(b (c))))))", "(m (+ 1 2))", "3"),
         // The same list twice, once looked at and once not.
         ("(lambda (s) (syntax-case s () ((_ x) (syntax-case #'x () ((f y) #'(list x (f x) y))))))", "(m (- (+ 1 2)))", "(-3 3 3)"),
         ("(lambda (s) (syntax-case s () ((_ (f x)) (rg/intr free-identifier=? #'f #'car) #'1) ((_ (f x)) #'2)))", "(list (m (car x)) (m (cdr x)))", "(1 2)"),

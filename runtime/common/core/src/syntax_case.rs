@@ -88,9 +88,8 @@ pub enum Template {
     /// Constructs a list or vector from template `items` (with an optional improper `tail` for lists),
     /// transferring source spans and lexical scopes from the prototype syntax object at item index `like`.
     Seq { items: Range<u32>, tail: Option<u32>, vector: bool, like: u32 },
-    /// Puts the notes that the list template `notes` makes on what the template `on` makes. `form` is the item index of the identifier `rg/note`. See
-    /// [`SyntaxObjects::with_notes`].
-    Noted { on: u32, notes: u32, form: u32 },
+    /// Puts the properties that the list template `properties` makes on what the template `on` makes. See [`SyntaxObjects::with_properties`].
+    Marked { on: u32, properties: u32 },
 }
 
 /// An element within a sequence template, instantiated once per iteration across the pattern variables
@@ -439,8 +438,8 @@ enum Build<'gc> {
     Item(u32, u32),
     Bind(Vec<(usize, (Value<'gc>, u32))>),
     Seq(u32, usize),
-    /// Puts the notes that were made last on what was made before them. The field is the item index of the identifier `rg/note`.
-    Noted(u32),
+    /// Puts the properties that were made last on what was made before them.
+    Marked,
 }
 
 struct Builder<'m, 'gc> {
@@ -481,7 +480,7 @@ impl<'gc> Builder<'_, 'gc> {
                     match shape.nodes.get(node as usize).ok_or(Fault::Malformed)? {
                         Template::Const(index) => made.push(self.item(*index)?),
                         Template::Var(slot) => made.push(self.var(*slot)?.0),
-                        Template::Noted { on, notes, form } => todo.extend([Build::Noted(*form), Build::Node(*notes), Build::Node(*on)]),
+                        Template::Marked { on, properties } => todo.extend([Build::Marked, Build::Node(*properties), Build::Node(*on)]),
                         Template::Seq { items, tail, vector, .. } => {
                             todo.push(Build::Seq(node, made.len()));
                             if let Some(tail) = tail.filter(|_| !vector) {
@@ -497,10 +496,10 @@ impl<'gc> Builder<'_, 'gc> {
                 Build::Item(index, 0) => todo.push(Build::Node(shape.items[index as usize].template)),
                 Build::Item(index, ellipses) => self.repeat(shape, index, ellipses, &mut todo)?,
                 Build::Bind(bound) => bound.into_iter().for_each(|(slot, was)| self.env[slot] = was),
-                Build::Noted(form) => {
-                    let (Some(notes), Some(on)) = (made.pop(), made.pop()) else { return Err(Fault::Malformed) };
-                    let (notes, _) = SyntaxCase(mc).list_items(notes)?.ok_or(Fault::Malformed)?;
-                    made.push(SyntaxObjects(mc).with_notes(on, &notes, self.item(form)?)?);
+                Build::Marked => {
+                    let (Some(properties), Some(on)) = (made.pop(), made.pop()) else { return Err(Fault::Malformed) };
+                    let (properties, _) = SyntaxCase(mc).list_items(properties)?.ok_or(Fault::Malformed)?;
+                    made.push(SyntaxObjects(mc).with_properties(on, &properties)?);
                 }
                 Build::Seq(node, start) => {
                     let Template::Seq { tail, vector, like, .. } = shape.nodes[node as usize] else { unreachable!("a sequence's node") };

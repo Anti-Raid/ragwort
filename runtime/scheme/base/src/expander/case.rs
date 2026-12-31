@@ -143,7 +143,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(match *shape.nodes.last().expect("a template's root") {
             Template::Const(at) => Core::Quote(parts[at as usize]),
             Template::Var(_) => local(used[0].0),
-            Template::Seq { .. } | Template::Noted { .. } => {
+            Template::Seq { .. } | Template::Marked { .. } => {
                 shape.depths = used.iter().map(|&(_, depth)| depth).collect();
                 let template = Core::Quote(SyntaxCase(self.mc).template(shape, &parts)?);
                 let args = std::iter::once(template).chain(used.iter().map(|&(var, _)| local(var)));
@@ -174,8 +174,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Item(Stx, u32, u32),
             /// Builds a list or vector from its compiled items. `start` holds the lengths of `parts` and of the shape's nodes, items and slots before the items were compiled.
             Seq { t: Stx, ellipses: Vec<u32>, tail: bool, vector: bool, start: (usize, usize, usize, usize) },
-            /// Puts the notes compiled last on the identifier compiled before them. `t` is the identifier with its notes, and `start` is as in `Seq`.
-            Noted { t: Stx, start: (usize, usize, usize, usize) },
+            /// Puts the properties compiled last on the template compiled before them. `t` is that template with its properties, and `start` is as in `Seq`.
+            Marked { t: Stx, start: (usize, usize, usize, usize) },
         }
         let mut shape = TemplateShape::default();
         let mut done: Vec<Made> = Vec::new();
@@ -194,10 +194,10 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     }
                     continue;
                 }
-                Task::Noted { t: template, start: (parts_at, nodes, items, slots) } => {
-                    let (notes, on) = (done.pop().expect("notes"), done.pop().expect("an identifier"));
-                    let escapes = notes.escapes || on.escapes;
-                    if notes.constant && on.constant && !escapes {
+                Task::Marked { t: template, start: (parts_at, nodes, items, slots) } => {
+                    let (properties, on) = (done.pop().expect("properties"), done.pop().expect("a template"));
+                    let escapes = properties.escapes || on.escapes;
+                    if properties.constant && on.constant && !escapes {
                         parts.truncate(parts_at);
                         shape.truncate(nodes, items, slots);
                         parts.push(self.quote_pruned(template)?);
@@ -205,15 +205,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                         continue;
                     }
                     let mut all = on.slots;
-                    for slot in notes.slots {
+                    for slot in properties.slots {
                         if !all.contains(&slot) {
                             all.push(slot);
                         }
                     }
-                    let form = index(parts);
-                    let written = self.introduce("rg/note", template)?;
-                    parts.push(self.quote_pruned(written)?);
-                    let node = shape.add(Template::Noted { on: on.node, notes: notes.node, form });
+                    let node = shape.add(Template::Marked { on: on.node, properties: properties.node });
                     done.push(Made { node, slots: all, constant: false, escapes });
                     continue;
                 }
@@ -257,10 +254,10 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     continue;
                 }
             };
-            if let Some(notes) = self.tree.notes(template)? {
+            if let Some(properties) = self.tree.properties(template)? {
                 let start = (parts.len(), shape.nodes.len(), shape.items.len(), shape.slots.len());
-                let id = self.tree.with_notes(template, None)?;
-                todo.extend([Task::Noted { t: template, start }, Task::Visit(notes, nesting, escaped), Task::Visit(id, nesting, escaped)]);
+                let bare = self.tree.with_properties(template, None)?;
+                todo.extend([Task::Marked { t: template, start }, Task::Visit(properties, nesting, escaped), Task::Visit(bare, nesting, escaped)]);
                 continue;
             }
             let (items, tail, vector) = match self.tree.view(template)? {

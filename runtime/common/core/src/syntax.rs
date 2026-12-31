@@ -12,7 +12,7 @@ use ragwort_common_types::syntax::{Syntax, SyntaxContext, SyntaxKind, SyntaxMeta
 use ragwort_common_types::vector::{AnyVector, Vectors};
 
 use crate::Fault;
-use crate::objects::Module;
+use crate::objects::{Module, ModuleFields};
 use crate::equal::PER_FUEL;
 use crate::syntax_case::SyntaxCase;
 use crate::Fuel;
@@ -96,6 +96,16 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
             None => return Err(Fault::WrongType),
         };
         let named = Syntax::of(context).filter(|_| self.is_identifier(context)).and_then(|syntax| Some((syntax.datum(mc), syntax.binding(mc)?)));
+        let names = match named {
+            Some((name, binding)) => Names::One(name, binding),
+            None => Names::Unknown,
+        };
+        self.made_syntax(datum, scopes, span, names, fuel)
+    }
+
+    /// Converts `datum` to syntax with the scopes `scopes` and the span `span`. `names` says what its symbols refer to.
+    fn made_syntax(self, datum: Value<'gc>, scopes: Option<SyntaxContext<'gc>>, span: SyntaxSpan<'gc>, names: Names<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
         let (id, list, vector) = (SyntaxMeta::new(mc, SyntaxKind::Identifier, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::List, scopes, None)?, SyntaxMeta::new(mc, SyntaxKind::Vector, scopes, None)?);
         let mut walk = Walk::new(mc, *fuel);
         let mut todo = vec![Step::Visit(datum)];
@@ -115,7 +125,11 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
             if Syntax::of(node).is_some() {
                 walk.done.push(node);
             } else if Symbol::of(node).is_some() {
-                let binding = named.filter(|&(name, _)| name == node).map(|(_, binding)| binding);
+                let binding = match names {
+                    Names::One(name, binding) if name == node => Some(binding),
+                    Names::Free(module) => Some(Vectors::new(mc).from_slice(&[module, node, Value::NULL])?.value(mc)),
+                    Names::One(..) | Names::Unknown => None,
+                };
                 walk.done.push(Syntax::bound(mc, node, span, Some(id), binding)?.value(mc));
             } else if Pair::of(node).is_some() {
                 let at = todo.len();
@@ -177,7 +191,7 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
     /// Compares expander-assigned binding metadata:
     ///
     /// - Local bindings use unique objects and keywords use symbols; these match by value identity.
-    /// - Module-level bindings use a vector `#(module name notes)`, matching when the first two elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
+    /// - Module-level bindings use a vector `#(module name properties)`, matching when the first two elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
     ///
     /// Identifiers with no binding metadata compare by symbol name.
     pub fn same_binding(self, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
@@ -199,85 +213,100 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
         })
     }
 
-    /// Returns the datum of the note `key` on the identifier `id`, or else on the variable that `id` refers to, as syntax (implements `syntax-note`). Returns `#t` for a note without
-    /// a datum, and `#f` if there is no such note. The last note added counts.
+    /// Returns the datum of the property `key` on the syntax `stx`, or else on the variable that it refers to if it is an identifier, as syntax (implements `syntax-property`). Returns `#t` for a property without
+    /// a datum, and `#f` if there is no such property. The last property added counts. For the `key` `#f`, returns the list of all properties that are written on `stx` itself.
     ///
-    /// The last element of a binding vector is the list of the notes, each a pair of its key and its datum. The vector of a local variable has only that element.
-    pub fn note(self, id: Value<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    /// The last element of a binding vector is the list of the properties, each a pair of its key and its datum. The vector of a local variable has only that element. The datum is syntax, or plain
+    /// data for a variable of another module, where a symbol is a name that the module does not bind. The module holds that instead of syntax, which takes several times the memory.
+    pub fn property(self, stx: Value<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         let mc = self.0;
-        let syntax = Syntax::of(id).filter(|_| self.is_identifier(id)).ok_or(Fault::WrongType)?;
+        let syntax = Syntax::of(stx).ok_or(Fault::WrongType)?;
+        if key == Value::FALSE {
+            return Ok(syntax.properties(mc));
+        }
         if Symbol::of(key).is_none() {
             return Err(Fault::WrongType);
         }
-        let mut own = syntax.notes(mc);
+        let mut own = syntax.properties(mc);
         while let Some(pair) = Pair::of(own) {
             fuel.spend(1)?;
-            let (name, datum) = self.note_parts(pair.head(mc))?.ok_or(Fault::Malformed)?;
+            let (name, datum) = self.property_parts(pair.head(mc))?.ok_or(Fault::Malformed)?;
             if name == key {
                 return Ok(datum.unwrap_or(Value::TRUE));
             }
             own = pair.tail(mc);
         }
         let Some(binding) = syntax.binding(mc).and_then(AnyVector::of) else { return Ok(Value::FALSE) };
-        let mut notes = binding.len(mc).checked_sub(1).and_then(|last| binding.get(mc, last)).unwrap_or(Value::NULL);
-        while let Some(pair) = Pair::of(notes) {
+        let mut properties = binding.len(mc).checked_sub(1).and_then(|last| binding.get(mc, last)).unwrap_or(Value::NULL);
+        while let Some(pair) = Pair::of(properties) {
             fuel.spend(1)?;
-            if let Some(note) = Pair::of(pair.head(mc))
-                && note.head(mc) == key
+            if let Some(property) = Pair::of(pair.head(mc))
+                && property.head(mc) == key
             {
-                return Ok(note.tail(mc));
+                let datum = property.tail(mc);
+                if datum == Value::TRUE || Syntax::of(datum).is_some() {
+                    return Ok(datum);
+                }
+                let bound_in = binding.get(mc, 0).unwrap_or(Value::FALSE);
+                let module = bound_in.downcast::<Module>(mc).map_or(bound_in, |module| module.name(mc));
+                return self.made_syntax(datum, None, SyntaxSpan::default(), Names::Free(module), fuel);
             }
-            notes = pair.tail(mc);
+            properties = pair.tail(mc);
         }
         Ok(Value::FALSE)
     }
 
-    /// Returns the key and the datum of `note`, or `None` if it is neither `(key)` nor `(key datum)`.
-    fn note_parts(self, note: Value<'gc>) -> Result<Option<(Value<'gc>, Option<Value<'gc>>)>, Fault> {
+    /// Returns the key and the datum of `property`, or `None` if it is neither `(key)` nor `(key datum)`.
+    fn property_parts(self, property: Value<'gc>) -> Result<Option<(Value<'gc>, Option<Value<'gc>>)>, Fault> {
         let mc = self.0;
-        let Some((parts, _)) = SyntaxCase(mc).list_items(note)? else { return Ok(None) };
+        let Some((parts, _)) = SyntaxCase(mc).list_items(property)? else { return Ok(None) };
         let Some((&key, rest)) = parts.split_first() else { return Ok(None) };
         let key = Syntax::of(key).filter(|_| self.is_identifier(key) && rest.len() <= 1);
         Ok(key.map(|key| (key.datum(mc), rest.first().copied())))
     }
 
-    /// Returns `value` with the note `(key datum)`, or `(key)` if `datum` is `#t` (implements `syntax-with-note`). Symbols in `datum` mean what they mean where `value` is. See
-    /// [`SyntaxObjects::with_notes`] for `form`.
-    pub fn with_note(self, value: Value<'gc>, key: Value<'gc>, datum: Value<'gc>, form: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    /// Returns the syntax `stx` with the property `(key datum)`, or `(key)` if `datum` is `#t` (implements `syntax-with-property`). Symbols in `datum` mean what they mean where `stx` is.
+    pub fn with_property(self, stx: Value<'gc>, key: Value<'gc>, datum: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         let mc = self.0;
-        if Symbol::of(key).is_none() || Syntax::of(value).is_none() || !self.is_identifier(form) {
+        if Symbol::of(key).is_none() || Syntax::of(stx).is_none() {
             return Err(Fault::WrongType);
         }
-        let mut parts = vec![self.to_syntax(form, key, fuel)?];
+        let mut parts = vec![self.to_syntax(stx, key, fuel)?];
         if datum != Value::TRUE {
-            parts.push(self.to_syntax(value, datum, fuel)?);
+            parts.push(self.to_syntax(stx, datum, fuel)?);
         }
-        let note = Pairs::new(mc).list(&parts)?;
-        self.with_notes(value, &[note], form)
+        let property = Pairs::new(mc).list(&parts)?;
+        self.with_properties(stx, &[property])
     }
 
-    /// Returns `value` with `notes` in front of its other notes. On an identifier they become a part of it. Any other `value` is put into the list `(form note value)` for each note,
-    /// where `form` is the identifier `rg/note`. A template can make a list that is no note, which is a [`Fault::Syntax`].
-    pub fn with_notes(self, value: Value<'gc>, notes: &[Value<'gc>], form: Value<'gc>) -> Result<Value<'gc>, Fault> {
+    /// Returns `value` with `properties` in front of its other properties. A list or vector that a template has from an expression becomes syntax first. A template can make a list that is no property,
+    /// which is a [`Fault::Syntax`].
+    pub fn with_properties(self, value: Value<'gc>, properties: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
         let mc = self.0;
-        let pairs = Pairs::new(mc);
-        for &note in notes {
-            if self.note_parts(note)?.is_none() {
+        for &property in properties {
+            if self.property_parts(property)?.is_none() {
                 return Err(Fault::Syntax);
             }
         }
-        if let Some(id) = Syntax::of(value).filter(|_| self.is_identifier(value)) {
-            let notes = pairs.list_with_tail(notes.iter().copied(), id.notes(mc))?;
-            return Ok(id.with_notes(mc, notes)?.value(mc));
-        }
-        let context = Syntax::of(form).and_then(|form| form.context(mc));
-        let meta = SyntaxMeta::new(mc, SyntaxKind::List, context, None)?;
-        let span = Syntax::of(value).map(|syntax| syntax.span(mc)).unwrap_or_default();
-        let mut made = value;
-        for &note in notes.iter().rev() {
-            made = Syntax::new(mc, pairs.list(&[form, note, made])?, span, Some(meta))?.value(mc);
-        }
-        Ok(made)
+        let syntax = match Syntax::of(value) {
+            Some(syntax) => syntax,
+            None => {
+                let kind = if value == Value::NULL || Pair::of(value).is_some() {
+                    SyntaxKind::List
+                } else if AnyVector::of(value).is_some() {
+                    SyntaxKind::Vector
+                } else if Symbol::of(value).is_some() {
+                    return Err(Fault::Syntax);
+                } else {
+                    SyntaxKind::Literal
+                };
+                Syntax::new(mc, value, SyntaxSpan::default(), Some(SyntaxMeta::new(mc, kind, None, None)?))?
+            }
+        };
+        // The expander can only make the items of the object that it made, not those of a copy.
+        syntax.opened(mc)?;
+        let properties = Pairs::new(mc).list_with_tail(properties.iter().copied(), syntax.properties(mc))?;
+        Ok(syntax.with_properties(mc, properties)?.value(mc))
     }
 
     /// Extracts `(module, name)` from a module-level binding vector.
@@ -322,6 +351,16 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
         fuel.spend(temporaries.len() as u64 / PER_FUEL)?;
         Ok(Pairs::new(mc).list(&temporaries)?)
     }
+}
+
+/// What the symbols of data refer to that becomes syntax.
+#[derive(Clone, Copy)]
+enum Names<'gc> {
+    Unknown,
+    /// This symbol has this binding value.
+    One(Value<'gc>, Value<'gc>),
+    /// Names that the module with this name does not bind.
+    Free(Value<'gc>),
 }
 
 /// A step on the iterative AST traversal stack: either visit an unevaluated node,

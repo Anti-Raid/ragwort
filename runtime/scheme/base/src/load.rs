@@ -63,7 +63,7 @@ pub fn load_with<'gc>(
     load.run(mc, symbols, source, resolver, compiler).map_err(|error| Located { error, file: load.file })
 }
 
-/// Expands the module that `source` describes, and returns it as data, as `docs/typed-ragwort/CORE-FORMS.md` describes. It compiles and runs none of the module's forms, only the code that runs during
+/// Expands the module that `source` describes, and returns it as data, as `docs/EXPANDED-MODULES.md` describes. It compiles and runs none of the module's forms, only the code that runs during
 /// expansion. The arguments are those of [`load_with`].
 pub fn expand_with<'gc>(
     mc: &Mutation<'gc>,
@@ -102,7 +102,7 @@ impl Load {
         expander.data(&forms)
     }
 
-    /// Reads and declares every form of `source`, and starts the module. Returns the forms that are left to lower, each with the index of its file. With `notes`, the core forms are
+    /// Reads and declares every form of `source`, and starts the module. Returns the forms that are left to lower, each with the index of its file. With `properties`, the core forms are
     /// for [`Expander::data`] and not for the compiler.
     fn declare<'a, 'gc>(
         &mut self,
@@ -111,15 +111,15 @@ impl Load {
         source: &Source<'_, 'gc>,
         resolver: &'a mut dyn Resolver<'gc>,
         compiler: &'a Compiler<'a>,
-        notes: bool,
+        properties: bool,
     ) -> Result<(Expander<'a, 'gc>, Vec<(usize, Top<'gc>)>), Error> {
         if let Some(name) = source.callable.clash() {
             return Err(Error::Compile(CompileError::HostName(name)));
         }
         let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, resolver, compiler)?;
         expander.builder().set_callable(source.callable);
-        if notes {
-            expander.keep_notes();
+        if properties {
+            expander.keep_properties();
         }
         let mut tops: Vec<(usize, Top)> = Vec::new();
         let mut declared = Vec::new();

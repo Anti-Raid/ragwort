@@ -17,7 +17,7 @@ use crate::Intrinsic;
 impl VectorsArea {
     /// Parses a bytevector endianness indicator value into a boolean (`true` for big-endian `#t`,
     /// `false` for little-endian `#f`).
-    fn big_endian(value: Value<'_>) -> Result<bool, Fault> {
+    pub(super) fn big_endian(value: Value<'_>) -> Result<bool, Fault> {
         if value == Value::TRUE || value == Value::FALSE {
             Ok(value == Value::TRUE)
         } else {
@@ -27,7 +27,7 @@ impl VectorsArea {
 
     /// Parses a bytevector integer size and signedness descriptor, returning the byte width (1 to
     /// 8) and a boolean indicating whether the integer is signed.
-    fn int_kind(value: Value<'_>) -> Result<(usize, bool), Fault> {
+    pub(super) fn int_kind(value: Value<'_>) -> Result<(usize, bool), Fault> {
         let kind = value.as_fixnum().ok_or(Fault::WrongType)?;
         let size = kind.unsigned_abs() as usize;
         if !(1..=8).contains(&size) {

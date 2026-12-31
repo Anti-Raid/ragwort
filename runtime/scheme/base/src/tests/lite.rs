@@ -2142,7 +2142,8 @@ fn a_raise_pays_for_the_guards_that_it_looks_at() {
         assert_eq!(written(&mut repl, "main", &program, &LITE), "1");
         left.push(repl.runtime.work_left());
     }
-    assert!(left[0] - left[1] >= 199 * depth, "{left:?}");
+    // A load pays for its compile in units of 1,024, rounded up, and the arena's random hash seed changes what a compile costs a little.
+    assert!(left[0] - left[1] >= 199 * depth - 2 * 1024, "{left:?}");
 }
 
 /// Only the call has the arguments that compiled code passes to a bytecode function. They stay alive if the call has to make room on the
@@ -2778,4 +2779,23 @@ fn functions_and_integers_in_an_expression_on_flonums_give_what_its_operations_g
     for part in ["near", "far", "+nan.0", "i", "50.375"] {
         assert!(found.contains(part), "nothing gives {part}");
     }
+}
+
+/// Several procedures of the library share an intrinsic, or have one with another name. A script knows only the procedures.
+#[test]
+fn errors_blame_the_procedure_and_not_the_intrinsic() {
+    let mut calls = Vec::new();
+    for size in ["u8", "s8", "u16le", "u16be", "s16le", "s16be", "u32le", "u32be", "s32le", "s32be", "u64le", "u64be", "s64le", "s64be"] {
+        calls.push(format!("(bytevector-{size}-ref 'x 0)"));
+        calls.push(format!("(bytevector-{size}-set! 'x 0 1)"));
+    }
+    calls.extend(["(table-freeze! 5 'a)", "(table-freeze! 5 'a 'b 'c 'd)", "(table-frozen? 5 'a)", "(syntax-property 5 'a 1)", "(table-freeze! 5)", "(vector-ref 5 0)"].map(String::from));
+    let (mut programs, mut expected) = (Vec::new(), Vec::new());
+    for call in &calls {
+        let (name, arguments) = call[1..call.len() - 1].split_once(' ').expect("a call");
+        programs.push(format!("(guard (e (#t (list (error-object-who e) (error-object-irritants e) (error-object-kind e)))) {call})"));
+        expected.push(format!("({name} ({}) wrong-type)", arguments.replace('\'', "")));
+    }
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    assert_eq!(each_on_both(&programs), expected);
 }

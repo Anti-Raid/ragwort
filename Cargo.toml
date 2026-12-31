@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "crates/wasm/*",
+    "host/rust/*",
     "runtime/common/*",
     "runtime/compiler",
     "runtime/wasm/*",

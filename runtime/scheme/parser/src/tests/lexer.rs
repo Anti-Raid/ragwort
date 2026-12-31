@@ -23,7 +23,7 @@ fn brackets_prefixes_and_atoms_are_tokens() {
             Prefix(super::Prefix::UnquoteSplicing), id("w"), Prefix(super::Prefix::Syntax), id("s"), Prefix(super::Prefix::Quasisyntax), id("t"),
             Prefix(super::Prefix::Unsyntax), id("u"), Prefix(super::Prefix::UnsyntaxSplicing), id("v"),
             OpenVector, Number("1"), Close(Bracket::Round), OpenBytevector, Number("2"), Close(Bracket::Round),
-            DatumComment, id("q"), Note, id("n"), Boolean(true), Boolean(false), Char('a'), Char(' '),
+            DatumComment, id("q"), Property, id("n"), Boolean(true), Boolean(false), Char('a'), Char(' '),
         ]
     );
     // A brace is a bracket of its own, and it ends a name as the others do.

@@ -12,10 +12,10 @@ pub enum ErrorKind {
     /// The text ended inside a list, a string, a `|`-quoted identifier or a block comment. The
     /// error's range is where that list, string, identifier or comment opened.
     Unclosed,
-    /// An abbreviation such as a quote, a `#^` note or a `#;` datum comment had no datum after it.
+    /// An abbreviation such as a quote, a `#^` property or a `#;` datum comment had no datum after it.
     EmptyQuote,
     /// The datum after `#^` was neither a string, `(key)` nor `(key datum)`.
-    BadNote,
+    BadProperty,
     /// A `.` was misplaced. A `.` is valid only in a list, after at least one item and before exactly one last datum.
     BadDot,
     /// The text used syntax that the reader does not support: a brace, or a `#` form that the lexer does not know.
@@ -88,8 +88,8 @@ impl fmt::Display for ErrorKind {
             ErrorKind::UnexpectedClose => "unexpected closing delimiter",
             ErrorKind::Mismatched { .. } => "mismatched closing delimiter",
             ErrorKind::Unclosed => "unclosed list, string, or comment",
-            ErrorKind::EmptyQuote => "missing datum after quote, note or datum comment",
-            ErrorKind::BadNote => "bad note: write #^\"text\", #^(key) or #^(key datum)",
+            ErrorKind::EmptyQuote => "missing datum after quote, property or datum comment",
+            ErrorKind::BadProperty => "bad property: write #^\"text\", #^(key) or #^(key datum)",
             ErrorKind::BadDot => "misplaced dot",
             ErrorKind::Unsupported => "unsupported reader syntax",
             ErrorKind::BadNumber => "malformed number",

@@ -98,8 +98,8 @@ impl Prim {
                         | Intrinsic::DatumToSyntax
                         | Intrinsic::BoundIdentifierEq
                         | Intrinsic::FreeIdentifierEq
-                        | Intrinsic::SyntaxNote
-                        | Intrinsic::SyntaxWithNote
+                        | Intrinsic::SyntaxProperty
+                        | Intrinsic::SyntaxWithProperty
                         | Intrinsic::GenerateTemporaries
                         | Intrinsic::MakeSyntaxError
                         | Intrinsic::SyntaxMatch

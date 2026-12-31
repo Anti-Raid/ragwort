@@ -21,7 +21,7 @@ use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::core_data::Written;
-use crate::notes::Note;
+use crate::properties::Property;
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
@@ -66,8 +66,6 @@ pub enum Form {
     TableType,
     /// `enum`: see [`crate::table_types`].
     Enum,
-    /// `rg/note`: see [`crate::notes`].
-    Note,
 }
 
 /// The built-in macros, which are written in Rust.
@@ -141,8 +139,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 69] = [
-    ("rg/note", Keyword::Form(Form::Note)),
+const KEYWORDS: [(&str, Keyword); 68] = [
     ("define-table-type", Keyword::Form(Form::TableType)),
     ("struct", Keyword::Form(Form::TableType)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -226,8 +223,8 @@ enum Item {
 /// What is left to scan in a body or a module.
 enum Queued {
     Form(Stx),
-    /// The end of the forms that the last notes are on, as many as the number says.
-    EndNotes(usize),
+    /// The end of the forms that the last properties are on, as many as the number says.
+    EndProperties(usize),
 }
 
 impl Queued {
@@ -240,8 +237,8 @@ impl Queued {
 struct Scan<'gc> {
     stx: Stx,
     queue: Vec<Queued>,
-    /// The notes around the form that is scanned.
-    notes: Vec<Note<'gc>>,
+    /// The properties around the form that is scanned.
+    properties: Vec<Property<'gc>>,
     items: Vec<Item>,
     defined: Vec<Stx>,
     names: Vec<Stx>,
@@ -270,15 +267,22 @@ enum Head {
     Begin(Vec<Stx>),
     TableType(Stx),
     Enum(Stx),
-    /// A definition, or a `begin`, with its notes.
-    Noted(Vec<Stx>, Box<Head>),
+    /// A definition, or a `begin`, with its properties.
+    Marked(Vec<Stx>, Box<Head>),
     Expr(Stx),
+}
+
+/// What is left to do of a `provide` form.
+enum Provide<'gc> {
+    Spec(Stx),
+    /// Keeps the properties with these keys on the exports from this number on.
+    Properties(usize, Vec<Value<'gc>>),
 }
 
 /// What [`Expander::head`] finds around a form.
 enum Around {
-    /// The note of an `rg/note` form.
-    Note(Stx),
+    /// A property on the form, or on one that a macro made it of.
+    Property(Stx),
     /// The name of a macro that made the form.
     Macro(Stx),
 }
@@ -318,8 +322,8 @@ pub struct Expander<'a, 'gc> {
     kinds: HashSet<Var>,
     /// What the source says about the module and its core forms do not. See [`crate::core_data`].
     pub(crate) written: Written<'gc>,
-    /// The notes around the top-level form that is being declared.
-    notes: Vec<Note<'gc>>,
+    /// The properties around the top-level form that is being declared.
+    properties: Vec<Property<'gc>>,
     /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
@@ -412,7 +416,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
             members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), written: Written::default(), notes: Vec::new(), for_syntax: HashSet::new(), kind_names, resolver })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), written: Written::default(), properties: Vec::new(), for_syntax: HashSet::new(), kind_names, resolver })
     }
 
     /// Gives no template to the procedures that only their own definitions name. See [`ModuleBuilder::skip_unnamed_templates`]. Call
@@ -434,17 +438,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         while let Some(next) = queue.pop() {
             let form = match next {
                 Queued::Form(form) => form,
-                Queued::EndNotes(count) => {
-                    self.notes.truncate(self.notes.len() - count);
+                Queued::EndProperties(count) => {
+                    self.properties.truncate(self.properties.len() - count);
                     continue;
                 }
             };
             let head = match self.head(form)? {
-                Head::Noted(notes, head) => {
-                    queue.push(Queued::EndNotes(notes.len()));
-                    for note in notes {
-                        let note = self.read_note(note)?;
-                        self.notes.push(note);
+                Head::Marked(properties, head) => {
+                    queue.push(Queued::EndProperties(properties.len()));
+                    for property in properties {
+                        let property = self.read_property(property)?;
+                        self.properties.push(property);
                     }
                     *head
                 }
@@ -484,8 +488,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Provide(form) => self.provides.push(form),
                 Head::Begin(forms) => queue.extend(Queued::all(forms)),
-                // The notes are taken off above.
-                Head::Noted(..) => return Err(self.error(ExpandErrorKind::BadSyntax, form)),
+                // The properties are taken off above.
+                Head::Marked(..) => return Err(self.error(ExpandErrorKind::BadSyntax, form)),
                 Head::TableType(form) => {
                     let index = self.next_index(out.len(), first, form)?;
                     let (declared, meta) = self.declare_type(form, index)?;
@@ -528,7 +532,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => items.push((None, expr, expr)),
                 Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
-                Head::Noted(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Marked(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
             }
         }
         for (variable, expr, form) in items {
@@ -604,29 +608,67 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// export it by name.
     pub fn provide(&mut self) -> Result<(), ExpandError> {
         for form in std::mem::take(&mut self.provides) {
-            for spec in self.proper(form)?.into_iter().skip(1) {
-                let mut spec = spec;
-                let mut excepted = Vec::new();
-                while let Some((inner, names)) = self.except_out(spec)? {
-                    excepted.extend(names);
-                    spec = inner;
-                }
-                if excepted.is_empty() {
-                    self.provide_spec(spec)?;
-                    continue;
-                }
-                let mut names = Vec::with_capacity(excepted.len());
-                for &name in &excepted {
-                    names.push(self.text(name).expect("an identifier"));
-                }
-                self.engine.module.except(names);
-                let provided = self.provide_spec(spec);
-                let missed = self.engine.module.end_except();
-                provided?;
-                if let Some(index) = missed {
-                    return Err(self.error(ExpandErrorKind::NotProvided, excepted[index]));
+            let mut specs = after_head(self.proper(form)?);
+            specs.reverse();
+            // The specs of a `properties-out` come before a mark, which has the keys and the number of the first export of the specs.
+            let mut queue: Vec<Provide> = specs.into_iter().map(Provide::Spec).collect();
+            while let Some(next) = queue.pop() {
+                match next {
+                    Provide::Spec(spec) => match self.properties_out(spec)? {
+                        Some((keys, specs)) => {
+                            queue.push(Provide::Properties(self.engine.module.provided().count(), keys));
+                            queue.extend(specs.into_iter().rev().map(Provide::Spec));
+                        }
+                        None => self.provide_one(spec)?,
+                    },
+                    Provide::Properties(first, keys) => self.engine.module.keep_properties(first, &keys),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Returns the keys and the specs of `spec`, if it is `(properties-out (key ...) spec ...)`. It exports what its specs export, and asks to keep the properties with these keys on that for other
+    /// modules.
+    #[allow(clippy::type_complexity)]
+    fn properties_out(&mut self, spec: Stx) -> Result<Option<(Vec<Value<'gc>>, Vec<Stx>)>, ExpandError> {
+        let Some(head) = self.engine.tree.first(spec)?.filter(|&head| self.is_id(head)) else { return Ok(None) };
+        if self.text(head).as_deref() != Some("properties-out") {
+            return Ok(None);
+        }
+        let items = self.proper(spec)?;
+        let [_, listed, specs @ ..] = items.as_slice() else { return Err(self.error(ExpandErrorKind::BadSyntax, spec)) };
+        let mut keys = Vec::new();
+        for key in self.proper(*listed)? {
+            let Some(symbol) = self.engine.tree.symbol(key) else { return Err(self.error(ExpandErrorKind::BadSyntax, key)) };
+            keys.push(symbol.value(self.engine.mc));
+        }
+        if keys.is_empty() || specs.is_empty() {
+            return Err(self.error(ExpandErrorKind::BadSyntax, spec));
+        }
+        Ok(Some((keys, specs.to_vec())))
+    }
+
+    /// Exports the names of one spec of a `provide` form that is no `properties-out`.
+    fn provide_one(&mut self, mut spec: Stx) -> Result<(), ExpandError> {
+        let mut excepted = Vec::new();
+        while let Some((inner, names)) = self.except_out(spec)? {
+            excepted.extend(names);
+            spec = inner;
+        }
+        if excepted.is_empty() {
+            return self.provide_spec(spec);
+        }
+        let mut names = Vec::with_capacity(excepted.len());
+        for &name in &excepted {
+            names.push(self.text(name).expect("an identifier"));
+        }
+        self.engine.module.except(names);
+        let provided = self.provide_spec(spec);
+        let missed = self.engine.module.end_except();
+        provided?;
+        if let Some(index) = missed {
+            return Err(self.error(ExpandErrorKind::NotProvided, excepted[index]));
         }
         Ok(())
     }
@@ -723,8 +765,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     fn lower_top(&mut self, top: Top<'gc>) -> Result<module::Form<'gc>, ExpandError> {
         match top.0 {
             TopForm::Define(slot, value) => {
-                let bare = self.without_notes(value)?;
-                let head = self.engine.tree.first(bare)?;
+                let head = self.engine.tree.first(value)?;
                 let lambda = head.is_some_and(|head| self.is_id(head) && matches!(self.resolve(head), Ok(Binding::Keyword(Keyword::Form(Form::Lambda)))));
                 self.defining = if lambda {
                     Some(slot)
@@ -753,38 +794,39 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Classifies `form`: a definition of a variable or a macro, a `require`, a `provide`, a `begin`, a `define-table-type`, or
     /// an expression. Macro uses at the head of `form` are expanded first.
     fn head(&mut self, form: Stx) -> Result<Head, ExpandError> {
-        self.noted_head(form).map_err(|error| self.placed(error, form))
+        self.marked_head(form).map_err(|error| self.placed(error, form))
     }
 
-    /// Takes the notes around `form` off a definition, and leaves them on an expression. An expression also gets a note for each macro that made it, if the core forms get notes.
-    fn noted_head(&mut self, form: Stx) -> Result<Head, ExpandError> {
+    /// Takes the properties on `form` off a definition, and leaves them on an expression. An expression also gets a property for each macro that made it, if the core forms get properties.
+    fn marked_head(&mut self, form: Stx) -> Result<Head, ExpandError> {
         let mut around = Vec::new();
         let head = self.head_of(form, &mut around)?;
         if let Head::Expr(mut expr) = head {
             for part in around.into_iter().rev() {
                 expr = match part {
-                    Around::Note(note) => self.with_note(note, expr)?,
-                    Around::Macro(name) => self.with_macro_note(name, expr)?,
+                    Around::Property(property) => self.engine.tree.with_property(expr, property)?,
+                    Around::Macro(name) => self.with_macro_property(name, expr)?,
                 };
             }
             return Ok(Head::Expr(expr));
         }
-        let mut notes = Vec::new();
+        let mut properties = Vec::new();
         for part in around {
-            if let Around::Note(note) = part {
-                notes.push(note);
+            if let Around::Property(property) = part {
+                properties.push(property);
             }
         }
-        if notes.is_empty() {
+        if properties.is_empty() {
             Ok(head)
         } else {
-            Ok(Head::Noted(notes, Box::new(head)))
+            Ok(Head::Marked(properties, Box::new(head)))
         }
     }
 
-    /// Classifies `form` as [`Expander::head`] does. Adds the notes and the macros around it to `around`, outermost first.
+    /// Classifies `form` as [`Expander::head`] does. Adds the properties and the macros around it to `around`, outermost first.
     fn head_of(&mut self, mut form: Stx, around: &mut Vec<Around>) -> Result<Head, ExpandError> {
         loop {
+            let before = around.len();
             let (head, alone) = if self.is_id(form) {
                 (form, true)
             } else {
@@ -793,28 +835,27 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     _ => return Ok(Head::Expr(form)),
                 }
             };
+            // An expression keeps its own properties. Those on a macro use go to what the macro makes.
+            if let Some(properties) = self.engine.tree.properties(form)? {
+                around.extend(self.proper(properties)?.into_iter().map(Around::Property));
+            }
             let made = match self.resolve(head)? {
                 Binding::Macro(macro_index) => {
-                    if self.engine.has_notes() {
+                    if self.engine.core_has_properties() {
                         around.push(Around::Macro(head));
                     }
                     self.expand_macro(macro_index, form)?
                 }
-                _ if alone => return Ok(Head::Expr(form)),
+                _ if alone => {
+                    around.truncate(before);
+                    return Ok(Head::Expr(form));
+                }
                 Binding::Keyword(Keyword::Macro(kind)) => {
-                    if self.engine.has_notes() {
+                    if self.engine.core_has_properties() {
                         around.push(Around::Macro(head));
                     }
                     self.transform(kind, form)?
                 }
-                Binding::Keyword(Keyword::Form(Form::Note)) => match *self.proper(form)?.as_slice() {
-                    [_, note, inner] => {
-                        around.push(Around::Note(note));
-                        form = inner;
-                        continue;
-                    }
-                    _ => return Err(self.error(ExpandErrorKind::BadSyntax, form)),
-                },
                 Binding::Keyword(Keyword::Form(Form::Define)) => return Ok(Head::Define(form)),
                 Binding::Keyword(Keyword::Form(Form::DefineSyntax)) => return Ok(Head::DefineSyntax(form)),
                 Binding::Keyword(Keyword::Form(Form::DefineForSyntax)) => return Ok(Head::DefineForSyntax(form)),
@@ -830,7 +871,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Core(CoreForm::Provide) => return Ok(Head::Provide(form)),
                 Binding::Core(CoreForm::Begin) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Core(CoreForm::TableType) => return Ok(Head::TableType(form)),
-                _ => return Ok(Head::Expr(form)),
+                _ => {
+                    around.truncate(before);
+                    return Ok(Head::Expr(form));
+                }
             };
             form = self.at_use(made, form)?;
         }
@@ -845,6 +889,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             [_, mut target, ref body @ ..] if !body.is_empty() && !self.is_id(target) => {
                 let mut body = body.to_vec();
                 loop {
+                    self.check_no_property(target)?;
                     self.check_not_dotted(target)?;
                     let View::List(parts, tail) = self.engine.tree.view(target)? else { return Err(self.error(ExpandErrorKind::BadSyntax, target)) };
                     let Some((&name, params)) = parts.split_first() else { return Err(self.error(ExpandErrorKind::BadSyntax, target)) };
@@ -869,13 +914,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// with the scopes of `id` refer to it.
     pub(crate) fn define_top(&mut self, id: Stx, form: u32) -> Result<u32, ExpandError> {
         let slot = self.define_variable(id, form)?;
-        let notes = self.notes_on(id)?;
-        self.note_slots(slot, &notes)?;
-        self.note_defined(slot)?;
+        let properties = self.properties_on(id)?;
+        self.add_slot_properties(slot, &properties)?;
+        self.add_defined_properties(slot)?;
         Ok(slot)
     }
 
-    /// Does what [`Expander::define_top`] does, but leaves the notes out.
+    /// Does what [`Expander::define_top`] does, but leaves the properties out.
     pub(crate) fn define_variable(&mut self, id: Stx, form: u32) -> Result<u32, ExpandError> {
         let name = self.engine.tree.symbol(id).expect("definitions bind identifiers").value(self.engine.mc);
         if self.engine.tree.scopes_of(id)? == self.engine.top {
@@ -886,12 +931,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(slot)
     }
 
-    /// Adds the notes around the form that is being declared to the variable in `slot`, which the form defines.
-    pub(crate) fn note_defined(&mut self, slot: u32) -> Result<(), ExpandError> {
-        let notes = std::mem::take(&mut self.notes);
-        let noted = self.note_slots(slot, &notes);
-        self.notes = notes;
-        noted
+    /// Adds the properties around the form that is being declared to the variable in `slot`, which the form defines.
+    pub(crate) fn add_defined_properties(&mut self, slot: u32) -> Result<(), ExpandError> {
+        let properties = std::mem::take(&mut self.properties);
+        let marked = self.add_slot_properties(slot, &properties);
+        self.properties = properties;
+        marked
     }
 
     /// Applies the built-in macro `kind` to its use `stx`. Flips a fresh scope on the macro's input and
@@ -911,7 +956,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Returns the first step of expanding `stx`: the finished core form, or a request to expand parts of `stx` first.
     fn expand(&mut self, stx: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
         match self.engine.tree.view(stx)? {
-            View::Id => self.noted_reference(stx),
+            _ if self.engine.core_has_properties() && self.engine.tree.has_properties(stx) => self.marked_expression(stx),
+            view => self.bare(stx, view),
+        }
+    }
+
+    /// Expands `stx`, whose parts are `view`, without a look at the properties on it.
+    pub(crate) fn bare(&mut self, stx: Stx, view: View<'gc>) -> Result<Ex<'a, 'gc>, ExpandError> {
+        match view {
+            View::Id => self.reference(stx),
             // As in Racket, a keyword such as `#:k` is not an expression. It must be quoted to be used as a value.
             View::Datum(value) if ragwort_common_types::symbol::Keyword::of(value).is_some() => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
             View::Datum(value) => Ok(Step::Done(Core::Quote(value))),
@@ -975,10 +1028,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::CaseLambda, clauses) => {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
-            }
-            (Form::Note, &[note, value]) => {
-                let note = self.read_note(note)?;
-                self.noted_value(stx, note, value)
             }
             (Form::Define | Form::Require | Form::Provide | Form::TableType | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
@@ -1139,11 +1188,18 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         if let Err(error) = self.check_not_dotted(stx) {
             return error;
         }
-        match self.noted_form(stx) {
-            Ok(Some(_)) => self.error(ExpandErrorKind::MisplacedNote, stx),
-            Ok(None) => self.error(ExpandErrorKind::BadSyntax, stx),
+        match self.check_no_property(stx) {
+            Ok(()) => self.error(ExpandErrorKind::BadSyntax, stx),
             Err(error) => error,
         }
+    }
+
+    /// Fails if `stx`, a list with a name in it, has a property, which nothing would read. A program that writes one there means the name.
+    pub(crate) fn check_no_property(&self, stx: Stx) -> Result<(), ExpandError> {
+        if !self.is_id(stx) && self.engine.tree.has_properties(stx) {
+            return Err(self.error(ExpandErrorKind::MisplacedProperty, stx));
+        }
+        Ok(())
     }
 
     fn set(&mut self, id: Stx, value: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
@@ -1221,23 +1277,23 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let scope = self.engine.binding_scope()?;
         let mut ids = Vec::new();
         let mut inits = Vec::new();
-        let mut notes = Vec::new();
+        let mut properties = Vec::new();
+        self.check_no_property(binds)?;
         for bind in self.proper(binds)? {
+            self.check_no_property(bind)?;
             let &[target, init] = self.proper(bind)?.as_slice() else { return Err(self.error(ExpandErrorKind::BadSyntax, bind)) };
             if !self.is_id(target) {
-                return Err(match self.noted_form(target)? {
-                    Some(_) => self.error(ExpandErrorKind::MisplacedNote, target),
-                    None => self.error(ExpandErrorKind::BadSyntax, bind),
-                });
+                self.check_no_property(target)?;
+                return Err(self.error(ExpandErrorKind::BadSyntax, bind));
             }
             let mut id = target;
             if !recursive {
-                // The names in a note mean what they mean in the value of the variable, which is not in the scope of the `let`.
-                let found = self.notes_on(id)?;
+                // The names in a property mean what they mean in the value of the variable, which is not in the scope of the `let`.
+                let found = self.properties_on(id)?;
                 if !found.is_empty() {
-                    id = self.engine.tree.with_notes(id, None)?;
+                    id = self.engine.tree.with_properties(id, None)?;
                 }
-                notes.push(found);
+                properties.push(found);
             }
             ids.push(self.engine.tree.with(id, scope, Op::Add)?);
             inits.push(init);
@@ -1256,8 +1312,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             Self::exprs(inits, move |this, inits| {
                 let vars: Vec<Var> = ids.iter().map(|&id| this.local(id)).collect::<Result<_, _>>()?;
-                for (&var, notes) in vars.iter().zip(&notes) {
-                    this.note_locals(var, notes)?;
+                for (&var, properties) in vars.iter().zip(&properties) {
+                    this.add_local_properties(var, properties)?;
                 }
                 for index in kinded {
                     this.kinds.insert(vars[index]);
@@ -1287,7 +1343,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     pub(crate) fn body(&mut self, stx: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
         let scope = self.engine.binding_scope()?;
         let queue = Queued::all(self.scoped(&body, scope)?).collect();
-        self.scan(Scan { stx, queue, notes: Vec::new(), items: Vec::new(), defined: Vec::new(), names: Vec::new() })
+        self.scan(Scan { stx, queue, properties: Vec::new(), items: Vec::new(), defined: Vec::new(), names: Vec::new() })
     }
 
     /// Scans the remaining forms of a body, then expands the definitions and expressions found. When a form defines a macro, the macro's transformer is created
@@ -1296,16 +1352,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         while let Some(next) = scan.queue.pop() {
             let form = match next {
                 Queued::Form(form) => form,
-                Queued::EndNotes(count) => {
-                    scan.notes.truncate(scan.notes.len() - count);
+                Queued::EndProperties(count) => {
+                    scan.properties.truncate(scan.properties.len() - count);
                     continue;
                 }
             };
             let head = match self.head(form)? {
-                Head::Noted(notes, head) => {
-                    scan.queue.push(Queued::EndNotes(notes.len()));
-                    for note in notes {
-                        scan.notes.push(self.read_note(note)?);
+                Head::Marked(properties, head) => {
+                    scan.queue.push(Queued::EndProperties(properties.len()));
+                    for property in properties {
+                        scan.properties.push(self.read_property(property)?);
                     }
                     *head
                 }
@@ -1317,7 +1373,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     scan.defined.push(id);
                     scan.names.push(id);
                     let var = self.local(id)?;
-                    self.note_locals(var, &scan.notes)?;
+                    self.add_local_properties(var, &scan.properties)?;
                     if self.names_kind(value)? {
                         self.kinds.insert(var);
                     }
@@ -1332,7 +1388,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     });
                 }
                 Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
-                Head::BeginForSyntax(_) | Head::Noted(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::BeginForSyntax(_) | Head::Marked(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(Queued::all(forms)),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),
             }

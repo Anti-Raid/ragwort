@@ -1372,9 +1372,9 @@ enum Which {
 
 #[test]
 fn the_control_imports_are_runtime_exports() {
-    let exports: Vec<&str> = ragwort_wasm_gc::EXPORTS.iter().flat_map(|group| group.iter().map(|signature| signature.name)).collect();
+    let mut linked = Linked::new();
     for control in Control::ALL {
-        assert!(exports.contains(&control.name()), "{} is no export of the runtime", control.name());
+        assert!(linked.runtime.get_func(&mut linked.store, control.name()).is_some(), "{} is no export of the runtime", control.name());
     }
 }
 
