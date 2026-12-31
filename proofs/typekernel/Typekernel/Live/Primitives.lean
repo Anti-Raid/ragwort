@@ -524,6 +524,56 @@ theorem host_real {name : Nat} {takes : List Base} {gives : Base} {R : CallMeani
       simpa only [List.append_assoc, List.singleton_append] using this
   exact go takes [] [] rfl h s _ fun _ => rfl
 
+/-- An argument of a basic type, and the literal that it is. -/
+theorem base_arg {b : Base} (hb : b ≠ .any) {s : Stage} {P : Meaning} (hP : Means (base b) P) {a : Term} (ha : P a) {v : Value} (hv : P.Passed .many s a v)
+    (hs : 0 < s.steps) : ∃ l, b.holds l = true ∧ Steps a (lit l) ∧ v = .lit l := by
+  have hv := hP.agrees (hv.real (by decide) hs)
+  rw [hP.base_inv] at ha
+  obtain ⟨l, hl, h⟩ := (baseMem_iff hb).mp ha
+  exact ⟨l, hl, h, lit_of_agrees hv h⟩
+
+/-- An operation on numbers gives a number of the type in the table, or an ordinary error. -/
+theorem arith_real {op : NumOp} {row : NumRow} {R : CallMeaning} (h : Calls (Prim.ty (.arith op row)) R) (s : Stage) :
+    R.real s (fun as => app (prim (.arith op row)) as) (Meaning.callOf (.prim (.arith op row))) := by
+  refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
+    h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
+  have h : Calls (ret (if op.total row then .total else .prog) (base (op.gives row))) R := h
+  have hrow : row.base ≠ .any := by cases row <;> decide
+  have hgives : op.gives row ≠ .any := by cases op <;> cases row <;> decide
+  obtain ⟨x, hx, sx, rfl⟩ := base_arg hrow hP ha hv (Nat.lt_of_lt_of_le hs ht'.steps)
+  obtain ⟨y, hy, sy, rfl⟩ := base_arg hrow (b := row.base) hQ hb hw hs
+  have run (state : State) (checked : Bool) : state.call checked (.prim (.arith op row)) [.lit x, .lit y] =
+      match op.eval row x y with
+      | some r => if r.small then state.give (.lit r) else state.fail "overflow"
+      | none => state.fail "no result" := by
+    show (if row.base.holds x && row.base.holds y then _ else _) = _
+    simp only [hx, hy, Bool.and_self, ite_true]
+    rfl
+  by_cases total : op.total row = true
+  · rw [ite_eq_left total] at h
+    obtain ⟨r, hr⟩ := NumOp.eval_total total hx hy
+    have result : Steps (app (prim (.arith op row)) (arg .many a (arg .many b done))) (lit r) :=
+      (Steps.node (.refl _) (steps_args sx (steps_args sy (.refl _)))).trans (.one (.arith hr))
+    refine ends_total (vs := [_, _]) hgives h result ((baseMem_iff hgives).mpr ⟨r, NumOp.eval_gives hr, result⟩) fun n s checked give fail => ?_
+    rw [run]
+    simp only [hr]
+    split
+    · exact give
+    · exact fail _
+  · rw [ite_eq_right total] at h
+    obtain ⟨PV, hPV, rfl⟩ := h.retProg
+    rw [Means.base_inv (b := op.gives row) hPV]
+    intro u hu frames hf c heap checked hh
+    show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim (.arith op row)) [.lit x, .lit y])
+    rw [run]
+    split
+    · rename_i r hr
+      split
+      · have mem := (baseMem_iff hgives).mpr ⟨r, NumOp.eval_gives hr, .refl _⟩
+        exact outSafe_next.mpr (hf.value hh fun _ _ => ⟨lit r, mem, baseReal_lit hgives mem (.refl _)⟩)
+      · exact hf.fail hh c "overflow"
+    · exact hf.fail hh c "no result"
+
 theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (hg : s.Genuine) :
     R.real s (fun as => app (prim f) as) (Meaning.callOf (.prim f)) := by
   cases f with
@@ -540,17 +590,7 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
   | unbox => exact unbox_real h hg
   | setBox => exact setBox_real h hg
   | sameBox => exact sameBox_real h s
-  | add =>
-    refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
-      h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
-    obtain ⟨x, hx, rfl⟩ := int_arg hP ha hv (Nat.lt_of_lt_of_le hs ht'.steps)
-    obtain ⟨y, hy, rfl⟩ := int_arg hQ hb hw hs
-    have result := (two_ints .add hx hy).trans (.one (.add x y))
-    refine ends_total (b := .int) (vs := [_, _]) (by decide) h result ⟨_, result⟩ fun n s checked give fail => ?_
-    show OutSafe n (if State.fits (x + y) then _ else _)
-    split
-    · exact give
-    · exact fail _
+  | arith op row => exact arith_real h s
   | same kind =>
     refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
       h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
@@ -558,13 +598,6 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
     obtain ⟨y, hy, rfl⟩ := other_arg hQ hb hw hs
     have result := (Steps.node (g := .app .total) (.refl (prim (.same kind))) (steps_args (π := .many) hx (steps_args (π := .many) hy (.refl done)))).trans
       (.one (.same kind x y))
-    exact ends_total (b := .bool) (vs := [_, _]) (by decide) h result ⟨_, result⟩ fun n s checked give _ => give
-  | less =>
-    refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
-      h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
-    obtain ⟨x, hx, rfl⟩ := int_arg hP ha hv (Nat.lt_of_lt_of_le hs ht'.steps)
-    obtain ⟨y, hy, rfl⟩ := int_arg hQ hb hw hs
-    have result := (two_ints .less hx hy).trans (.one (.less x y))
     exact ends_total (b := .bool) (vs := [_, _]) (by decide) h result ⟨_, result⟩ fun n s checked give _ => give
   | stringLength =>
     refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_

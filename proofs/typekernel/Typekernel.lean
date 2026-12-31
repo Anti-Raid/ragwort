@@ -1,5 +1,7 @@
 import Typekernel.Count
+import Typekernel.Numbers
 import Typekernel.Syntax
+import Typekernel.Arithmetic
 import Typekernel.Rules
 import Typekernel.Reduce
 import Typekernel.Terms
@@ -13,6 +15,7 @@ import Typekernel.Safety
 import Typekernel.Attacks
 import Typekernel.Examples
 import Typekernel.CheckedConstructors
+import Typekernel.NumberExamples
 import Typekernel.Containers
 import Typekernel.Cleanup
 import Typekernel.Functions

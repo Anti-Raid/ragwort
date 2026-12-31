@@ -176,7 +176,7 @@ theorem ints_smaller {y x : Term} {σ : Nat → Term} {m n : Int} (hm : Steps (y
   have hq := test_join (c := true) (test_inv (Means.join hQ (.refl _)) hq)
   have test (a b : Term) (i j : Int) (ha : Steps a (lit (.int i))) (hb : Steps b (lit (.int j))) :
       Steps (app (prim .less) (arg .many a (arg .many b done))) (lit (.bool (decide (i < j)))) :=
-    (Steps.node (.refl _) (steps_args ha (steps_args hb (.refl _)))).trans (.one (.less i j))
+    (Steps.node (.refl _) (steps_args ha (steps_args hb (.refl _)))).trans (.one (.arith rfl))
   have first := test _ _ m 0 hm (.refl _)
   have second := test _ _ m n hm hn
   have go : Steps ((ite (app (prim .less) (arg .many y (arg .many (lit (.int 0)) done))) (eq (base .bool) (app (prim .less) (arg .many y (arg .many (lit (.int 0)) done))) yes) no

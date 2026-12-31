@@ -22,7 +22,12 @@ inductive Op1 where
   | stringLength | is (b : Base) | freeze | copyTable | raise
 
 inductive Op2 where
-  | add | less | same (kind : Nat) | read
+  /-- An operation on any two numbers -/
+  | arith (op : NumOp)
+  | same (kind : Nat) | read
+
+@[match_pattern] abbrev Op2.add : Op2 := .arith .add
+@[match_pattern] abbrev Op2.less : Op2 := .arith .less
 
 mutual
 
@@ -141,13 +146,13 @@ def Op1.mode : Op1 → Mode
   | .freeze | .copyTable | .raise => .prog | _ => .total
 theorem Op1.ty (o : Op1) : o.prim.ty = pi .many (base o.takes) (ret o.mode (base o.gives)) := by cases o <;> rfl
 def Op2.prim : Op2 → Prim
-  | .add => .add | .less => .less | .same kind => .same kind | .read => .read
+  | .arith op => .arith op .number | .same kind => .same kind | .read => .read
 def Op2.takes : Op2 → Base
-  | .read => .any | .same kind => .other kind | _ => .int
+  | .read => .any | .same kind => .other kind | .arith _ => .number
 def Op2.gives : Op2 → Base
-  | .add => .int | .less | .same _ => .bool | .read => .any
+  | .arith op => op.gives .number | .same _ => .bool | .read => .any
 def Op2.mode : Op2 → Mode
-  | .read => .prog | _ => .total
+  | .read => .prog | .same _ => .total | .arith op => if op.total .number then .total else .prog
 
 theorem Op2.ty (o : Op2) : o.prim.ty = pi .many (base o.takes) (pi .many (base o.takes) (ret o.mode (base o.gives))) := by cases o <;> rfl
 

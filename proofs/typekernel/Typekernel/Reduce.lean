@@ -112,9 +112,8 @@ inductive Par : Term → Term → Prop where
       Par (ite v P t Q u) (t'.inst (Term.proof (Term.atom .refl)))
   | iteFalse {v s P t Q u u'} : v.shape = some s → s.truthy = false → Par u u' →
       Par (ite v P t Q u) (u'.inst (Term.proof (Term.atom .refl)))
-  | add (m n : Int) : Par (app (prim .add) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.int (m + n)))
-  | less (m n : Int) :
-      Par (app (prim .less) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.bool (decide (m < n))))
+  | arith {op : NumOp} {row : NumRow} {x y r : Lit} : op.eval row x y = some r →
+      Par (app (prim (.arith op row)) (arg .many (lit x) (arg .many (lit y) done))) (lit r)
   | same (kind m n : Nat) :
       Par (app (prim (.same kind)) (arg .many (lit (.other kind m)) (arg .many (lit (.other kind n)) done))) (lit (.bool (decide (m = n))))
   | sameBox {A : Term} (m n : Nat) :
@@ -183,8 +182,7 @@ theorem subst_of {S : (Nat → Term) → (Nat → Term) → Prop} (lift : ∀ {�
   | letIn _ _ iht ihu => intro σ τ s; simp only [Term.subst, inst_subst]; exact .letIn (iht s) (ihu (lift s))
   | iteTrue h h' _ ih => intro σ τ s; simp only [Term.subst, inst_subst]; exact .iteTrue (shape_subst h _) h' (ih (lift s))
   | iteFalse h h' _ ih => intro σ τ s; simp only [Term.subst, inst_subst]; exact .iteFalse (shape_subst h _) h' (ih (lift s))
-  | add m n => intros; exact .add m n
-  | less m n => intros; exact .less m n
+  | arith h => intros; exact .arith h
   | same kind m n => intros; exact .same kind m n
   | sameBox m n => intros; exact .sameBox m n
   | stringLength t => intros; exact .stringLength t
@@ -438,25 +436,15 @@ theorem iteFalse_inv {v P t Q u y : Term} {s : Shape} (h1 : v.shape = some s) (h
   | iteTrue h3 h4 ht => rw [h1] at h3; cases h3; rw [h2] at h4; cases h4
   | iteFalse h3 h4 hu => exact ⟨_, hu, fun h => h.inst (refl _)⟩
 
-theorem add_inv {m n : Int} {y : Term} (h : Par (app (prim .add) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) y) :
-    Par y (lit (.int (m + n))) := by
+theorem arith_inv {op : NumOp} {row : NumRow} {a b r : Lit} {y : Term} (e : op.eval row a b = some r)
+    (h : Par (app (prim (.arith op row)) (arg .many (lit a) (arg .many (lit b) done))) y) : Par y (lit r) := by
   cases h with
   | node hf hargs =>
     obtain ⟨_, _, rfl, h1, h2⟩ := node_inv rfl hargs
     obtain ⟨_, _, rfl, h2, h3⟩ := node_inv rfl h2
     cases hf; cases h1; cases h2; cases h3
-    exact .add m n
-  | add => exact refl _
-
-theorem less_inv {m n : Int} {y : Term} (h : Par (app (prim .less) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) y) :
-    Par y (lit (.bool (decide (m < n)))) := by
-  cases h with
-  | node hf hargs =>
-    obtain ⟨_, _, rfl, h1, h2⟩ := node_inv rfl hargs
-    obtain ⟨_, _, rfl, h2, h3⟩ := node_inv rfl h2
-    cases hf; cases h1; cases h2; cases h3
-    exact .less m n
-  | less => exact refl _
+    exact .arith e
+  | arith e' => rw [e] at e'; cases e'; exact refl _
 
 theorem same_inv {kind m n : Nat} {y : Term}
     (h : Par (app (prim (.same kind)) (arg .many (lit (.other kind m)) (arg .many (lit (.other kind n)) done))) y) :
@@ -623,8 +611,7 @@ theorem diamond (a : Term) : Meets a := by
         obtain ⟨u2, hu2, finish⟩ := iteFalse_inv h h' hy
         obtain ⟨u3, h1, h2⟩ := (ihb.parts rfl).2.scope _ _ hu hu2
         exact ⟨_, h1.inst (refl _), finish h2⟩
-      | add => exact .inl ⟨_, refl _, add_inv hy⟩
-      | less => exact .inl ⟨_, refl _, less_inv hy⟩
+      | arith h => exact .inl ⟨_, refl _, arith_inv h hy⟩
       | same => exact .inl ⟨_, refl _, same_inv hy⟩
       | sameBox => exact .inl ⟨_, refl _, sameBox_inv hy⟩
       | stringLength => exact .inl ⟨_, refl _, stringLength_inv hy⟩
@@ -847,8 +834,7 @@ theorem Equal.join {Γ : Ctx} {a b : Term} (h : Equal Γ a b) :
   | prim h =>
     intros
     cases h with
-    | add => exact step (.add _ _)
-    | less => exact step (.less _ _)
+    | arith h => exact step (.arith h)
     | same => exact step (.same _ _ _)
     | sameBox => exact step (.sameBox _ _)
     | stringLength => exact step (.stringLength _)

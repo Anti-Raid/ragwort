@@ -31,8 +31,9 @@ termination_by structural _ as => as
 
 /-- The result of a primitive that types can evaluate, for values. -/
 def compute : Prim → Term → Option Term
-  | .add, .node (.arg .many) (.atom (.lit (.int m))) (.node (.arg .many) (.atom (.lit (.int n))) (.atom .done)) => some (lit (.int (m + n)))
-  | .less, .node (.arg .many) (.atom (.lit (.int m))) (.node (.arg .many) (.atom (.lit (.int n))) (.atom .done)) => some (lit (.bool (decide (m < n))))
+  -- The kernel computes with integers only. It does not have to agree with the runtime about floats.
+  | .arith op row, .node (.arg .many) (.atom (.lit x)) (.node (.arg .many) (.atom (.lit y)) (.atom .done)) =>
+    if row = .fixed ∨ row = .exact then (op.eval row x y).map lit else none
   | .same kind, .node (.arg .many) (.atom (.lit (.other i m))) (.node (.arg .many) (.atom (.lit (.other j n))) (.atom .done)) =>
     if i = kind ∧ j = kind then some (lit (.bool (decide (m = n)))) else none
   | .stringLength, .node (.arg .many) (.atom (.lit (.string t))) (.atom .done) => some (lit (.int t.length))

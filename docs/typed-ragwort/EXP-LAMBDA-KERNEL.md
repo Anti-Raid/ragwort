@@ -150,10 +150,15 @@ Not a part: what is inside of an `Any`, since its type does not say how it was b
 - In types, `Nat` and `Int` are the mathematical numbers. At run time an operation returns the same number or traps, so a value that exists always fits its type.
 - So the kernel computes with exact numbers, and never with an `i64` that wraps around: with `MAX + 1 ≡ MIN` in types, one could prove `False`. If a number gets too large for
   the kernel, it may leave the sum as it is, or say that it gave up.
+- `Int + Int` has two operations, one that gives an `Int` or an error, and one that always gives a `BigInt`. The elaborator picks by the expected type (SPEC.md), and the kernel
+  checks the pick like any other type.
+- The kernel has one table of the types of arithmetic. **Its rows are proven right in Lean on 2026-12-31** (`Arithmetic.lean`), for integers, ratios, floats and complex numbers.
+  They are the source for the table in Rust. `sin`, `exp` and the like stay trusted signatures.
 - An `Int` literal in code that runs has to fit into 63 bits. A larger one is a `BigInt`. The Lean rule does not check this yet.
 - Sums are kept in a sorted standard form (`2·n + m + 1`), and that form is part of type equality. So `n + 1` and `1 + n` are the same type index without a proof. This is a rule of the language and not a fast path, since it decides which programs are accepted.
 - Inequalities are never part of type equality. The elaborator finds the proof (which facts to add up, with which factors), and the kernel checks the sum.
-- `Float` arithmetic does not compute in types. The kernel would have to match the runtime bit for bit, including `NaN`.
+- The kernel does not compute with `Float`s in types. It would have to match the runtime bit for bit. The rules allow it, and Lean proves that it is right with a model that has one
+  `NaN`. So **no total operation may tell two `NaN`s apart**, such as one that gives the bits of a `Float`: their bits differ between processors.
 
 ## 4. The kernel rules
 
@@ -514,7 +519,7 @@ The kernel knows few things. Most of the language is defined with them, and the 
 | The same with optional or rest arguments, such as `atan`, `string=?` | 43 | Definitions around operations with a fixed number of arguments |
 | Tests such as `string?` | 32 | Basic types have one rule. Tests of containers are `(S? x)` |
 | Generic, or about containers, such as `map`, `vector-ref`, `call/cc` | 89 | Mostly definitions. `box`, `unbox`, `set-box!` and `call/cc` are rules |
-| Basic types and `Any`, such as `+` on any numbers | 61 | Signatures, or definitions that test the arguments first |
+| Basic types and `Any`, such as `+` on any numbers | 61 | `+`, `-`, `*`, `/`, `<` and `=` have proven types (`Arithmetic`). The others are signatures, or definitions that test the arguments first |
 | Without a type, such as `caddr` | 76 | `Any` |
 
 A trusted signature says only that the result has the right type. Types know nothing else about it, so nothing can be proven about `(sin x)`, for example. Such an operation can get a definition later, where a proof needs one. A basic operation with the mode `total` needs a rule for its result in types. Today these are `+` and `<` on `Int`, `string-length`, and `eq?` on symbols and on boxes.
@@ -738,7 +743,8 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | The number of arguments picks the clause of a `case-lambda`, and the rest arguments become a new list | It does. This has to stay the same as in section 5a |
 | Native containers behave like their definitions | Tests have to compare them, see section 5a |
 | An operation of the runtime gives a result of its declared type, or raises an error | Each signature in `builtins.rgt` is trusted. A test has to call each one |
-| `+`, `-` and `*` on `Int` give an `Int` or an error | **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Typed code needs operations that raise an error there |
+| `+`, `-` and `*` on `Int` give an `Int` or an error | **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Where an `Int` is expected, typed code needs operations that raise an error there. Where a `BigInt` is expected, it uses the untyped ones |
+| Numbers are computed as in `Numbers.lean` | Tests compare them. On 2026-12-31, 180,000 random cases of `runtime/common/num` gave the same, to the last bit. They cover `+`, `-`, `*`, `/`, `<` and `=` for all kinds of numbers |
 | `(int? x)` is true only for an `Int` | It has to be the test `fixnum?`. `integer?` is true for `2.0`, and `exact-integer?` for big numbers |
 | A host function gives a result of its declared type, or an error | **Gate B.** Its result is an `Any`, which typed code checks. A host function with a typed result needs a check in the code that calls it |
 | `k` takes only answers, and `effect/copy` and `effect/cancel` are operations of their own | Not yet: `effect.rg` calls `k` with the secret symbols `%copy` and `%cancel`. This is right as long as every value has the same form. It has to change before the compiler gives `k` an unboxed answer, such as a raw `f64` |

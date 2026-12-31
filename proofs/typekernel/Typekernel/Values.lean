@@ -29,7 +29,7 @@ def Term.codeArity : Term → Option Nat
 
 def Prim.arity : Prim → Nat
   | .stringLength | .is _ | .freeze | .copyTable | .raise | .asBox | .asEffect => 1
-  | .add | .less | .same _ | .isNil | .truthy | .box | .unbox | .callcc | .makeEffect | .read => 2
+  | .arith _ _ | .same _ | .isNil | .truthy | .box | .unbox | .callcc | .makeEffect | .read => 2
   | .setBox | .sameBox | .copy | .cancel | .write => 3
   | .host _ takes _ => takes.length
 

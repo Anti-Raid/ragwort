@@ -65,7 +65,10 @@ Top-level `define:` bindings and `declare` signatures may wrap a function type i
 
 ### Numeric Types & Overflow Semantics
 - **`Int`**: exact fixed-width integer (Ragwort's 63-bit fixnum on the current tagged runtime, or full `i64` if unboxed natively).
-  - **Overflow rule:** typed `Int` arithmetic (`+`, `-`, `*`) **traps with an overflow error** (`Never <: Int`) rather than promoting to `BigInt`. It can never leak a `BigInt` into an `Int` slot, and L5 range analysis can elide the overflow check in proven-safe loops.
+  - **Overflow rule:** the expected type picks one of two operations (user, 2026-12-31).
+    - `Int` is expected, or nothing is: `+`, `-` and `*` on `Int`s give an `Int`, or **trap with an overflow error** (`Never <: Int`).
+    - `BigInt`, `Number` or `Any` is expected: they give a `BigInt`, as in untyped code, and never an error. `(the BigInt (+ x y))` asks for it. `(int? n)` narrows a `BigInt` back to an `Int`.
+  - The trapping operation can never leak a `BigInt` into an `Int` slot, and L5 range analysis can elide the overflow check in proven-safe loops.
 - **`Float`**: IEEE-754 double (`f64`).
 - **`BigInt`**: exact integer of any size, so `Int <: BigInt`.
 - **`Number`**: built-in numeric supertype (`Int <: BigInt <: Number`, `Float <: Number`), which also holds ratios and complex numbers.
@@ -361,6 +364,7 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
 ```text
 (T-Arith)       op ∈ {+, -, *}
                 (Int, Int)       → Int      -- traps on overflow (`Never <: Int`)
+                (Int, Int)       → BigInt   -- no trap, if `BigInt`, `Number` or `Any` is expected
                 (Float, Float)   → Float    -- IEEE-754 f64
                 (BigInt, BigInt) → BigInt
                 (Int, BigInt)    → BigInt

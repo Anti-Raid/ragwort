@@ -94,9 +94,6 @@ inductive Outcome where
 
 namespace State
 
-/-- The integers that the runtime stores without a big number: 63 bits. -/
-def fits (n : Int) : Bool := -(2 ^ 62) ≤ n && n < 2 ^ 62
-
 /-- Finds the nearest `guard`: its variables, its handler, and the frames outside. -/
 def findGuard : List Frame → Option (List Value × Term × List Frame)
   | [] => none
@@ -183,8 +180,13 @@ is known about this function, so what is proven holds for all operations. -/
 opaque hostResult (name : Nat) (s : State) (vs : List Value) : Option Lit
 
 def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
-  | .add, [.lit (.int m), .lit (.int n)] => if fits (m + n) then s.give (.lit (.int (m + n))) else s.fail "overflow"
-  | .less, [.lit (.int m), .lit (.int n)] => s.give (.lit (.bool (decide (m < n))))
+  | .arith op row, [.lit x, .lit y] =>
+    if row.base.holds x && row.base.holds y then
+      match op.eval row x y with
+      -- Only the row `fixed` can give a number without a place, see `NumOp.exact_small`.
+      | some r => if r.small then s.give (.lit r) else s.fail "overflow"
+      | none => s.fail "no result"
+    else s.mismatch checked "wrong arguments"
   | .same _, [.lit (.other _ m), .lit (.other _ n)] => s.give (.lit (.bool (decide (m = n))))
   | .stringLength, [.lit (.string t)] => s.give (.lit (.int t.length))
   | .is b, [v] => s.give (.lit (.bool (match v with | .lit l => b.holds l | _ => false)))

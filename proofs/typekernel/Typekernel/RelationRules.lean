@@ -231,7 +231,7 @@ theorem prim_tele (f : Prim) : ∃ s, s.proofs = false ∧ SameTele s f.ty f.ty 
       exact ((Join.one first).trans (.one (.body (.refl _)))).symm
     exact (TwinAt.base 0 .any).join (one a) (one b)
   cases f with
-  | add | less | same _ => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ _ => zero ⟨_, rfl⟩ fun _ _ => base0 _ _⟩
+  | arith _ _ | same _ => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ _ => zero ⟨_, rfl⟩ fun _ _ => base0 _ _⟩
   | host _ takes gives =>
     refine ⟨.type 0, rfl, ?_⟩
     simp only [Prim.ty]
@@ -345,16 +345,19 @@ theorem prim_rel (f : Prim) {R : CallRel} (h : Calls f.ty R) : R (fun as => app 
   have two {a b x y : Term} (ha : Steps a x) (hb : Steps b y) (f : Prim) :
       Steps (app (prim f) (arg .many a (arg .many b done))) (app (prim f) (arg .many x (arg .many y done))) := .node (.refl _) (steps_args ha (steps_args hb (.refl _)))
   cases f with
-  | add =>
+  | arith op row =>
     refine h.pi_intro fun P hP a a' ha R h => h.pi_intro fun Q hQ b b' hb R h => ?_
-    obtain ⟨m, h1, h2⟩ := int_steps ((base_inv hP).mp ha)
-    obtain ⟨n, h3, h4⟩ := int_steps ((base_inv (b := .int) hQ).mp hb)
-    exact result (b := .int) h rfl (by decide) ((two h1 h3 _).trans (.one (.add m n))) ((two h2 h4 _).trans (.one (.add m n)))
-  | less =>
-    refine h.pi_intro fun P hP a a' ha R h => h.pi_intro fun Q hQ b b' hb R h => ?_
-    obtain ⟨m, h1, h2⟩ := int_steps ((base_inv hP).mp ha)
-    obtain ⟨n, h3, h4⟩ := int_steps ((base_inv (b := .int) hQ).mp hb)
-    exact result (b := .bool) h rfl (by decide) ((two h1 h3 _).trans (.one (.less m n))) ((two h2 h4 _).trans (.one (.less m n)))
+    have h : Calls (ret (if op.total row then .total else .prog) (base (op.gives row))) R := h
+    by_cases total : op.total row = true
+    · rw [ite_eq_left total] at h
+      have hrow : row.base ≠ .any := by cases row <;> decide
+      obtain ⟨x, hx, h1, h2⟩ := (baseRel_iff hrow).mp ((base_inv hP).mp ha)
+      obtain ⟨y, hy, h3, h4⟩ := (baseRel_iff hrow).mp ((base_inv (b := row.base) hQ).mp hb)
+      obtain ⟨r, hr⟩ := NumOp.eval_total total hx hy
+      exact result (b := op.gives row) h (NumOp.eval_gives hr) (by cases op <;> cases row <;> decide)
+        ((two h1 h3 _).trans (.one (.arith hr))) ((two h2 h4 _).trans (.one (.arith hr)))
+    · rw [ite_eq_right total] at h
+      exact h.program _ _
   | same kind =>
     refine h.pi_intro fun P hP a a' ha R h => h.pi_intro fun Q hQ b b' hb R h => ?_
     obtain ⟨m, h1, h2⟩ := symbol_steps ((base_inv hP).mp ha)

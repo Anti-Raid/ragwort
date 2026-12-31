@@ -52,8 +52,9 @@ theorem enter_equal {Γ : Ctx} {as : Term} : ∀ {f r : Term}, enter .total f as
 theorem compute_ok {f : Prim} {as r : Term} (h : compute f as = some r) : Computes f as r := by
   unfold compute at h
   split at h
-  · cases h; exact .add _ _
-  · cases h; exact .less _ _
+  · split at h
+    · obtain ⟨r, hr, rfl⟩ := Option.map_eq_some_iff.mp h; exact .arith hr
+    · cases h
   · split at h
     · rename_i e; obtain ⟨rfl, rfl⟩ := e; cases h; exact .same _ _ _
     · cases h

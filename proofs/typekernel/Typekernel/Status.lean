@@ -11,6 +11,7 @@ import Typekernel.Machine
 import Typekernel.Examples
 import Typekernel.Functions
 import Typekernel.Limits
+import Typekernel.NumberExamples
 import Typekernel.Live.Declared
 import Typekernel.Safety
 import Typekernel.SameTerms
@@ -55,7 +56,9 @@ def proven : List Name :=
    ``Core.quick_equal, ``Core.compare_right, ``Core.equalAt_right, ``Core.sound_tracked, ``Core.below_binder_compared, ``Core.never_mixed_up,
    ``Core.eval_tracked, ``Core.again_equal, ``Core.chosen_compared,
    ``Core.checkedConstructor_ok, ``Core.constructors_never_wrong, ``Core.shapeExports_never_wrong,
-   ``Core.toTyped_ok, ``Core.toStored_ok, ``Core.handlers_never_wrong]
+   ``Core.toTyped_ok, ``Core.toStored_ok, ``Core.handlers_never_wrong,
+   ``NumOp.eval_gives, ``NumOp.eval_total, ``NumOp.exact_small, ``NumOp.number_exact, ``NumOp.number_float, ``NumOp.fixed_exact,
+   ``Num.add_assoc, ``Num.mul_comm, ``Num.mul_assoc, ``Num.mul_add, ``Num.div_mul, ``Core.addBig_accepted, ``Core.zero_stays_exact]
 
 /-- Promises without a proof. Nothing may rely on them. -/
 def missing : List Name := []

@@ -1,4 +1,5 @@
 import Typekernel.Count
+import Typekernel.Numbers
 
 /-!
 # Terms
@@ -60,10 +61,11 @@ inductive Lit where
   | none
   /-- An integer that is too large for an `Int`. -/
   | big (value : Int)
-  /-- A `Float`, given by its bits. -/
-  | float (bits : Nat)
-  /-- A number that is neither an integer nor a float, such as a ratio. Rules do not look at which one it is. -/
-  | number (n : Nat)
+  | float (value : Float)
+  | ratio (value : Rat)
+  | exactComplex (re im : Rat)
+  /-- A complex number with a float as the imaginary part. The real part is a float, or an exact zero, which is `none`. -/
+  | complex (re : Option Float) (im : Float)
   /-- A value of the basic type `kind`, such as a character. -/
   | other (kind n : Nat)
   deriving DecidableEq, Repr
@@ -79,7 +81,7 @@ inductive Base where
 def Base.holds : Base → Lit → Bool
   | .any, _ => true
   | .int, .int _ | .bigInt, .int _ | .bigInt, .big _ | .float, .float _ => true
-  | .number, .int _ | .number, .big _ | .number, .float _ | .number, .number _ => true
+  | .number, .int _ | .number, .big _ | .number, .float _ | .number, .ratio _ | .number, .exactComplex _ _ | .number, .complex _ _ => true
   | .string, .string _ | .bool, .bool _ | .void, .void | .nil, .nil | .none, .none => true
   | .other k, .other kind _ => k == kind
   | _, _ => false
@@ -92,9 +94,22 @@ def Base.within : Base → Base → Bool
 theorem Base.within_holds {a b : Base} (h : a.within b = true) {l : Lit} (hl : a.holds l = true) : b.holds l = true := by
   cases a <;> cases b <;> cases h <;> cases l <;> first | rfl | cases hl
 
+/-- The numbers that an operation is for. -/
+inductive NumRow where
+  /-- `Int` to `Int`, or an error if the result needs more than 63 bits. -/
+  | fixed
+  /-- `BigInt` to `BigInt`, with integers of any size. -/
+  | exact
+  | float
+  /-- All numbers. Untyped code uses only this. -/
+  | number
+  deriving DecidableEq, Repr
+
 /-- A small selection of primitives, with at least one of each sort: arithmetic, tests, cells and control. -/
 inductive Prim where
-  | add | less | stringLength
+  /-- `(op x y)` for two numbers -/
+  | arith (op : NumOp) (row : NumRow)
+  | stringLength
   /-- Whether two values of the basic type `kind`, such as two symbols, are the same. -/
   | same (kind : Nat)
   /-- The test for a basic type, such as `int?` and `string?`. -/
@@ -124,6 +139,9 @@ inductive Prim where
   /-- `effect/cancel`: ends the body without going on. -/
   | cancel
   deriving DecidableEq, Repr
+
+@[match_pattern] abbrev Prim.add : Prim := .arith .add .fixed
+@[match_pattern] abbrev Prim.less : Prim := .arith .less .fixed
 
 inductive Atom where
   | sort (s : Level)

@@ -1,4 +1,4 @@
-import Typekernel.Syntax
+import Typekernel.Arithmetic
 
 /-!
 # What the typing rules use
@@ -81,8 +81,7 @@ def hostType : (takes : List Base) → (gives : Base) → Term
 
 /-- The types of the primitives. The kernel trusts this table. -/
 def Prim.ty : Prim → Term
-  | add => pi .many (base .int) (pi .many (base .int) (ret .total (base .int)))
-  | less => pi .many (base .int) (pi .many (base .int) (ret .total (base .bool)))
+  | arith op row => pi .many (base row.base) (pi .many (base row.base) (ret (if op.total row then .total else .prog) (base (op.gives row))))
   | same kind => pi .many (base (.other kind)) (pi .many (base (.other kind)) (ret .total (base .bool)))
   | stringLength => pi .many (base .string) (ret .total (base .int))
   | is _ => pi .many (base .any) (ret .total (base .bool))
@@ -115,14 +114,15 @@ def Lit.ty : Lit → Term
   | none => Term.base .none
   | big _ => Term.base .bigInt
   | float _ => Term.base .float
-  | number _ => Term.base .number
+  | ratio _ => Term.base .number
+  | exactComplex _ _ => Term.base .number
+  | complex _ _ => Term.base .number
   | other kind _ => Term.base (.other kind)
 
 /-- `Computes f args r`: a primitive that types can evaluate, applied to values. -/
 inductive Computes : Prim → Term → Term → Prop where
-  | add (m n : Int) : Computes .add (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.int (m + n)))
-  | less (m n : Int) :
-      Computes .less (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.bool (decide (m < n))))
+  | arith {op : NumOp} {row : NumRow} {x y r : Lit} : op.eval row x y = some r →
+      Computes (.arith op row) (arg .many (lit x) (arg .many (lit y) done)) (lit r)
   | same (kind m n : Nat) :
       Computes (.same kind) (arg .many (lit (.other kind m)) (arg .many (lit (.other kind n)) done)) (lit (.bool (decide (m = n))))
   | sameBox (A : Term) (m n : Nat) :
@@ -131,6 +131,8 @@ inductive Computes : Prim → Term → Term → Prop where
   | test {f v s b} : v.shape = some s → s.test f = some b → Computes f (arg .many v done) (lit (.bool b))
   | typedTest {f A v s b} : v.shape = some s → s.typedTest f = some b →
       Computes f (arg .erased A (arg .many v done)) (lit (.bool b))
+
+theorem Computes.add (m n : Int) : Computes .add (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.int (m + n))) := .arith rfl
 
 /-- `Narrows A B x test v`: if `test` gives `v`, then `x` of type `A` also has the type `B`. The kernel trusts this table. -/
 inductive Narrows : (A B x test v : Term) → Prop where
