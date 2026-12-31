@@ -154,6 +154,8 @@ pub(crate) struct SyntaxMeta {
     kind: u32,
     context: Member<SyntaxContext>,
     origin: Member<SyntaxOrigin>,
+    /// The notes on an identifier, see [`crate::syntax::Syntax::notes`].
+    notes: Value,
 }
 
 /// `binding` is `#f` if unbound.

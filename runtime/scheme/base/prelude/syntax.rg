@@ -16,6 +16,10 @@
     (let ((e (if (rg/intr syntax? stx) (rg/intr syntax-e stx) stx)))
       (if (rg/intr list? e) e #f))))
 (define free-identifier=? (lambda (a b) (rg/intr free-identifier=? a b)))
+; Notes say something about a name, such as its written type: `(syntax-note #'x 'type)`. They are syntax. Nothing checks them.
+(define syntax-note (lambda (id key) (rg/intr syntax-note id key)))
+; `(syntax-with-note #'x 'type #'Int)` is `#'x` with a note, as `#^(type Int) x` in source. The note has no datum if `datum` is `#t`.
+(define syntax-with-note (lambda (stx key datum) (rg/intr syntax-with-note stx key datum #'rg/note)))
 (define generate-temporaries (lambda (xs) (rg/intr generate-temporaries xs (quote t))))
 (define syntax-violation
   (lambda (who message form . subform)

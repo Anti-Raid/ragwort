@@ -22,7 +22,7 @@ use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::{Strings, chars, to_string};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
-use ragwort_common_types::vector::AnyVector;
+use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
@@ -55,6 +55,8 @@ pub struct Interface {
     hidden: HashMap<u32, (Box<str>, Export)>,
     /// The export names of the exported variables that kept templates call, by slot.
     named: HashMap<u32, Box<str>>,
+    /// The variable that holds a vector of the notes on the exported variables, and the position there of those on each, by slot. See [`Import::notes`].
+    notes: Option<(u32, HashMap<u32, u32>)>,
 }
 
 /// Re-export forwarded from another module stored in `holder` under its original export `name`.
@@ -109,6 +111,9 @@ pub struct Export {
     /// Whether this export is a compile-time variable, which `define-for-syntax` defines. `slot` then holds the variable's box, and
     /// only code that runs during expansion can use the export.
     pub for_syntax: bool,
+    /// Whether this export is a procedure, the transformer of a macro or a compile-time procedure that keeps nothing of what it gets. See
+    /// [`Core::keeps_nothing`](super::Core::keeps_nothing).
+    pub keeps_nothing: bool,
 }
 
 /// A table type that a `define-table-type` or `enum` form defines, as the code of a module knows it.
@@ -212,6 +217,13 @@ impl<'gc> Import<'gc> {
         let origin = module.items(mc).get(forward.holder as usize).downcast::<Module>(mc)?;
         let (name, export) = self::interface(mc, origin)?.exports.get_key_value(&forward.name)?;
         Some(Import { module: origin, export, name })
+    }
+
+    /// Returns the notes on the exported variable, as the binding values of the expander hold them, if it has any.
+    pub fn notes(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
+        let (holder, positions) = interface(mc, self.module)?.notes.as_ref()?;
+        let position = *positions.get(&self.export.slot)?;
+        AnyVector::of(self.module.items(mc).get(*holder as usize))?.get(mc, position as usize)
     }
 
     /// Returns the value of the exported variable as it is now. Returns `None` for a macro, a compile-time variable, and a variable that is not defined yet.
@@ -706,6 +718,14 @@ pub struct ModuleBuilder<'b, 'gc> {
     macros: HashMap<u64, (u32, u8)>,
     /// Unnamed macros keyed by `transformer_slot` -> `language_tag`.
     private_macros: HashMap<u32, u8>,
+    /// The slots of the macros whose transformers keep nothing of what they get.
+    keep_nothing: HashSet<u32>,
+    /// The bits of the boxes of the compile-time procedures that keep nothing of what they get.
+    compile_keep_nothing: HashSet<u64>,
+    /// The variables whose procedures keep nothing themselves, each with the variables that its procedure reads others from. [`ModuleBuilder::finish`] leaves only those that keep nothing.
+    procedures_keep_nothing: HashMap<u32, Box<[u32]>>,
+    /// Whether code of the module assigns a compile-time variable. A transformer that calls the procedure in one then calls an unknown one.
+    assigns_compile_time: bool,
     /// `(slot, transformer)` pairs installed by [`ModuleBuilder::finish`] if reachable.
     presets: Vec<(u32, Value<'gc>)>,
     /// Bindings (symbol names or slot fixnums) referenced by each macro's output, keyed by transformer slot.
@@ -733,6 +753,9 @@ pub struct ModuleBuilder<'b, 'gc> {
     own_nodes: u32,
     /// The variables whose procedures get no template. See [`ModuleBuilder::skip_unnamed_templates`].
     unnamed: HashSet<u32>,
+    /// The notes on each variable that has any, and the variable that will hold those of the exports. See [`Import::notes`].
+    notes: HashMap<u32, Value<'gc>>,
+    note_holder: Option<u32>,
 }
 
 /// The template of a procedure of the module, for a call (see [`Unit::own_template`]).
@@ -770,6 +793,11 @@ pub struct FrozenTable<'gc> {
 }
 
 impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
+    /// Sets the notes on the variable in `slot`. Call it before [`ModuleBuilder::start`].
+    pub fn set_notes(&mut self, slot: u32, notes: Value<'gc>) {
+        self.notes.insert(slot, notes);
+    }
+
     /// Returns the names of the module's variables, by slot.
     pub fn variables(&self) -> &[Value<'gc>] {
         &self.names
@@ -815,6 +843,10 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             excepted: Vec::new(),
             macros: HashMap::default(),
             private_macros: HashMap::default(),
+            keep_nothing: HashSet::default(),
+            compile_keep_nothing: HashSet::default(),
+            procedures_keep_nothing: HashMap::default(),
+            assigns_compile_time: false,
             presets: Vec::new(),
             macro_refs: HashMap::default(),
             holders: Vec::new(),
@@ -828,6 +860,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
             own_nodes: 0,
+            notes: HashMap::default(),
+            note_holder: None,
             unnamed: HashSet::default(),
         }
     }
@@ -1018,6 +1052,60 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     /// Returns the transformer slot for named macro `name` (used to share macros across files in a module).
     pub fn macro_named(&self, name: Value<'gc>) -> Option<u32> {
         self.macros.get(&name.to_bits()).map(|&(slot, _)| slot)
+    }
+
+    /// Records that the transformer of the macro in `slot` keeps nothing of what it gets.
+    pub fn set_macro_keeps_nothing(&mut self, slot: u32) {
+        self.keep_nothing.insert(slot);
+    }
+
+    /// Returns whether the transformer of the macro in `slot` is known to keep nothing of what it gets.
+    pub fn macro_keeps_nothing(&self, slot: u32) -> bool {
+        !self.assigns_compile_time && self.keep_nothing.contains(&slot)
+    }
+
+    /// Records that the procedure in `cell`, the box of a compile-time variable, keeps nothing of what it gets.
+    pub fn set_compile_time_keeps_nothing(&mut self, cell: Value<'gc>) {
+        self.compile_keep_nothing.insert(cell.to_bits());
+    }
+
+    /// Returns whether the procedure in `cell`, the box of a compile-time variable of this module, is known to keep nothing of what it gets.
+    pub fn compile_time_keeps_nothing(&self, cell: Value<'gc>) -> bool {
+        !self.assigns_compile_time && self.compile_keep_nothing.contains(&cell.to_bits())
+    }
+
+    /// Leaves only the variables in `procedures_keep_nothing` whose procedures call no others. The program can assign a variable after its definition, and procedures can call each other, so
+    /// this is only known at the end.
+    fn settle_procedures(&mut self) {
+        let mut callers: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut todo = Vec::new();
+        for (&slot, callees) in &self.procedures_keep_nothing {
+            if self.assigned.contains(&slot) {
+                todo.push(slot);
+            }
+            for &callee in callees {
+                if self.procedures_keep_nothing.contains_key(&callee) {
+                    callers.entry(callee).or_default().push(slot);
+                } else {
+                    todo.push(slot);
+                }
+            }
+        }
+        while let Some(slot) = todo.pop() {
+            if self.procedures_keep_nothing.remove(&slot).is_some() {
+                todo.extend(callers.remove(&slot).unwrap_or_default());
+            }
+        }
+    }
+
+    /// Records that code of the module assigns a compile-time variable.
+    pub fn assign_compile_time(&mut self) {
+        self.assigns_compile_time = true;
+    }
+
+    /// Returns whether code of the module assigns a compile-time variable.
+    pub fn assigns_compile_time(&self) -> bool {
+        self.assigns_compile_time
     }
 
     /// Returns `(language, transformer)` for the macro stored in `slot`, if any.
@@ -1252,6 +1340,9 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
 
     /// Allocates and initializes the runtime [`Module`] once all definitions are declared.
     pub fn start(&mut self, mc: &Mutation<'gc>) -> Result<Gc<'gc, Module>, OutOfMemory> {
+        if !self.notes.is_empty() {
+            self.note_holder = Some(self.define_private(self.name_value, 0).map_err(|_| OutOfMemory)?);
+        }
         let module = Modules(mc).make(self.name, &self.names)?;
         for &(held, holder) in &self.holders {
             module.items(mc).set(mc, holder as usize, Value::object(mc, held));
@@ -1347,7 +1438,13 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let (core, defining) = match top {
             Form::Expr(core) => (core, None),
             Form::Define(slot, value) => {
-                let procedure = matches!(value, Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
+                // A box is one of a compile-time variable, which only code that runs during expansion reads.
+                if let Some(callees) = value.keeps_nothing(mc)
+                    && callees.boxes.is_empty()
+                {
+                    self.procedures_keep_nothing.insert(slot, callees.slots.into());
+                }
+                let procedure = matches!(value.bare(), Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
                 // A value that is a lambda only once calls in it are inlined, such as `(or/c string? number?)`, gets a template too.
                 if !self.unnamed.contains(&slot) {
                     template = Some(slot);
@@ -1383,7 +1480,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     /// holds a procedure with a template: `(define p f)` gets `f`'s template. A template of an import must read no variables of its
     /// module, since a template of this module's reads this module's.
     fn alias(&self, mc: &Mutation<'gc>, value: &Core<'gc>) -> Option<(Inline, Option<Value<'gc>>)> {
-        let binding = match value {
+        let binding = match value.bare() {
             Core::Ref(Place::Slot { slot, .. }) => Binding::Slot(*slot),
             Core::Import(import) => Binding::Import(*import),
             _ => return None,
@@ -1493,17 +1590,39 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         } else {
             self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot).map(|inline| &**inline)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
         };
-        Export { slot, mutable, inline, table_type: self.types.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
+        Export { slot, mutable, inline, table_type: self.types.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false, keeps_nothing: !mutable && self.procedures_keep_nothing.contains_key(&slot) }
+    }
+
+    /// Stores the notes on the variables of `exports` in `module`, and returns where they are. See [`Import::notes`].
+    #[allow(clippy::type_complexity)]
+    fn export_notes(&self, mc: &Mutation<'gc>, module: Gc<'gc, Module>, exports: &HashMap<Box<str>, Export>) -> Result<Option<(u32, HashMap<u32, u32>)>, OutOfMemory> {
+        let Some(holder) = self.note_holder else { return Ok(None) };
+        let (mut notes, mut positions) = (Vec::new(), HashMap::default());
+        for export in exports.values() {
+            let Some(&held) = self.notes.get(&export.slot) else { continue };
+            // A variable can have several names.
+            if positions.contains_key(&export.slot) {
+                continue;
+            }
+            positions.insert(export.slot, notes.len() as u32);
+            notes.push(held);
+        }
+        if notes.is_empty() {
+            return Ok(None);
+        }
+        module.items(mc).set(mc, holder as usize, Vectors::new(mc).immutable_from_slice(&notes)?.value(mc));
+        Ok(Some((holder, positions)))
     }
 
     /// Builds a macro [`Export`] for transformer `slot` and `language` tag.
-    fn transformer(slot: u32, language: u8) -> Export {
-        Export { slot, mutable: false, inline: None, table_type: None, transformer: Some(language), for_syntax: false }
+    fn transformer(&self, slot: u32, language: u8) -> Export {
+        Export { slot, mutable: false, inline: None, table_type: None, transformer: Some(language), for_syntax: false, keeps_nothing: self.macro_keeps_nothing(slot) }
     }
 
     /// Builds the [`Export`] of the compile-time variable whose box is in `slot`.
-    fn compile_time(slot: u32) -> Export {
-        Export { slot, mutable: false, inline: None, table_type: None, transformer: None, for_syntax: true }
+    fn compile_time(&self, slot: u32) -> Export {
+        let keeps_nothing = self.compile_time_at(slot).is_some_and(|cell| self.compile_time_keeps_nothing(cell));
+        Export { slot, mutable: false, inline: None, table_type: None, transformer: None, for_syntax: true, keeps_nothing }
     }
 
     /// Returns the name of variable `slot` as text.
@@ -1522,6 +1641,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             Some(module) => module,
             None => self.start(mc)?,
         };
+        self.settle_procedures();
         let reached = self.reached();
         for &(slot, transformer) in &self.presets {
             if reached.macros.contains(&slot) {
@@ -1540,8 +1660,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         for &(ref name, provided) in &self.exports {
             let out = match provided {
                 Provided::Variable(slot) => self.export(slot),
-                Provided::Macro(slot, language) => Self::transformer(slot, language),
-                Provided::CompileTime(slot) => Self::compile_time(slot),
+                Provided::Macro(slot, language) => self.transformer(slot, language),
+                Provided::CompileTime(slot) => self.compile_time(slot),
                 Provided::Forward(import, holder) => {
                     forwards.insert(name.clone(), Forward { holder, name: import.name.into() });
                     continue;
@@ -1562,7 +1682,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
         for &name in &reached.names {
             let (slot, local) = match (self.macros.get(&name.to_bits()), self.bindings.get(&name.to_bits())) {
-                (Some(&(slot, language)), _) => (slot, Self::transformer(slot, language)),
+                (Some(&(slot, language)), _) => (slot, self.transformer(slot, language)),
                 (None, Some(&Binding::Slot(slot))) => (slot, self.export(slot)),
                 _ => continue,
             };
@@ -1574,13 +1694,14 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let mut hidden = HashMap::default();
         for &slot in &reached.slots {
             let export = match self.private_macros.get(&slot) {
-                Some(&language) => Self::transformer(slot, language),
+                Some(&language) => self.transformer(slot, language),
                 None => self.export(slot),
             };
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }
         let named = self.keep_templates(mc, &exports, &mut hidden);
-        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named })?;
+        let notes = self.export_notes(mc, module, &exports)?;
+        Modules(mc).set_interface(module, Interface { exports, locals, forwards, hidden, named, notes })?;
         Ok(module)
     }
 }

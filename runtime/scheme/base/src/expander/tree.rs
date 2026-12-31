@@ -9,7 +9,7 @@ use ragwort_reader_scheme::Build;
 use ragwort_common_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
 use ragwort_common_types::pair::Pairs;
 use ragwort_common_types::symbol::{Keyword, Symbol};
-use ragwort_common_types::syntax::{Abbreviation, SyntaxSpan};
+use ragwort_common_types::syntax::{Abbreviation, SyntaxKind, SyntaxSpan};
 use ragwort_common_types::vector::Vectors;
 
 use crate::expander::scope::{self, Map, Op, Ops, Scope, Scopes, Seeded, Set};
@@ -60,7 +60,7 @@ pub enum View<'gc> {
     Vector(Vec<Stx>),
 }
 
-/// The bytes charged for each entry of `Tree::origins`.
+/// The bytes charged for each entry of `Tree::origins` and `Tree::notes`.
 const ORIGIN: usize = 16;
 
 pub struct Tree<'a, 'gc> {
@@ -72,11 +72,13 @@ pub struct Tree<'a, 'gc> {
     abbreviations: Vec<Symbol<'gc>>,
     /// The binding value of each identifier that came from the expansion of another module, keyed by the identifier's node. See [`Tree::origin`].
     origins: Map<u32, Value<'gc>>,
+    /// The list of the notes on each identifier that has some, keyed by the identifier's node. See [`Tree::notes`].
+    notes: Map<u32, Stx>,
 }
 
 impl<'a, 'gc> Tree<'a, 'gc> {
     pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>, hasher: Seeded) -> Result<Self, OutOfMemory> {
-        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc, hasher)?, abbreviations, origins: Map::with_hasher(hasher) })
+        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc, hasher)?, abbreviations, origins: Map::with_hasher(hasher), notes: Map::with_hasher(hasher) })
     }
 
     /// Returns a mark of the nodes and scopes so far.
@@ -87,11 +89,17 @@ impl<'a, 'gc> Tree<'a, 'gc> {
     /// Removes the nodes, sets and operations made since `mark`. Their ids can be given out again. So no [`Stx`] made since the mark may
     /// be used afterwards.
     pub fn roll_back(&mut self, mark: &Mark) {
+        // The work is that of the nodes made since the mark. The maps also hold those of every earlier form.
+        let before = self.origins.len() + self.notes.len();
+        if before > 0 {
+            for node in mark.nodes..self.nodes.len() as u32 {
+                self.origins.remove(&node);
+                self.notes.remove(&node);
+            }
+        }
+        self.scopes.refund((before - self.origins.len() - self.notes.len()) * ORIGIN);
         self.nodes.truncate(mark.nodes as usize);
         self.kids.truncate(mark.kids as usize);
-        let before = self.origins.len();
-        self.origins.retain(|&node, _| node < mark.nodes);
-        self.scopes.refund((before - self.origins.len()) * ORIGIN);
         self.scopes.roll_back(&mark.scopes);
     }
 
@@ -129,6 +137,41 @@ impl<'a, 'gc> Tree<'a, 'gc> {
     /// when a macro of another module introduced it. It says what the identifier refers to in that module.
     pub fn origin(&self, id: Stx) -> Option<Value<'gc>> {
         self.origins.get(&id.node).copied()
+    }
+
+    /// Returns the list of the notes that are written on the identifier `id` itself, the newest first, if there are any. Each is `(key)` or `(key datum)`. The scopes of `id` are
+    /// also added to the names in them.
+    pub fn notes(&mut self, id: Stx) -> Result<Option<Stx>, OutOfMemory> {
+        let Some(&(mut notes)) = self.notes.get(&id.node) else { return Ok(None) };
+        notes.ops = self.scopes.compose(notes.ops, id.ops)?;
+        Ok(Some(notes))
+    }
+
+    /// Returns the identifier `id` with the list `notes` in place of its notes, or without notes.
+    pub fn with_notes(&mut self, id: Stx, notes: Option<Stx>) -> Result<Stx, OutOfMemory> {
+        let (scopes, origin) = (self.scopes_of(id)?, self.origin(id));
+        let node = self.node(id);
+        let made = self.make(node.shape, scopes, node.span)?;
+        if let Some(origin) = origin {
+            self.set_origin(made, origin)?;
+        }
+        if let Some(notes) = notes {
+            self.scopes.charge(ORIGIN)?;
+            self.notes.insert(made.node, notes);
+        }
+        Ok(made)
+    }
+
+    /// Returns the identifier `id` with `note` in front of its notes.
+    pub fn with_note(&mut self, id: Stx, note: Stx) -> Result<Stx, OutOfMemory> {
+        let mut notes = vec![note];
+        if let Some(others) = self.notes(id)?
+            && let View::List(others, _) = self.view(others)?
+        {
+            notes.extend(others);
+        }
+        let notes = self.list(&notes, None, self.span(note))?;
+        self.with_notes(id, Some(notes))
     }
 
     pub fn datum(&mut self, value: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
@@ -198,6 +241,15 @@ impl<'a, 'gc> Tree<'a, 'gc> {
             }
             Shape::Vector { first, len } => View::Vector(self.kids_of(stx, first, len)?),
         })
+    }
+
+    /// Returns the kind of `stx` if it is a list or vector with items.
+    pub fn shape(&self, stx: Stx) -> Option<SyntaxKind> {
+        match self.node(stx).shape {
+            Shape::List { len: 1.., .. } => Some(SyntaxKind::List),
+            Shape::Vector { len: 1.., .. } => Some(SyntaxKind::Vector),
+            _ => None,
+        }
     }
 
     /// Returns the first item of `stx` if it is a proper list with at least one item. Only that item gets the pending operations, so this
@@ -297,6 +349,18 @@ impl<'gc> Build<'gc> for Tree<'_, 'gc> {
     fn abbreviation(&mut self, abbreviation: Abbreviation, datum: Stx, span: SyntaxSpan<'gc>) -> Result<Stx, OutOfMemory> {
         let name = self.id(self.abbreviations[abbreviation as usize], Set::EMPTY, span)?;
         Tree::list(self, &[name, datum], None, span)
+    }
+
+    fn is_note(&self, node: Stx) -> bool {
+        let Shape::List { first, len: 1 | 2, dotted: false } = self.node(node).shape else { return false };
+        self.symbol(self.kids[first as usize]).is_some()
+    }
+
+    fn marked(&mut self, id: Stx, note: Stx) -> Result<Option<Stx>, OutOfMemory> {
+        if self.symbol(id).is_none() {
+            return Ok(None);
+        }
+        self.with_note(id, note).map(Some)
     }
 
     fn literal_value(&self, node: Stx) -> Option<Value<'gc>> {

@@ -388,5 +388,5 @@
 
 (library scheme/syntax)
 (predicate syntax?     Syntax)
-(untyped identifier? syntax-e syntax->datum datum->syntax bound-identifier=? syntax->list free-identifier=? generate-temporaries
+(untyped identifier? syntax-e syntax->datum datum->syntax bound-identifier=? syntax->list free-identifier=? syntax-note syntax-with-note generate-temporaries
          syntax-violation)

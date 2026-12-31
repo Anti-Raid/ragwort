@@ -15,7 +15,10 @@ pub(super) fn lite_arena(bytes: usize) -> Repl {
         match runtime.load_source_with(name, &[(name, source)], &libraries, &[], LOAD_FUEL, &LITE).expect("the library loads") {
             Outcome::Ran { module, .. } => {
                 runtime.add_to_libraries(&libraries, name, &module);
-                prelude.push(module);
+                // Its `let` and `lambda` would replace those of every test.
+                if name != "scheme/typed" {
+                    prelude.push(module);
+                }
             }
             Outcome::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
             Outcome::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),

@@ -1,9 +1,9 @@
-//! A module as data: its expanded code with the types that are written in it, as lists that a host can read. `docs/typed-ragwort/CORE-FORMS.md` describes them.
+//! A module as data: its expanded code with its notes, as lists that a host can read. `docs/typed-ragwort/CORE-FORMS.md` describes them.
 //!
-//! [`expand_with`] expands a module as [`load_with`](crate::load_with) does, but compiles and runs none of its forms. The data does not say what a type means: a type is its syntax,
-//! where each name also says which variable of the program it refers to, if any.
+//! [`expand_with`] expands a module as [`load_with`](crate::load_with) does, but compiles and runs none of its forms. The notes are syntax, where each name also says which
+//! variable of the program it refers to, if any. See [`crate::notes`].
 //!
-//! The expander has notes on for this ([`Core::Note`]). [`Written`] holds what the source says about variables, which the core forms have no place for.
+//! The expander puts notes and places on expressions for this ([`Core::Note`]). [`Written`] holds the notes on variables, which the core forms have no place for.
 
 use std::collections::HashMap;
 
@@ -16,10 +16,11 @@ use ragwort_common_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_common_types::table::Shape;
 use ragwort_compiler::front::module::{Form, Import, Provided};
 use ragwort_compiler::front::table_types::{Member, Planned};
-use ragwort_compiler::front::{CompileError, Core, Noted, Place, Position, Prim, Var};
+use ragwort_compiler::front::{CompileError, Core, Place, Position, Prim, Var};
 
-use crate::expand::{Binding, Expander};
-use crate::tree::{Stx, View};
+use crate::expand::Expander;
+use crate::notes::Note;
+use crate::tree::Stx;
 use crate::{Error, ExpandError};
 
 /// The version of the format, which changes when a reader of the old one would misread the new one.
@@ -28,19 +29,6 @@ const VERSION: i64 = 1;
 /// The units of work that each part of the data counts as. See [`Mutation::spend_work`].
 const PART_WORK: u64 = 8;
 
-/// The types written on a `lambda`, as data: one for each positional parameter, and that of the result.
-#[derive(Default)]
-pub(crate) struct LambdaTypes<'gc> {
-    pub params: Vec<Option<Value<'gc>>>,
-    pub result: Option<Value<'gc>>,
-}
-
-impl LambdaTypes<'_> {
-    pub fn is_empty(&self) -> bool {
-        self.result.is_none() && self.params.iter().all(Option::is_none)
-    }
-}
-
 /// A type that a form of the module defines.
 struct Declared {
     /// The variable that the form's name is, such as `point`. It holds the constructor if the type has one.
@@ -48,54 +36,34 @@ struct Declared {
     kind: u32,
     test: u32,
     constructor: bool,
-    /// Whether each field can change, if the form says so.
-    mutable: Vec<bool>,
-    /// The types of the fields, of a `struct:` form.
-    types: Vec<Stx>,
+    fields: Vec<Field>,
+}
+
+/// A field of a type that a form defines.
+pub(crate) struct Field {
+    /// The name as the form writes it, with its notes.
+    pub name: Stx,
+    pub mutable: bool,
 }
 
 /// What the source says about the module's variables. A load leaves it empty.
 #[derive(Default)]
 pub(crate) struct Written<'gc> {
     on: bool,
-    /// The types of module variables, by slot. Each is read once the module is expanded, since it can name a later definition.
-    variables: HashMap<u32, Stx>,
-    locals: HashMap<Var, Value<'gc>>,
-    /// The result types of procedures, by [`Lambda::id`](ragwort_compiler::front::Lambda::id).
-    results: HashMap<u32, Value<'gc>>,
+    /// The notes on module variables, innermost first. Each is read once the module is expanded, since it can name a later definition.
+    variables: Vec<(u32, Note<'gc>)>,
     declared: Vec<Declared>,
 }
 
 impl<'gc> Written<'gc> {
-    pub fn variable(&mut self, slot: u32, ty: Option<Stx>) {
-        if let Some(ty) = ty.filter(|_| self.on) {
-            self.variables.insert(slot, ty);
+    pub fn variable(&mut self, slot: u32, note: Note<'gc>) {
+        if self.on {
+            self.variables.push((slot, note));
         }
     }
 
-    pub fn locals(&mut self, vars: &[Var], types: Vec<Option<Value<'gc>>>) {
-        for (&var, ty) in vars.iter().zip(types) {
-            if let Some(ty) = ty {
-                self.locals.insert(var, ty);
-            }
-        }
-    }
-
-    /// Records the types of `lambda`, a procedure with one clause.
-    pub fn lambda(&mut self, lambda: &Core<'gc>, types: LambdaTypes<'gc>) {
-        let (id, vars) = match lambda {
-            Core::Lambda(lambda) => (lambda.id, lambda.params.clone()),
-            Core::OptionalLambda(lambda) => (lambda.id, lambda.params.iter().map(|formal| formal.var).collect()),
-            _ => return,
-        };
-        self.locals(&vars, types.params);
-        if let Some(result) = types.result {
-            self.results.insert(id, result);
-        }
-    }
-
-    /// Records the types that `planned` defines. `slots` holds the slot of each of its members.
-    pub fn declared(&mut self, planned: &Planned<'gc>, slots: &[u32]) {
+    /// Records the types that `planned` defines. `slots` holds the slot of each of its members, and `fields` the fields of each type.
+    pub fn declared(&mut self, planned: &Planned<'gc>, slots: &[u32], fields: Vec<Vec<Field>>) {
         if !self.on {
             return;
         }
@@ -103,7 +71,7 @@ impl<'gc> Written<'gc> {
         for (&slot, &(_, number, member)) in slots.iter().zip(&planned.members) {
             let at = first + number;
             if at == self.declared.len() {
-                self.declared.push(Declared { name: slot, kind: slot, test: slot, constructor: false, mutable: Vec::new(), types: Vec::new() });
+                self.declared.push(Declared { name: slot, kind: slot, test: slot, constructor: false, fields: Vec::new() });
             }
             let declared = &mut self.declared[at];
             match member {
@@ -116,98 +84,38 @@ impl<'gc> Written<'gc> {
                 Member::Is => declared.test = slot,
             }
         }
-    }
-
-    /// Records whether each field of the last type can change.
-    pub fn mutable_fields(&mut self, mutable: impl Iterator<Item = bool>) {
-        if let Some(declared) = self.declared.last_mut() {
-            declared.mutable = mutable.collect();
+        for (declared, fields) in self.declared[first..].iter_mut().zip(fields) {
+            declared.fields = fields;
         }
     }
-
-    /// Records the types of the fields of the last type.
-    pub fn field_types(&mut self, types: Vec<Stx>) {
-        if let Some(declared) = self.declared.last_mut() {
-            declared.types = types;
-        }
-    }
-}
-
-/// A step of making a type's data. The steps stand on a stack, so a deeply nested type does not recurse.
-enum TypeStep {
-    Part(Stx),
-    /// Replaces the last parts made, as many as the number says, with their list. With `true`, the last of them is the list's tail.
-    List(usize, bool),
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
-    /// Makes the expander keep places and types, for [`Expander::data`]. The forms can then not be compiled.
+    /// Makes the expander keep places and all notes, for [`Expander::data`].
     pub(crate) fn keep_notes(&mut self) {
         self.engine.noting = true;
         self.written.on = true;
     }
 
-    /// Returns the type `ty` as data, or `None` if there is none or if no one asks for it.
-    pub(crate) fn type_data(&mut self, ty: Option<Stx>) -> Result<Option<Value<'gc>>, ExpandError> {
-        let Some(ty) = ty.filter(|_| self.engine.has_notes()) else { return Ok(None) };
-        let mc = self.engine.mc;
-        let (mut todo, mut made) = (vec![TypeStep::Part(ty)], Vec::new());
-        while let Some(step) = todo.pop() {
-            mc.spend_work(PART_WORK).map_err(|_| self.error(ragwort_common_types::Error::OutOfWork, ty))?;
-            match step {
-                TypeStep::Part(part) => match self.engine.tree.view(part)? {
-                    View::Id => made.push(self.type_name(part)?),
-                    View::Datum(value) => made.push(value),
-                    View::Vector(_) => made.push(self.strip(part)?),
-                    View::List(items, tail) => {
-                        todo.push(TypeStep::List(items.len() + usize::from(tail.is_some()), tail.is_some()));
-                        todo.extend(tail.map(TypeStep::Part));
-                        todo.extend(items.into_iter().rev().map(TypeStep::Part));
-                    }
-                },
-                TypeStep::List(count, dotted) => {
-                    let mut items = made.split_off(made.len() - count);
-                    let tail = items.pop_if(|_| dotted).unwrap_or(Value::NULL);
-                    made.push(Pairs::new(mc).list_with_tail(items, tail)?);
-                }
-            }
-        }
-        Ok(made.pop())
-    }
-
-    /// Returns the data of a name in a type. It is the symbol if nothing in the program binds the name, and else a vector: see `CORE-FORMS.md`. `P?` is `(? P)`.
-    fn type_name(&mut self, id: Stx) -> Result<Value<'gc>, ExpandError> {
-        let mc = self.engine.mc;
-        let text = self.text(id).unwrap_or_default();
-        if let Some(base) = text.strip_suffix('?').filter(|base| !base.is_empty()) {
-            let base = self.named_after(id, base)?;
-            let (mark, base) = (self.symbol("?")?.value(mc), self.type_name(base)?);
-            return Ok(Pairs::new(mc).list(&[mark, base])?);
-        }
-        let symbol = self.symbol(&text)?.value(mc);
-        let (module, slot) = match self.resolve(id)? {
-            Binding::Free | Binding::Keyword(_) | Binding::Core(_) => return Ok(symbol),
-            Binding::Slot(slot) => (Value::TRUE, slot_value(slot)),
-            Binding::Import(import) => (import.module.name(mc), slot_value(import.export.slot)),
-            _ => (Value::FALSE, Value::FALSE),
-        };
-        Ok(ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[symbol, module, slot])?.value(mc))
-    }
-
     /// Returns the module as data, once each of its forms is lowered. Each of `forms` comes with whether it defines types.
     pub(crate) fn data(&mut self, forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
         let mut written = std::mem::take(&mut self.written);
-        let mut variables = HashMap::new();
-        for (slot, ty) in std::mem::take(&mut written.variables) {
-            variables.extend(self.type_data(Some(ty))?.map(|ty| (slot, ty)));
+        let mut variables: HashMap<u32, Vec<Value<'gc>>> = HashMap::new();
+        for (slot, note) in std::mem::take(&mut written.variables).into_iter().rev() {
+            let note = self.note_data(note)?;
+            variables.entry(slot).or_default().push(note);
         }
         let mut fields = Vec::with_capacity(written.declared.len());
         for declared in &written.declared {
-            let mut types = Vec::with_capacity(declared.types.len());
-            for &ty in &declared.types {
-                types.push(self.type_data(Some(ty))?);
+            let mut noted = Vec::with_capacity(declared.fields.len());
+            for field in &declared.fields {
+                let mut notes = Vec::new();
+                for note in self.notes_on(field.name)? {
+                    notes.push(self.note_data(note)?);
+                }
+                noted.push(notes);
             }
-            fields.push(types);
+            fields.push(noted);
         }
         Writer { expander: self, written, files: Vec::new(), file_of: HashMap::new() }.module(&variables, &fields, forms)
     }
@@ -258,7 +166,7 @@ impl<'gc> Writer<'_, '_, 'gc> {
         Ok(Pairs::new(self.mc()).cons(head, items)?.value(self.mc()))
     }
 
-    fn module(mut self, types: &HashMap<u32, Value<'gc>>, fields: &[Vec<Option<Value<'gc>>>], forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
+    fn module(mut self, notes: &HashMap<u32, Vec<Value<'gc>>>, fields: &[Vec<Vec<Value<'gc>>>], forms: &[(Form<'gc>, bool)]) -> Result<Value<'gc>, Error> {
         let mut written = Vec::with_capacity(forms.len());
         for (form, defines_types) in forms {
             let core = self.expression(form.core())?;
@@ -271,9 +179,9 @@ impl<'gc> Writer<'_, '_, 'gc> {
         let names = self.expander.engine.module.variables().to_vec();
         let mut variables = Vec::with_capacity(names.len());
         for (slot, name) in (0..).zip(names) {
-            let ty = types.get(&slot).copied().unwrap_or(Value::FALSE);
+            let notes = self.list(notes.get(&slot).map_or(&[], Vec::as_slice))?;
             let assigned = Value::boolean(self.expander.engine.module.is_assigned(slot));
-            variables.push(self.list(&[name, ty, assigned])?);
+            variables.push(self.list(&[name, notes, assigned])?);
         }
         let mut declared = Vec::with_capacity(fields.len());
         for (index, types) in fields.iter().enumerate() {
@@ -295,11 +203,10 @@ impl<'gc> Writer<'_, '_, 'gc> {
         self.list(&entries)
     }
 
-    /// Writes the type that the module declares at `index`. `types` holds the types of its fields, if the form gives them.
-    fn declared(&mut self, index: usize, types: &[Option<Value<'gc>>]) -> Result<Value<'gc>, Error> {
+    /// Writes the type that the module declares at `index`. `notes` holds the notes on each of its fields.
+    fn declared(&mut self, index: usize, notes: &[Vec<Value<'gc>>]) -> Result<Value<'gc>, Error> {
         let mc = self.expander.engine.mc;
-        let &Declared { name, kind, test, constructor, ref mutable, .. } = &self.written.declared[index];
-        let mutable = mutable.clone();
+        let &Declared { name, kind, test, constructor, .. } = &self.written.declared[index];
         let module = &self.expander.engine.module;
         let label = module.variables().get(name as usize).copied().unwrap_or(Value::FALSE);
         let Some(shape) = module.held_type(kind).and_then(|kind| Shape::of_type(mc, kind)) else {
@@ -316,9 +223,9 @@ impl<'gc> Writer<'_, '_, 'gc> {
         if !shape.is_enum(mc) {
             for position in 0..shape.len(mc) {
                 let key = shape.key(mc, position).unwrap_or(Value::FALSE);
-                let ty = types.get(position).copied().flatten().unwrap_or(Value::FALSE);
-                let changes = Value::boolean(mutable.get(position).copied().unwrap_or(false));
-                fields.push(self.list(&[key, ty, changes])?);
+                let notes = self.list(notes.get(position).map_or(&[], Vec::as_slice))?;
+                let mutable = Value::boolean(self.written.declared[index].fields.get(position).is_some_and(|field| field.mutable));
+                fields.push(self.list(&[key, notes, mutable])?);
             }
         }
         let fields = self.list(&fields)?;
@@ -384,11 +291,13 @@ impl<'gc> Writer<'_, '_, 'gc> {
         }
     }
 
-    /// Returns `(id name type)`, which binds the local variable `var`.
+    /// Returns `(id name (note ...))`, which binds the local variable `var`.
     fn binder(&mut self, var: Var) -> Result<Value<'gc>, Error> {
         let name = self.expander.engine.module.locals().name(var).unwrap_or(Value::FALSE);
-        let ty = self.written.locals.get(&var).copied().unwrap_or(Value::FALSE);
-        self.list(&[slot_value(var.0), name, ty])
+        let mut notes = self.expander.engine.local_notes.remove(&var).unwrap_or_default();
+        notes.reverse();
+        let notes = self.list(&notes)?;
+        self.list(&[slot_value(var.0), name, notes])
     }
 
     fn expression(&mut self, core: &Core<'gc>) -> Result<Value<'gc>, Error> {
@@ -418,15 +327,11 @@ impl<'gc> Writer<'_, '_, 'gc> {
                     Value::FALSE => place,
                     found => found,
                 };
-                match note.what {
-                    Noted::Place => out.push(Step::Core(&note.value, around)),
-                    Noted::Type(ty) => {
-                        self.head("the", around, out)?;
-                        out.extend([Step::Made(ty), Step::Core(&note.value, around), Step::List(4)]);
-                    }
-                    Noted::Typed => {
-                        self.head("typed", around, out)?;
-                        out.extend([Step::Core(&note.value, around), Step::List(3)]);
+                match note.note {
+                    None => out.push(Step::Core(&note.value, around)),
+                    Some(data) => {
+                        self.head("note", around, out)?;
+                        out.extend([Step::Made(data), Step::Core(&note.value, around), Step::List(4)]);
                     }
                 }
             }
@@ -570,8 +475,7 @@ impl<'gc> Writer<'_, '_, 'gc> {
             Some(rest) => self.binder(rest)?,
             None => Value::FALSE,
         };
-        let result = self.written.results.get(&id).copied().unwrap_or(Value::FALSE);
-        out.extend([Step::List(count), Step::Made(rest), Step::Made(result), Step::Core(body, Value::FALSE), Step::List(5)]);
+        out.extend([Step::List(count), Step::Made(rest), Step::Core(body, Value::FALSE), Step::List(4)]);
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use std::ops::DerefMut;
 use std::rc::Rc;
 
 use ragwort_compiler::front::steps::{self, Step};
-use ragwort_compiler::front::{Core, Lambda, Note, Noted, Prim, Var};
+use ragwort_compiler::front::{Core, Lambda, Note, Prim, Var};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_core::syntax_case::SyntaxCase;
@@ -92,7 +92,7 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
             }
             _ => {}
         }
-        Core::Note(Box::new(Note { span, what: Noted::Place, value: core }))
+        Core::Note(Box::new(Note { span, note: None, value: core }))
     }
 
     /// Returns whether an expression with the span `own` is from the definition of the macro whose use has the span `used`, and not from the use.
@@ -114,14 +114,18 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
             View::Datum(value) => self.tree.datum(value, span)?,
             View::Id => {
                 let (Some(symbol), scopes) = (self.tree.symbol(made), self.tree.scopes_of(made)?) else { return Ok(made) };
-                self.tree.id(symbol, scopes, span)?
+                let (id, notes) = (self.tree.id(symbol, scopes, span)?, self.tree.notes(made)?);
+                match notes {
+                    Some(_) => self.tree.with_notes(id, notes)?,
+                    None => id,
+                }
             }
         })
     }
 
-    /// Returns `core`, the expansion of `stx`, in a note that says `what`.
-    fn noted(&self, stx: Stx, what: Noted<'gc>, core: Core<'gc>) -> Core<'gc> {
-        Core::Note(Box::new(Note { span: self.tree.span(stx), what, value: core }))
+    /// Returns `core`, the expansion of `stx`, with `note`, which is data.
+    fn noted(&self, stx: Stx, note: Value<'gc>, core: Core<'gc>) -> Core<'gc> {
+        Core::Note(Box::new(Note { span: self.tree.span(stx), note: Some(note), value: core }))
     }
 
     /// Returns a step that expands the expression `stx` and passes the core form to `then`.
@@ -152,9 +156,9 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         Ok((id, macro_index))
     }
 
-    /// Expands `expr` as code that runs during expansion, then compiles and runs it for the form `at`. Returns its value. A
+    /// Expands `expr` as code that runs during expansion, then compiles and runs it for the form `at`. Sets the compile-time variable `variable` to its value, if there is one. A
     /// `define-for-syntax` definition and an expression of `begin-for-syntax` run this way.
-    fn run_now(&mut self, expr: Stx, at: Stx) -> Result<Value<'gc>, ExpandError> {
+    fn run_now(&mut self, expr: Stx, at: Stx, variable: Option<u32>) -> Result<(), ExpandError> {
         let outer = std::mem::take(&mut self.quoted);
         let outer_time = std::mem::replace(&mut self.compile_time, true);
         let outer_transformer = std::mem::replace(&mut self.in_transformer, true);
@@ -165,7 +169,12 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
         self.compile_time = outer_time;
         let quoted = std::mem::replace(&mut self.quoted, outer);
         self.module.compile_refers(quoted);
-        self.run_core(&core?, expr, at)
+        let core = core?;
+        let value = self.run_core(&core, expr, at)?;
+        if let Some(variable) = variable {
+            self.set_compile_time(variable, &core, value);
+        }
+        Ok(())
     }
 
     /// Expands `expr`, the transformer expression of a macro that the form `at` defines. Then compiles and runs

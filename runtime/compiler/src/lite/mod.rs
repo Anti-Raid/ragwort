@@ -17,6 +17,7 @@ use ragwort_common_core::packed::Packed;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::syntax::SyntaxItems;
 use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_layout::lite::LiteBody;
 use ragwort_wasm_layout::objects::{
@@ -212,8 +213,8 @@ impl<'r> LiteCompiler<'r> {
         last.downcast::<LiteCode>(mc)
     }
 
-    pub(crate) fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, ragwort_common_core::Fault> {
-        self.runtime.run(mc, procedure, args, fuel)
+    pub(crate) fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64, items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, ragwort_common_core::Fault> {
+        self.runtime.run(mc, procedure, args, fuel, items)
     }
 
     /// Returns the constants of the inline templates of the form that made `procedure`, if it is of this tier.

@@ -103,6 +103,8 @@ impl KeptSlots {
 ///
 /// It is a slot of the arena's table of kept values that is freed when the `Kept` is dropped. It cannot leave the mutation, so nothing moves
 /// its value.
+///
+/// Making one never fails and does not ask the budget: a collection that has to free memory needs it when there is none left. So a caller keeps only a few values at a time.
 pub struct Kept<'gc> {
     table: &'gc KeptSlots,
     slot: u32,
@@ -110,15 +112,9 @@ pub struct Kept<'gc> {
 }
 
 impl<'gc> Kept<'gc> {
-    pub(crate) fn new(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Self, OutOfMemory> {
-        let meta = mc.heap.m;
-        let table = &meta.kept;
-        // Growing the table allocates outside the region and is subject to the arena budget.
-        if table.free.borrow().is_empty() {
-            meta.budget.count_allocation()?;
-            meta.budget.ensure(size_of::<Cell<u64>>())?;
-        }
-        Ok(Self { table, slot: table.take(value.to_bits()), _brand: PhantomData })
+    pub(crate) fn new(mc: &Mutation<'gc>, value: Value<'gc>) -> Self {
+        let table = &mc.heap.m.kept;
+        Self { table, slot: table.take(value.to_bits()), _brand: PhantomData }
     }
 
     #[cfg(test)]

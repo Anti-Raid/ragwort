@@ -9,10 +9,10 @@ use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::kind::Basic;
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::symbol::Symbol;
-use ragwort_common_types::syntax::{Syntax, SyntaxContext, SyntaxKind, SyntaxMeta, SyntaxScope, SyntaxSpan};
+use ragwort_common_types::syntax::{Syntax, SyntaxContext, SyntaxItems, SyntaxKind, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_common_types::vector::{AnyVector, Vectors};
 
-use ragwort_compiler::front::module;
+use ragwort_compiler::front::{Var, module};
 
 use crate::expander::engine::{Binding, Engine, Found, Stamp, internal_name};
 use crate::expander::scope::{Scope, Set, TOP};
@@ -28,11 +28,23 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             /// Builds the list or vector of a node from the last `count` syntax objects created. The
             /// syntax object of a list's tail, if the list has one, is on the stack above them.
             Make(Stx, usize, bool, SyntaxKind),
+            /// Puts the notes of an identifier on its syntax object. Both were created last, the notes after the identifier.
+            Note(Stx),
         }
         let mc = self.mc;
         let (mut todo, mut done) = (vec![Task::Visit(root)], Vec::new());
+        // The metadata of the last node, since neighbors mostly have the same scopes.
+        let mut last: Option<(Set, SyntaxKind, SyntaxMeta)> = None;
         while let Some(task) = todo.pop() {
             let (stx, datum, kind) = match task {
+                Task::Note(stx) => {
+                    let notes = done.pop().and_then(Syntax::of).map_or(Value::NULL, |notes| notes.datum(mc));
+                    let id = done.pop().and_then(Syntax::of).expect("an identifier");
+                    let noted = id.with_notes(mc, notes)?.value(mc);
+                    self.keep_unwrapped(noted, stx)?;
+                    done.push(noted);
+                    continue;
+                }
                 Task::Visit(stx) => match self.tree.view(stx)? {
                     View::Id => (stx, self.tree.symbol(stx).expect("an identifier").value(mc), SyntaxKind::Identifier),
                     View::Datum(value) => (stx, value, SyntaxKind::Literal),
@@ -68,7 +80,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 SyntaxKind::Literal => None,
                 _ => {
                     let set = self.tree.scopes_of(stx)?;
-                    Some(self.meta(set, kind)?)
+                    let meta = match last {
+                        Some((last_set, last_kind, meta)) if last_set == set && last_kind == kind => meta,
+                        _ => self.meta(set, kind)?,
+                    };
+                    last = Some((set, kind, meta));
+                    Some(meta)
                 }
             };
             let binding = if kind == SyntaxKind::Identifier {
@@ -77,15 +94,56 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                 None
             };
             let value = Syntax::bound(mc, datum, self.tree.span(stx), meta, binding)?.value(mc);
+            // The syntax object of an identifier with notes is made from this one.
+            let notes = if kind == SyntaxKind::Identifier {
+                self.tree.notes(stx)?
+            } else {
+                None
+            };
+            if let Some(notes) = notes {
+                done.push(value);
+                todo.extend([Task::Note(stx), Task::Visit(notes)]);
+                continue;
+            }
             // A pruned list's own node keeps the scopes of its items, which pruning took from each of them. So `unwrap` rebuilds it from
             // its items.
             if !self.pruning || matches!(kind, SyntaxKind::Identifier | SyntaxKind::Literal) {
-                self.tree.scopes.charge(size_of::<(u64, Stx)>())?;
-                self.unwrapped.insert(value.to_bits(), stx);
+                self.keep_unwrapped(value, stx)?;
             }
             done.push(value);
         }
         Ok(done.pop().expect("the root's wrapped"))
+    }
+
+    /// Converts `root` to a syntax object, but leaves out the items of a list or vector: see [`Syntax::unopened`]. The transformer that gets it must keep nothing
+    /// ([`Engine::keeps_nothing`]), since the items can only be made while the nodes of the tree exist.
+    pub fn wrap_outside(&mut self, root: Stx) -> Result<Value<'gc>, ExpandError> {
+        let kind = match self.tree.shape(root) {
+            Some(kind) => kind,
+            None => return self.wrap(root),
+        };
+        let set = self.tree.scopes_of(root)?;
+        let meta = self.meta(set, kind)?;
+        let value = Syntax::unopened(self.mc, self.tree.span(root), meta)?.value(self.mc);
+        self.keep_unwrapped(value, root)?;
+        Ok(value)
+    }
+
+    /// Returns the datum of `syntax`, a part of the output of a transformer.
+    fn opened(&mut self, syntax: Syntax<'gc>) -> Result<Value<'gc>, ExpandError> {
+        if !syntax.is_unopened(self.mc) {
+            return Ok(syntax.datum(self.mc));
+        }
+        let datum = self.items_of(syntax)?;
+        syntax.set_items(self.mc, datum);
+        Ok(datum)
+    }
+
+    /// Records that the syntax object `value` was made from `stx`.
+    fn keep_unwrapped(&mut self, value: Value<'gc>, stx: Stx) -> Result<(), ExpandError> {
+        self.tree.scopes.charge(size_of::<(u64, Stx)>())?;
+        self.unwrapped.insert(value.to_bits(), stx);
+        Ok(())
     }
 
     /// Converts `root` to a syntax object that becomes part of the code, such as a template. Records the bindings of the module that `root` refers
@@ -133,13 +191,74 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(meta)
     }
 
+    /// Adds the note `key` with `datum` to the module variable in `slot`, for `syntax-note`. The notes stand in the binding value, so every identifier that refers to the
+    /// variable has them, also one that exists already.
+    pub fn note_slot(&mut self, slot: u32, key: Value<'gc>, datum: Option<Stx>) -> Result<(), ExpandError> {
+        let mc = self.mc;
+        let (module, name) = (self.module.name(), self.module.variables()[slot as usize]);
+        let name = match self.module.binding(name) {
+            Some(module::Binding::Slot(bound)) if bound == slot => name,
+            _ => Value::fixnum(i64::from(slot)).expect("slots are fixnums"),
+        };
+        let stamp = Stamp::Named(module.to_bits(), name.to_bits());
+        let known = self.binding_values.get(&stamp).and_then(|&value| Vectors::new(mc).mutable(value));
+        let binding = match known {
+            Some(binding) => binding,
+            None => {
+                let binding = Vectors::new(mc).from_slice(&[module, name, Value::NULL])?;
+                self.keep_binding_value(stamp, binding.value(mc))?;
+                binding
+            }
+        };
+        let notes = self.with_note(binding.items(mc).get(2), key, datum)?;
+        binding.items(mc).set(mc, 2, notes);
+        self.module.set_notes(slot, notes);
+        Ok(())
+    }
+
+    /// Adds the note `key` with `datum` to the local variable `var`, for `syntax-note`. No syntax object may refer to `var` yet, unless `var` has a note already.
+    pub fn note_local(&mut self, var: Var, key: Value<'gc>, datum: Option<Stx>) -> Result<(), ExpandError> {
+        let mc = self.mc;
+        let stamp = Stamp::Own(0, var.0);
+        let known = self.binding_values.get(&stamp).and_then(|&value| Vectors::new(mc).mutable(value));
+        match known {
+            Some(binding) => {
+                let notes = self.with_note(binding.items(mc).get(0), key, datum)?;
+                binding.items(mc).set(mc, 0, notes);
+            }
+            None => {
+                let notes = self.with_note(Value::NULL, key, datum)?;
+                self.keep_binding_value(stamp, Vectors::new(mc).from_slice(&[notes])?.value(mc))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the list `notes` with another note in front.
+    fn with_note(&mut self, notes: Value<'gc>, key: Value<'gc>, datum: Option<Stx>) -> Result<Value<'gc>, ExpandError> {
+        let datum = match datum {
+            Some(datum) => self.wrap(datum)?,
+            None => Value::TRUE,
+        };
+        let pairs = Pairs::new(self.mc);
+        let note = pairs.cons(key, datum)?.value(self.mc);
+        Ok(pairs.cons(note, notes)?.value(self.mc))
+    }
+
+    fn keep_binding_value(&mut self, stamp: Stamp, value: Value<'gc>) -> Result<(), ExpandError> {
+        self.tree.scopes.charge(size_of::<(Stamp, Value)>())?;
+        self.binding_values.insert(stamp, value);
+        Ok(())
+    }
+
     /// Returns the binding value for the syntax object of the identifier `id`, or `None` if `id` is ambiguous.
     /// `free-identifier=?` compares these values.
     ///
     /// - The value of a keyword is the identifier's symbol. The value of a core form is the form's index in [`CoreForm::ALL`](crate::expander::forms::CoreForm::ALL) as a fixnum.
-    /// - A [`Stamp::Named`] binding has a mutable vector of two items: the module that binds the name, and the name. For a name of the module being
+    /// - A [`Stamp::Named`] binding has a mutable vector of three items: the module that binds the name, the name, and the list of the notes on the variable. For a name of the module being
     ///   expanded, the first item is the module's name until [`Sealed::patch`](crate::expander::Sealed::patch) replaces it with the module.
-    /// - A [`Stamp::Own`] binding has a fresh `SyntaxScope` object. The object is not used as a scope. It only serves as a unique value that is compared by identity.
+    /// - A local variable with notes has a mutable vector of one item, the list of its notes.
+    /// - Any other [`Stamp::Own`] binding has a fresh `SyntaxScope` object. The object is not used as a scope. It only serves as a unique value that is compared by identity.
     ///
     /// An identifier that a macro of another module introduced keeps the binding value that it came with.
     pub fn binding_value(&mut self, id: Stx) -> Result<Option<Value<'gc>>, ExpandError> {
@@ -158,7 +277,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         {
             // The origin can be a binding of this module, from a file in another language.
             if self.quoting
-                && let Some(named) = AnyVector::of(origin).filter(|vector| vector.len(mc) == 2)
+                && let Some(named) = AnyVector::of(origin).filter(|vector| vector.len(mc) == 3)
                 && named.get(mc, 0) == Some(self.module.name())
                 && let Some(key) = named.get(mc, 1)
             {
@@ -199,11 +318,16 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             return Ok(Some(value));
         }
         let value = match name {
-            Some((module, name)) => Vectors::new(mc).from_slice(&[module, name])?.value(mc),
+            Some((module, name)) => {
+                let notes = match binding {
+                    Binding::Import(import) => import.notes(mc),
+                    _ => None,
+                };
+                Vectors::new(mc).from_slice(&[module, name, notes.unwrap_or(Value::NULL)])?.value(mc)
+            }
             None => SyntaxScope::new(mc)?.value(),
         };
-        self.tree.scopes.charge(size_of::<(Stamp, Value)>())?;
-        self.binding_values.insert(stamp, value);
+        self.keep_binding_value(stamp, value)?;
         Ok(Some(value))
     }
 
@@ -249,12 +373,19 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Visit(Value<'gc>),
             /// Builds a list or vector from the last `count` nodes created. The node of a list's tail, if the list has one, is on the stack above them.
             Make(SyntaxSpan<'gc>, usize, bool, bool),
+            /// Puts the last node created, a list of notes, on this identifier.
+            Note(Stx),
         }
         let mc = self.mc;
         let (mut todo, mut done) = (vec![Task::Visit(value)], Vec::new());
         while let Some(task) = todo.pop() {
             let value = match task {
                 Task::Visit(value) => value,
+                Task::Note(id) => {
+                    let notes = done.pop();
+                    done.push(self.tree.with_notes(id, notes)?);
+                    continue;
+                }
                 Task::Make(span, count, tail, vector) => {
                     let tail = if tail {
                         done.pop()
@@ -305,7 +436,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     {
                         self.tree.set_origin(id, origin)?;
                     }
-                    done.push(id);
+                    let notes = Syntax::of(value).map_or(Value::NULL, |syntax| syntax.notes(mc));
+                    if notes == Value::NULL {
+                        done.push(id);
+                    } else {
+                        todo.extend([Task::Note(id), Task::Visit(notes)]);
+                    }
                 }
                 SyntaxKind::List => {
                     let (mut items, mut rest) = (Vec::new(), datum);
@@ -316,7 +452,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                             rest = pair.tail(mc);
                         } else if let Some(list) = Syntax::of(rest).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)) {
                             // A tail that is the syntax object of a list continues the list with its items.
-                            rest = list.datum(mc);
+                            rest = self.opened(list)?;
                         } else {
                             break;
                         }
@@ -345,6 +481,31 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             }
         }
         Ok(done.pop().expect("the root's made"))
+    }
+}
+
+impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> SyntaxItems<'gc> for Engine<'a, 'gc, K> {
+    fn items_of(&mut self, syntax: Syntax<'gc>) -> Result<Value<'gc>, OutOfMemory> {
+        let mc = self.mc;
+        // Only `wrap_outside` makes unopened objects, and it records each.
+        let &stx = self.unwrapped.get(&syntax.value(mc).to_bits()).ok_or(OutOfMemory)?;
+        let (items, tail, vector) = match self.tree.view(stx)? {
+            View::List(items, tail) => (items, tail, false),
+            View::Vector(items) => (items, None, true),
+            View::Id | View::Datum(_) => return Err(OutOfMemory),
+        };
+        let mut made = Vec::with_capacity(items.len());
+        for item in items {
+            made.push(self.wrap_outside(item).map_err(|_| OutOfMemory)?);
+        }
+        if vector {
+            return Ok(Vectors::new(mc).immutable_from_slice(&made)?.value(mc));
+        }
+        let tail = match tail {
+            Some(tail) => self.wrap_outside(tail).map_err(|_| OutOfMemory)?,
+            None => Value::NULL,
+        };
+        Pairs::new(mc).list_with_tail(made, tail)
     }
 }
 

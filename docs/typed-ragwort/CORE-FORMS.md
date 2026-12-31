@@ -5,9 +5,50 @@ checker, an optimizer, a linter, or a tool that shows what a macro expands to.
 
 - Every macro is expanded and every name is resolved, so a reader needs no knowledge of scopes.
 - None of the module's forms run. Its macros do, and each module that it requires must have been loaded and run before.
-- The types that are written in the code are in the data, but only as syntax. Nothing in ragwort checks them or knows what they mean.
+- Notes are in the data, such as the types that are written in the code.
 
-**Do not trust the types.** A module can write any type on anything. A program that relies on them has to check them first.
+**Do not trust a note.** A module can write any type on anything, and nothing in ragwort checks it. A program that relies on a note has to check it first.
+
+## Notes
+
+A note says something about code and never changes what the code does:
+
+```scheme
+#^"Adds one."                       ; on a definition: each variable that it defines gets the note
+(define (inc #^(type Int) n)        ; on a name
+  #^(inline always) (add n 1))      ; on an expression
+```
+
+- A note is `(key)` or `(key datum)`. The datum is syntax, which nothing evaluates. `#^"text"` is short for `#^(doc "text")`.
+- A note is written right before what it is on: `[#^"The number." n 5]`, not `#^"The number." [n 5]`. Every name that a form binds can have notes, also a rest parameter, as in
+  `(a . #^(k) rest)`. The name of a `define-syntax` and code that runs during expansion get none.
+- On a name, the note becomes a part of the name, so a macro sees a plain identifier. On anything else, `#^(key datum) x` reads as the form `(rg/note (key datum) x)`, as `'x` reads as
+  `(quote x)`. A macro that takes a list apart would lose a note that is a part of the list.
+- If there are several notes with the same key, the outermost one counts. The data has all of them, outermost first.
+- The compiler ignores notes. Tools should ignore keys that they do not know.
+
+Macros can use them too:
+
+- `(syntax-note #'name 'key)` gives the datum of a note on the name itself, or else on the variable that the name refers to, also an imported one. It is syntax, `#t` for a note without a
+  datum, or `#f` without a note. Expressions cannot be asked.
+- `#^` works in templates, also with pattern variables and `#,`: `#'(define #^(doc text) name value)`. If the variable stands for a name, the name gets the note. If it stands for anything
+  else, that is put into an `rg/note` form.
+- `(syntax-with-note #'x 'key datum)` does the same in code. With `#t` as the datum, the note is `(key)`.
+- A macro that makes a new name from text loses the notes, and `syntax->datum` leaves them out.
+
+The names in a note mean what they mean where the note is. In the note on a parameter they can be earlier parameters, and in a `let` they are the names around the `let`.
+
+Ragwort itself gives no key a meaning, except that it writes `macro`. The reader writes `doc`, and the macros of the library `scheme/typed` write the others:
+
+| Key | Who writes it |
+| --- | --- |
+| `(doc "text")` | `#^"text"` |
+| `(type T)` | `define:`, `the`, `[name Type]`, and `-> Type` on the body of a procedure. The variable of a procedure has `(-> (T ...) R)` if all of its types are written. `T?` is `(? T)` |
+| `(fields (...))` | `struct:`, on the type's name: `(name T)` or `(name T #:mutable)` for each field |
+| `(typed)` | `define:`, on the variable, and `typed-lambda`. The code in it is typed code |
+| `(macro name)` | an expression that the macro `name` made. Only in the data |
+
+A macro at the top level sees only the notes above it, since a module's forms are expanded in order before its procedures are.
 
 ## The module
 
@@ -18,7 +59,7 @@ The data is a list of entries. Each starts with its name. Look entries up by nam
 | `(version 1)` | The version of this format. It changes when a reader of the old format would misread the new one. |
 | `(module name)` | The module's name. |
 | `(files "a.rg" ...)` | The files that places are in. A file of another module is here if one of its macros made code. |
-| `(variables (name type assigned?) ...)` | The module's variables. Code names a variable by its position in this list, its *slot*. `type` is `#f` if none is written. `assigned?` tells whether a `set!` changes it. |
+| `(variables (name (note ...) assigned?) ...)` | The module's variables. Code names a variable by its position in this list, its *slot*. Some hold a macro, or something that only ragwort uses. `assigned?` tells whether a `set!` changes it. |
 | `(types ...)` | The table types and enums that the module defines, see below. |
 | `(provide ...)` | What the module provides: `(variable name slot)`, `(syntax name)` for a macro, or `(import name module slot original-name)` for something that it passes on. |
 | `(forms ...)` | The top-level forms in order: `(define slot value)`, `(expression value)`, or `(define-types value)`, which is the code that a `struct:` or an `enum` expands to. |
@@ -27,7 +68,7 @@ Two modules with the same name cannot be told apart in the data, so give each mo
 
 ### Types that a module defines
 
-`(table name slot type test constructor? ((field type mutable?) ...))`
+`(table name slot type test constructor? ((field (note ...) mutable?) ...))`
 
 - `slot` is the variable with the name of the form, such as `point`. It holds the constructor, or the type itself if `constructor?` is `#f`.
 - `type` and `test` are the slots of `point-type` and `point?`.
@@ -63,26 +104,26 @@ Code that a macro adds has the place where the macro is used.
 | `(continue place label value ...)` | Starts the next round. Without values, the variables keep theirs. |
 | `(receive place (binder ...) producer body)` | Binds the several values of `producer`. |
 | `(guard place binder body handler)` | Evaluates `handler` with the raised value if `body` raises one. |
-| `(the place type value)` | `value`, which the source says has `type`. |
-| `(typed place value)` | `value` is typed code, from a `define:` or a `typed-lambda`, in code that is not. |
+| `(note place note value)` | `value`, with one note on it. |
 
-- A *binder* is `(id name type)`. `name` is `#f` for a variable that has no name in the source.
-- A *clause* is `(id ((binder) ...) rest result body)`. A parameter with a default is `(binder default)`. `rest` is a binder or `#f`. `result` is the written result type or `#f`.
-- `and`, `or`, `cond`, `let*` and named `let` are macros, so they are here as what they expand to. For example, `(and a b)` is `(let place (((8 t #f) a)) (if place (local place 8) b (local place 8)))`.
+- A *binder* is `(id name (note ...))`. `name` is `#f` for a variable that has no name in the source.
+- A *clause* is `(id ((binder) ...) rest body)`. A parameter with a default is `(binder default)`. `rest` is a binder or `#f`.
+- `and`, `or`, `cond`, `let*` and named `let` are macros, so they are here as what they expand to, with a `macro` note. For example, `(and a b)` is
+  `(note place (macro and) (let place (((8 t ()) a)) (if place (local place 8) b (local place 8))))`.
 
-## Types
+## The datum of a note
 
-A type is the syntax that stands in the source, with each name resolved:
+It is the syntax that stands in the source, with each name resolved:
 
 - a symbol, such as `Int`, if nothing in the program has that name
 - `#(name #t slot)` for a variable of this module, such as the name of a `struct:`
 - `#(name module slot)` for a variable of another module
 - `#(name #f #f)` for anything else that the program binds, such as a local variable or a macro
-- `(? type)` for a name that ends in `?`, such as `Int?`
 
 ## Example
 
 ```scheme
+(require scheme/typed)
 (define: (scale [n Int] [by Int 2]) -> Int
   (* n by))
 ```
@@ -91,13 +132,14 @@ A type is the syntax that stands in the source, with each name resolved:
 ((version 1)
  (module main)
  (files "main.rg")
- (variables (scale #f #f))
+ (variables (scale ((typed)) #f))
  (types)
  (provide)
  (forms
   (define 0
-    (typed (0 0 54)
-      (lambda (0 0 0)
-        (0 (((0 n Int)) ((1 by Int) (quote (0 32 33) 2))) #f Int
-           (call (0 45 53) (import #f scheme/number 2 *) (local (0 48 49) 0) (local (0 50 52) 1))))))))
+    (lambda (0 23 23)
+      (0 (((0 n ((type Int)))) ((1 by ((type Int))) (quote (0 55 56) 2))) #f
+         (note (0 23 77) (type Int)
+           (let (0 23 77) ()
+             (call (0 68 76) (import #f scheme/number 2 *) (local (0 71 72) 0) (local (0 73 75) 1)))))))))
 ```

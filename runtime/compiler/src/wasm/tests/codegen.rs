@@ -747,6 +747,12 @@ fn agree_with(options: CompilerOptions, slice: u64, build: impl for<'gc> FnOnce(
         let core = build(mc);
         let (_, compiled) = both_with(mc, &core, options);
         let compiled = compiled.expect("the wasm back end compiles it");
+        // Notes change nothing.
+        let (_, noted) = both_with(mc, &core.with_notes(), options);
+        let noted = noted.expect("notes are ignored");
+        assert!(noted.bytes == compiled.bytes, "notes changed the code");
+        // Each compile makes its own constants.
+        assert_eq!((noted.constants.len(), noted.cells, noted.slots), (compiled.constants.len(), compiled.cells, compiled.slots));
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let index = AGREE_INDEX.with(|cell| {
             let index = cell.get();
@@ -772,7 +778,10 @@ fn refused(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> CompileE
     arena.mutate(|mc| {
         let core = build(mc);
         let (_, compiled) = both(mc, &core);
-        compiled.expect_err("the wasm back end refuses it")
+        let error = compiled.expect_err("the wasm back end refuses it");
+        let (_, noted) = both(mc, &core.with_notes());
+        assert_eq!(noted.as_ref(), Err(&error));
+        error
     })
 }
 

@@ -11,7 +11,7 @@ use ragwort_compiler::front::module::{self, ModuleBuilder, Resolver, SpecError};
 use ragwort_compiler::front::steps::Step;
 use ragwort_compiler::front::table_types::Declared;
 use ragwort_compiler::Compiler;
-use ragwort_compiler::front::{Core, Lambda, Noted, Place, Position, Prim, Var};
+use ragwort_compiler::front::{Core, Lambda, Place, Position, Prim, Var};
 use crate::expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
@@ -21,6 +21,7 @@ use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::core_data::Written;
+use crate::notes::Note;
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
@@ -57,6 +58,7 @@ pub enum Form {
     LetSyntax,
     LetrecSyntax,
     SyntaxCase,
+    WithSyntax,
     Syntax,
     /// `(quote-syntax datum)`: returns `datum` as a syntax object, unchanged. A pattern variable in `datum` is not replaced by its match.
     QuoteSyntax,
@@ -64,11 +66,8 @@ pub enum Form {
     TableType,
     /// `enum`: see [`crate::table_types`].
     Enum,
-    /// `define:`, `struct:`, `typed-lambda` and `the`: see [`crate::typed_syntax`].
-    TypedDefine,
-    TypedStruct,
-    TypedLambda,
-    The,
+    /// `rg/note`: see [`crate::notes`].
+    Note,
 }
 
 /// The built-in macros, which are written in Rust.
@@ -142,11 +141,8 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 72] = [
-    ("define:", Keyword::Form(Form::TypedDefine)),
-    ("struct:", Keyword::Form(Form::TypedStruct)),
-    ("typed-lambda", Keyword::Form(Form::TypedLambda)),
-    ("the", Keyword::Form(Form::The)),
+const KEYWORDS: [(&str, Keyword); 69] = [
+    ("rg/note", Keyword::Form(Form::Note)),
     ("define-table-type", Keyword::Form(Form::TableType)),
     ("struct", Keyword::Form(Form::TableType)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -183,7 +179,7 @@ const KEYWORDS: [(&str, Keyword); 72] = [
     ("syntax-rules", Keyword::Macro(Macro::SyntaxRules)),
     ("define-syntax-rule", Keyword::Macro(Macro::DefineSyntaxRule)),
     ("match", Keyword::Macro(Macro::Match)),
-    ("with-syntax", Keyword::Macro(Macro::WithSyntax)),
+    ("with-syntax", Keyword::Form(Form::WithSyntax)),
     ("let*", Keyword::Macro(Macro::LetStar)),
     ("let-values", Keyword::Macro(Macro::LetValues)),
     ("let*-values", Keyword::Macro(Macro::LetStarValues)),
@@ -222,15 +218,30 @@ pub(crate) type Binding<'gc> = crate::expander::Binding<'gc, Keyword>;
 
 /// An item of a body: a variable definition or an expression. The items keep their source order.
 enum Item {
-    /// A definition: the variable, the expression for its value, and whether that is typed code.
-    Define(Var, Stx, bool),
+    /// A definition: the variable and the expression for its value.
+    Define(Var, Stx),
     Expr(Stx),
 }
 
+/// What is left to scan in a body or a module.
+enum Queued {
+    Form(Stx),
+    /// The end of the forms that the last notes are on, as many as the number says.
+    EndNotes(usize),
+}
+
+impl Queued {
+    fn all(forms: Vec<Stx>) -> impl Iterator<Item = Self> {
+        forms.into_iter().rev().map(Self::Form)
+    }
+}
+
 /// The state of scanning a body. `stx` is the form that owns the body. `queue` holds the forms still to scan, in reverse order. `items` holds the definitions and expressions found so far. `defined` holds the identifiers of the variables defined. `names` holds those and the identifiers of the macros defined.
-struct Scan {
+struct Scan<'gc> {
     stx: Stx,
-    queue: Vec<Stx>,
+    queue: Vec<Queued>,
+    /// The notes around the form that is scanned.
+    notes: Vec<Note<'gc>>,
     items: Vec<Item>,
     defined: Vec<Stx>,
     names: Vec<Stx>,
@@ -259,11 +270,17 @@ enum Head {
     Begin(Vec<Stx>),
     TableType(Stx),
     Enum(Stx),
-    /// See [`Expander::typed_definition`].
-    TypedDefine(Stx),
-    /// See [`Expander::plain_struct`].
-    TypedStruct(Stx),
+    /// A definition, or a `begin`, with its notes.
+    Noted(Vec<Stx>, Box<Head>),
     Expr(Stx),
+}
+
+/// What [`Expander::head`] finds around a form.
+enum Around {
+    /// The note of an `rg/note` form.
+    Note(Stx),
+    /// The name of a macro that made the form.
+    Macro(Stx),
 }
 
 /// A declared top-level form of a module's Scheme source. Its definitions are already bound. Pass it to [`Expander::lower`].
@@ -277,8 +294,8 @@ impl Top<'_> {
 }
 
 enum TopForm<'gc> {
-    /// A definition: the slot of the module variable, the expression for its value, and whether that is typed code.
-    Define(u32, Stx, bool),
+    /// A definition: the slot of the module variable and the expression for its value.
+    Define(u32, Stx),
     /// A `define-table-type` or `enum` form and its `#:meta` expression. See [`Expander::lower_type`].
     TableType(Declared<'gc>, Option<Stx>),
     Expr(Stx),
@@ -299,10 +316,10 @@ pub struct Expander<'a, 'gc> {
     pub(crate) defining: Option<u32>,
     /// The local variables bound to the name of a value's kind, as by `(let ((kind (type-of x))) ...)`. See [`Expander::names_kind`].
     kinds: HashSet<Var>,
-    /// Whether typed code is being expanded. See [`crate::typed_syntax`].
-    pub(crate) typed: bool,
     /// What the source says about the module and its core forms do not. See [`crate::core_data`].
     pub(crate) written: Written<'gc>,
+    /// The notes around the top-level form that is being declared.
+    notes: Vec<Note<'gc>>,
     /// The names that the module requires only `for-syntax`, as the bits of their symbols. Run-time code can't use them.
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
@@ -395,7 +412,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
             members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), typed: false, written: Written::default(), for_syntax: HashSet::new(), kind_names, resolver })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), written: Written::default(), notes: Vec::new(), for_syntax: HashSet::new(), kind_names, resolver })
     }
 
     /// Gives no template to the procedures that only their own definitions name. See [`ModuleBuilder::skip_unnamed_templates`]. Call
@@ -413,21 +430,32 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Declares `node`, a form from the reader. Binds its definitions, resolves its `require`s, and records its `provide`s.
     /// Appends the definitions and expressions it holds to `out`. `first` is the index, among the module's top-level forms, of the form at `out[0]`.
     pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top<'gc>>) -> Result<(), ExpandError> {
-        let mut queue = vec![self.top(node)?];
-        while let Some(form) = queue.pop() {
-            match self.head(form)? {
+        let mut queue = vec![Queued::Form(self.top(node)?)];
+        while let Some(next) = queue.pop() {
+            let form = match next {
+                Queued::Form(form) => form,
+                Queued::EndNotes(count) => {
+                    self.notes.truncate(self.notes.len() - count);
+                    continue;
+                }
+            };
+            let head = match self.head(form)? {
+                Head::Noted(notes, head) => {
+                    queue.push(Queued::EndNotes(notes.len()));
+                    for note in notes {
+                        let note = self.read_note(note)?;
+                        self.notes.push(note);
+                    }
+                    *head
+                }
+                head => head,
+            };
+            match head {
                 Head::Define(form) => {
                     let (id, value) = self.definition(form)?;
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
                     let slot = self.define_top(id, index)?;
-                    out.push(Top(TopForm::Define(slot, value, false)));
-                }
-                Head::TypedDefine(form) => {
-                    let (id, value, ty) = self.typed_definition(form)?;
-                    let index = self.next_index(out.len(), first, form)?;
-                    let slot = self.define_top(id, index)?;
-                    self.written.variable(slot, ty);
-                    out.push(Top(TopForm::Define(slot, value, true)));
+                    out.push(Top(TopForm::Define(slot, value)));
                 }
                 Head::DefineSyntax(form) => {
                     let (id, macro_index) = self.define_syntax_now(form)?;
@@ -455,17 +483,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     }
                 }
                 Head::Provide(form) => self.provides.push(form),
-                Head::Begin(forms) => queue.extend(forms.into_iter().rev()),
+                Head::Begin(forms) => queue.extend(Queued::all(forms)),
+                // The notes are taken off above.
+                Head::Noted(..) => return Err(self.error(ExpandErrorKind::BadSyntax, form)),
                 Head::TableType(form) => {
                     let index = self.next_index(out.len(), first, form)?;
                     let (declared, meta) = self.declare_type(form, index)?;
-                    out.push(Top(TopForm::TableType(declared, meta)));
-                }
-                Head::TypedStruct(form) => {
-                    let index = self.next_index(out.len(), first, form)?;
-                    let (plain, types) = self.plain_struct(form)?;
-                    let (declared, meta) = self.declare_type(plain, index)?;
-                    self.written.field_types(types);
                     out.push(Top(TopForm::TableType(declared, meta)));
                 }
                 Head::Enum(form) => {
@@ -476,6 +499,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
         }
+        self.engine.forget_syntax();
         Ok(())
     }
 
@@ -503,14 +527,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => items.push((None, expr, expr)),
-                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) | Head::TypedDefine(form) | Head::TypedStruct(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Noted(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
             }
         }
         for (variable, expr, form) in items {
-            let value = self.run_now(expr, form)?;
-            if let Some(variable) = variable {
-                self.set_compile_time(variable, value);
-            }
+            self.run_now(expr, form, variable)?;
         }
         Ok(())
     }
@@ -700,23 +722,18 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     fn lower_top(&mut self, top: Top<'gc>) -> Result<module::Form<'gc>, ExpandError> {
         match top.0 {
-            TopForm::Define(slot, value, typed) => {
-                let head = self.engine.tree.first(value)?;
+            TopForm::Define(slot, value) => {
+                let bare = self.without_notes(value)?;
+                let head = self.engine.tree.first(bare)?;
                 let lambda = head.is_some_and(|head| self.is_id(head) && matches!(self.resolve(head), Ok(Binding::Keyword(Keyword::Form(Form::Lambda)))));
                 self.defining = if lambda {
                     Some(slot)
                 } else {
                     None
                 };
-                self.typed = typed;
                 let expanded = self.expand_now(value);
-                self.typed = false;
                 self.defining = None;
-                let mut core = expanded?;
-                if typed && self.engine.has_notes() {
-                    core = self.noted(value, Noted::Typed, core);
-                }
-                Ok(module::Form::Define(slot, core))
+                Ok(module::Form::Define(slot, expanded?))
             }
             TopForm::TableType(declared, meta) => Ok(module::Form::Expr(self.lower_type(declared, meta)?)),
             TopForm::Expr(expr) => self.expand_now(expr).map(module::Form::Expr),
@@ -736,10 +753,37 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Classifies `form`: a definition of a variable or a macro, a `require`, a `provide`, a `begin`, a `define-table-type`, or
     /// an expression. Macro uses at the head of `form` are expanded first.
     fn head(&mut self, form: Stx) -> Result<Head, ExpandError> {
-        self.head_of(form).map_err(|error| self.placed(error, form))
+        self.noted_head(form).map_err(|error| self.placed(error, form))
     }
 
-    fn head_of(&mut self, mut form: Stx) -> Result<Head, ExpandError> {
+    /// Takes the notes around `form` off a definition, and leaves them on an expression. An expression also gets a note for each macro that made it, if the core forms get notes.
+    fn noted_head(&mut self, form: Stx) -> Result<Head, ExpandError> {
+        let mut around = Vec::new();
+        let head = self.head_of(form, &mut around)?;
+        if let Head::Expr(mut expr) = head {
+            for part in around.into_iter().rev() {
+                expr = match part {
+                    Around::Note(note) => self.with_note(note, expr)?,
+                    Around::Macro(name) => self.with_macro_note(name, expr)?,
+                };
+            }
+            return Ok(Head::Expr(expr));
+        }
+        let mut notes = Vec::new();
+        for part in around {
+            if let Around::Note(note) = part {
+                notes.push(note);
+            }
+        }
+        if notes.is_empty() {
+            Ok(head)
+        } else {
+            Ok(Head::Noted(notes, Box::new(head)))
+        }
+    }
+
+    /// Classifies `form` as [`Expander::head`] does. Adds the notes and the macros around it to `around`, outermost first.
+    fn head_of(&mut self, mut form: Stx, around: &mut Vec<Around>) -> Result<Head, ExpandError> {
         loop {
             let (head, alone) = if self.is_id(form) {
                 (form, true)
@@ -750,9 +794,27 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
             };
             let made = match self.resolve(head)? {
-                Binding::Macro(macro_index) => self.expand_macro(macro_index, form)?,
+                Binding::Macro(macro_index) => {
+                    if self.engine.has_notes() {
+                        around.push(Around::Macro(head));
+                    }
+                    self.expand_macro(macro_index, form)?
+                }
                 _ if alone => return Ok(Head::Expr(form)),
-                Binding::Keyword(Keyword::Macro(kind)) => self.transform(kind, form)?,
+                Binding::Keyword(Keyword::Macro(kind)) => {
+                    if self.engine.has_notes() {
+                        around.push(Around::Macro(head));
+                    }
+                    self.transform(kind, form)?
+                }
+                Binding::Keyword(Keyword::Form(Form::Note)) => match *self.proper(form)?.as_slice() {
+                    [_, note, inner] => {
+                        around.push(Around::Note(note));
+                        form = inner;
+                        continue;
+                    }
+                    _ => return Err(self.error(ExpandErrorKind::BadSyntax, form)),
+                },
                 Binding::Keyword(Keyword::Form(Form::Define)) => return Ok(Head::Define(form)),
                 Binding::Keyword(Keyword::Form(Form::DefineSyntax)) => return Ok(Head::DefineSyntax(form)),
                 Binding::Keyword(Keyword::Form(Form::DefineForSyntax)) => return Ok(Head::DefineForSyntax(form)),
@@ -762,8 +824,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Keyword(Keyword::Form(Form::TableType)) => return Ok(Head::TableType(form)),
                 Binding::Keyword(Keyword::Form(Form::Enum)) => return Ok(Head::Enum(form)),
-                Binding::Keyword(Keyword::Form(Form::TypedDefine)) => return Ok(Head::TypedDefine(form)),
-                Binding::Keyword(Keyword::Form(Form::TypedStruct)) => return Ok(Head::TypedStruct(form)),
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
                 Binding::Core(CoreForm::Require) => return Ok(Head::Require(form)),
@@ -808,6 +868,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// If `TOP` is the only scope of `id`, the module binds the variable by name. Otherwise the variable is private, and only identifiers
     /// with the scopes of `id` refer to it.
     pub(crate) fn define_top(&mut self, id: Stx, form: u32) -> Result<u32, ExpandError> {
+        let slot = self.define_variable(id, form)?;
+        let notes = self.notes_on(id)?;
+        self.note_slots(slot, &notes)?;
+        self.note_defined(slot)?;
+        Ok(slot)
+    }
+
+    /// Does what [`Expander::define_top`] does, but leaves the notes out.
+    pub(crate) fn define_variable(&mut self, id: Stx, form: u32) -> Result<u32, ExpandError> {
         let name = self.engine.tree.symbol(id).expect("definitions bind identifiers").value(self.engine.mc);
         if self.engine.tree.scopes_of(id)? == self.engine.top {
             return self.engine.module.define(name, form).map_err(|error| self.module_error(error, id));
@@ -815,6 +884,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let slot = self.engine.module.define_private(name, form).map_err(|error| self.module_error(error, id))?;
         self.bind(id, Binding::Slot(slot))?;
         Ok(slot)
+    }
+
+    /// Adds the notes around the form that is being declared to the variable in `slot`, which the form defines.
+    pub(crate) fn note_defined(&mut self, slot: u32) -> Result<(), ExpandError> {
+        let notes = std::mem::take(&mut self.notes);
+        let noted = self.note_slots(slot, &notes);
+        self.notes = notes;
+        noted
     }
 
     /// Applies the built-in macro `kind` to its use `stx`. Flips a fresh scope on the macro's input and
@@ -834,7 +911,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Returns the first step of expanding `stx`: the finished core form, or a request to expand parts of `stx` first.
     fn expand(&mut self, stx: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
         match self.engine.tree.view(stx)? {
-            View::Id => self.reference(stx),
+            View::Id => self.noted_reference(stx),
             // As in Racket, a keyword such as `#:k` is not an expression. It must be quoted to be used as a value.
             View::Datum(value) if ragwort_common_types::symbol::Keyword::of(value).is_some() => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
             View::Datum(value) => Ok(Step::Done(Core::Quote(value))),
@@ -849,10 +926,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             self.check_phase(head)?;
             match self.resolve(head)? {
                 Binding::Keyword(Keyword::Form(form)) => return self.form(form, stx, items, tail),
-                Binding::Keyword(Keyword::Macro(kind)) => return Ok(Step::Tail(Call::Expr(self.transform(kind, stx)?))),
+                Binding::Keyword(Keyword::Macro(kind)) => {
+                    let made = self.transform(kind, stx)?;
+                    return self.made_by_macro(stx, head, made);
+                }
                 Binding::Keyword(Keyword::Aux(_)) => return Err(self.error(ExpandErrorKind::BadSyntax, head)),
                 Binding::Core(form) => return self.core_form(form, stx, items, tail),
-                Binding::Macro(macro_index) => return Ok(Step::Tail(Call::Expr(self.expand_macro(macro_index, stx)?))),
+                Binding::Macro(macro_index) => {
+                    let made = self.expand_macro(macro_index, stx)?;
+                    return self.made_by_macro(stx, head, made);
+                }
                 Binding::Import(import) if tail.is_none() => {
                     if let &[_, first, second] = items.as_slice() {
                         self.check_kind_names(head, import, first, second)?;
@@ -893,9 +976,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
-            (Form::TypedLambda, &[formals, ref body @ ..]) => self.typed_lambda(stx, formals, body.to_vec()),
-            (Form::The, &[ty, value]) => self.typed_value(stx, ty, value),
-            (Form::Define | Form::TypedDefine | Form::Require | Form::Provide | Form::TableType | Form::TypedStruct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::Note, &[note, value]) => {
+                let note = self.read_note(note)?;
+                self.noted_value(stx, note, value)
+            }
+            (Form::Define | Form::Require | Form::Provide | Form::TableType | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if let Some((table, key)) = self.read_of_table(target)? => Self::exprs(vec![table, key, value], move |this, parts| {
                 Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableSet), parts, this.position(stx))))
@@ -906,6 +991,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::DefineSyntax | Form::DefineForSyntax | Form::BeginForSyntax, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::LetSyntax | Form::LetrecSyntax, &[binds, ref body @ ..]) => self.let_syntax(stx, binds, body.to_vec(), form == Form::LetrecSyntax),
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
+            (Form::WithSyntax, &[binds, ref body @ ..]) if !body.is_empty() => match self.pattern_names(binds)? {
+                Some(bound) => self.with_pattern_names(stx, bound, body.to_vec()),
+                None => Ok(Step::Tail(Call::Expr(self.transform(Macro::WithSyntax, stx)?))),
+            },
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.engine.quote_pruned(datum)?))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
@@ -1000,7 +1089,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    fn reference(&mut self, id: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
+    pub(crate) fn reference(&mut self, id: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
         self.check_phase(id)?;
         let place = match self.resolve(id)? {
             Binding::CompileTime(index) => {
@@ -1047,8 +1136,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Returns the error for `stx`, which stands where a name must and is not one.
     pub(crate) fn not_a_name(&mut self, stx: Stx) -> ExpandError {
-        match self.check_not_dotted(stx) {
-            Ok(()) => self.error(ExpandErrorKind::BadSyntax, stx),
+        if let Err(error) = self.check_not_dotted(stx) {
+            return error;
+        }
+        match self.noted_form(stx) {
+            Ok(Some(_)) => self.error(ExpandErrorKind::MisplacedNote, stx),
+            Ok(None) => self.error(ExpandErrorKind::BadSyntax, stx),
             Err(error) => error,
         }
     }
@@ -1103,18 +1196,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     pub(crate) fn lambda(&mut self, stx: Stx, formals: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let (formals, body, types) = self.without_types(formals, body)?;
-        if types.is_empty() {
-            return self.plain_lambda(stx, formals, body);
-        }
-        let lambda = Call::Run(Box::new(move |this: &mut Self| this.plain_lambda(stx, formals, body)));
-        Ok(Step::then(lambda, move |this: &mut Self, lambda| {
-            this.written.lambda(&lambda, types);
-            Ok(Step::Done(lambda))
-        }))
-    }
-
-    fn plain_lambda(&mut self, stx: Stx, formals: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
         let scope = self.engine.lambda_scope()?;
         let formals = self.engine.tree.with(formals, scope, Op::Add)?;
         if !self.plain_formals(formals)? {
@@ -1129,7 +1210,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             return Err(self.error(ExpandErrorKind::BadSyntax, id));
         }
         self.distinct(&[ids.as_slice(), rest.as_slice()].concat())?;
-        let params = ids.iter().map(|&id| self.local(id)).collect::<Result<_, _>>()?;
+        let params: Vec<Var> = ids.iter().map(|&id| self.local(id)).collect::<Result<_, _>>()?;
         let rest = rest.map(|id| self.local(id)).transpose()?;
         let body = self.scoped(&body, scope)?;
         Self::body_then(stx, body, move |this, body| Ok(Step::Done(Core::Lambda(Lambda { id: this.lambda_id(), params, optional: 0, rest, body: Box::new(body), name: None, at: Position::of(this.engine.mc, this.engine.tree.span(stx)) }))))
@@ -1140,22 +1221,30 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let scope = self.engine.binding_scope()?;
         let mut ids = Vec::new();
         let mut inits = Vec::new();
-        let mut types = Vec::new();
+        let mut notes = Vec::new();
         for bind in self.proper(binds)? {
             let &[target, init] = self.proper(bind)?.as_slice() else { return Err(self.error(ExpandErrorKind::BadSyntax, bind)) };
-            match self.bound_name(target)? {
-                (id, ty) if self.is_id(id) => {
-                    ids.push(self.engine.tree.with(id, scope, Op::Add)?);
-                    inits.push(init);
-                    types.push(self.type_data(ty)?);
-                }
-                _ => return Err(self.error(ExpandErrorKind::BadSyntax, bind)),
+            if !self.is_id(target) {
+                return Err(match self.noted_form(target)? {
+                    Some(_) => self.error(ExpandErrorKind::MisplacedNote, target),
+                    None => self.error(ExpandErrorKind::BadSyntax, bind),
+                });
             }
+            let mut id = target;
+            if !recursive {
+                // The names in a note mean what they mean in the value of the variable, which is not in the scope of the `let`.
+                let found = self.notes_on(id)?;
+                if !found.is_empty() {
+                    id = self.engine.tree.with_notes(id, None)?;
+                }
+                notes.push(found);
+            }
+            ids.push(self.engine.tree.with(id, scope, Op::Add)?);
+            inits.push(init);
         }
         self.distinct(&ids)?;
         if recursive {
             let vars: Vec<_> = ids.iter().map(|&id| self.local(id)).collect::<Result<_, _>>()?;
-            self.written.locals(&vars, types);
             let inits = self.scoped(&inits, scope)?;
             Self::exprs(inits, move |this, inits| this.binding_body(stx, body, scope, recursive, vars, inits))
         } else {
@@ -1167,7 +1256,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             Self::exprs(inits, move |this, inits| {
                 let vars: Vec<Var> = ids.iter().map(|&id| this.local(id)).collect::<Result<_, _>>()?;
-                this.written.locals(&vars, types);
+                for (&var, notes) in vars.iter().zip(&notes) {
+                    this.note_locals(var, notes)?;
+                }
                 for index in kinded {
                     this.kinds.insert(vars[index]);
                 }
@@ -1195,34 +1286,42 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// item must be an expression, which gives the value. `stx` is the form that owns the body.
     pub(crate) fn body(&mut self, stx: Stx, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
         let scope = self.engine.binding_scope()?;
-        let mut queue = self.scoped(&body, scope)?;
-        queue.reverse();
-        self.scan(Scan { stx, queue, items: Vec::new(), defined: Vec::new(), names: Vec::new() })
+        let queue = Queued::all(self.scoped(&body, scope)?).collect();
+        self.scan(Scan { stx, queue, notes: Vec::new(), items: Vec::new(), defined: Vec::new(), names: Vec::new() })
     }
 
     /// Scans the remaining forms of a body, then expands the definitions and expressions found. When a form defines a macro, the macro's transformer is created
     /// before the forms after it are scanned.
-    fn scan(&mut self, mut scan: Scan) -> Result<Ex<'a, 'gc>, ExpandError> {
-        while let Some(form) = scan.queue.pop() {
-            match self.head(form)? {
+    fn scan(&mut self, mut scan: Scan<'gc>) -> Result<Ex<'a, 'gc>, ExpandError> {
+        while let Some(next) = scan.queue.pop() {
+            let form = match next {
+                Queued::Form(form) => form,
+                Queued::EndNotes(count) => {
+                    scan.notes.truncate(scan.notes.len() - count);
+                    continue;
+                }
+            };
+            let head = match self.head(form)? {
+                Head::Noted(notes, head) => {
+                    scan.queue.push(Queued::EndNotes(notes.len()));
+                    for note in notes {
+                        scan.notes.push(self.read_note(note)?);
+                    }
+                    *head
+                }
+                head => head,
+            };
+            match head {
                 Head::Define(form) => {
                     let (id, value) = self.definition(form)?;
                     scan.defined.push(id);
                     scan.names.push(id);
                     let var = self.local(id)?;
+                    self.note_locals(var, &scan.notes)?;
                     if self.names_kind(value)? {
                         self.kinds.insert(var);
                     }
-                    scan.items.push(Item::Define(var, value, self.typed));
-                }
-                Head::TypedDefine(form) => {
-                    let (id, value, ty) = self.typed_definition(form)?;
-                    scan.defined.push(id);
-                    scan.names.push(id);
-                    let var = self.local(id)?;
-                    let ty = self.type_data(ty)?;
-                    self.written.locals(&[var], vec![ty]);
-                    scan.items.push(Item::Define(var, value, true));
+                    scan.items.push(Item::Define(var, value));
                 }
                 Head::DefineSyntax(form) => {
                     let (id, expr) = self.syntax_definition(form)?;
@@ -1232,9 +1331,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::TypedStruct(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
-                Head::BeginForSyntax(_) => return Err(self.error(ExpandErrorKind::Definition, form)),
-                Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
+                Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::BeginForSyntax(_) | Head::Noted(..) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Begin(forms) => scan.queue.extend(Queued::all(forms)),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),
             }
         }
@@ -1256,17 +1355,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Expands the remaining `items` of a body and adds a binding for each to `binds`. An expression is bound to a fresh variable. The result is a `Core::Letrec` of `binds` around the
     /// `last` expression.
     fn defines(&mut self, mut items: std::vec::IntoIter<Item>, mut binds: Vec<(Var, Core<'gc>)>, last: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let (var, value, typed) = match items.next() {
+        let (var, value) = match items.next() {
             None => return Self::expr(last, move |_, last| Ok(Step::Done(Core::Letrec(binds, Box::new(last))))),
-            Some(Item::Define(var, value, typed)) => (var, value, typed),
-            Some(Item::Expr(expr)) => (self.fresh(), expr, self.typed),
+            Some(Item::Define(var, value)) => (var, value),
+            Some(Item::Expr(expr)) => (self.fresh(), expr),
         };
-        let outer = std::mem::replace(&mut self.typed, typed);
-        Self::expr(value, move |this, mut core| {
-            this.typed = outer;
-            if typed && !outer && this.engine.has_notes() {
-                core = this.noted(value, Noted::Typed, core);
-            }
+        Self::expr(value, move |this, core| {
             binds.push((var, core));
             this.defines(items, binds, last)
         })

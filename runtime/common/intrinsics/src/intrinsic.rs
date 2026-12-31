@@ -666,6 +666,12 @@ pub enum Intrinsic {
     /// `(free-identifier=? a b)`: returns `#t` if identifiers `a` and `b` resolve to the same lexical
     /// or top-level binding in their respective lexical environments.
     #[op("free-identifier=?", 2)] FreeIdentifierEq,
+    /// `(syntax-note id key)`: returns the datum of the note `key` on the identifier `id`, or else on what it
+    /// refers to, as syntax, `#t` for a note without a datum, or `#f` without such a note.
+    #[op("syntax-note", 2)] SyntaxNote,
+    /// `(syntax-with-note stx key datum form)`: returns the syntax `stx` with a note, without a datum if
+    /// `datum` is `#t`. A note on anything but an identifier is written with the identifier `form`.
+    #[op("syntax-with-note", 4)] SyntaxWithNote,
     /// `(generate-temporaries list name)`: generates a list of fresh temporary identifiers
     /// corresponding to the elements of `list`, each tagged with a unique scope to prevent
     /// unintended capture; identifiers take their base symbol from the corresponding element (if an

@@ -82,6 +82,11 @@ impl SyntaxArea {
             }
             Intrinsic::BoundIdentifierEq => Value::boolean(SyntaxObjects(mc).same_identifier(operands.get(0), operands.get(1), fuel)?),
             Intrinsic::FreeIdentifierEq => Value::boolean(SyntaxObjects(mc).same_binding(operands.get(0), operands.get(1))?),
+            Intrinsic::SyntaxNote => SyntaxObjects(mc).note(operands.get(0), operands.get(1), fuel)?,
+            Intrinsic::SyntaxWithNote => {
+                let noted = SyntaxObjects(mc).with_note(operands.get(0), operands.get(1), operands.get(2), operands.get(3), fuel)?;
+                fuel.made(mc, noted)
+            }
             Intrinsic::GenerateTemporaries => {
                 let temporaries = SyntaxObjects(mc).temporaries(operands.get(0), operands.get(1), fuel)?;
                 fuel.made(mc, temporaries)

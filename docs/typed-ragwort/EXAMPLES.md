@@ -6,7 +6,7 @@ Companion to [SPEC.md](SPEC.md). Shows how opt-in-per-`define:` typed functions,
 
 ## 1. Plain `define` (Untyped) + Opt-In `define:` in the Same File
 
-Plain `(define ...)` stays 100% untouched dynamic Scheme (no module headers needed). Add `:` (`define:`) to opt any definition into strict static checking:
+Plain `(define ...)` stays 100% untouched dynamic Scheme (no module headers needed). Require `scheme/typed` and add `:` (`define:`) to opt any definition into strict static checking:
 
 ```scheme
 ;; Plain `define` — traditional untyped Scheme, works 100% unchanged!

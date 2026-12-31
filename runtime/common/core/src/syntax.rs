@@ -14,6 +14,7 @@ use ragwort_common_types::vector::{AnyVector, Vectors};
 use crate::Fault;
 use crate::objects::Module;
 use crate::equal::PER_FUEL;
+use crate::syntax_case::SyntaxCase;
 use crate::Fuel;
 
 /// Operations on syntax objects: `SyntaxObjects(mc).to_datum(value, fuel)`.
@@ -29,7 +30,7 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
     /// Returns the immediate datum wrapped by syntax object `value` (a symbol, list or vector of syntax objects, or literal datum), or `Fault::WrongType` if `value` is not syntax (implements `syntax-e`).
     pub fn unwrap(self, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
         let mc = self.0;
-        Ok(Syntax::of(value).ok_or(Fault::WrongType)?.datum(mc))
+        Ok(Syntax::of(value).ok_or(Fault::WrongType)?.opened(mc)?)
     }
 
     /// Recursively unwraps all syntax objects in `value` to construct a raw Scheme datum (implements `syntax->datum`).
@@ -50,7 +51,10 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
                 }
             };
             walk.charge(1)?;
-            let node = Syntax::of(node).map_or(node, |syntax| syntax.datum(mc));
+            let node = match Syntax::of(node) {
+                Some(syntax) => syntax.opened(mc)?,
+                None => node,
+            };
             if Pair::of(node).is_some() {
                 let at = todo.len();
                 let mut rest = node;
@@ -58,7 +62,10 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
                 while let Some(pair) = Pair::of(rest) {
                     walk.charge(1)?;
                     todo.push(Step::Visit(pair.head(mc)));
-                    rest = Syntax::of(pair.tail(mc)).map_or(pair.tail(mc), |syntax| syntax.datum(mc));
+                    rest = match Syntax::of(pair.tail(mc)) {
+                        Some(syntax) => syntax.opened(mc)?,
+                        None => pair.tail(mc),
+                    };
                     count += 1;
                 }
                 let tail = rest != Value::NULL;
@@ -170,7 +177,7 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
     /// Compares expander-assigned binding metadata:
     ///
     /// - Local bindings use unique objects and keywords use symbols; these match by value identity.
-    /// - Module-level bindings use a 2-element vector `#(module name)`, matching when both elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
+    /// - Module-level bindings use a vector `#(module name notes)`, matching when the first two elements are equal. Unresolved or still-expanding bindings have a non-`Module` first element and match by `name` alone.
     ///
     /// Identifiers with no binding metadata compare by symbol name.
     pub fn same_binding(self, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {
@@ -192,10 +199,91 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
         })
     }
 
-    /// Extracts `(module, name)` from a 2-element module-level binding vector.
+    /// Returns the datum of the note `key` on the identifier `id`, or else on the variable that `id` refers to, as syntax (implements `syntax-note`). Returns `#t` for a note without
+    /// a datum, and `#f` if there is no such note. The last note added counts.
+    ///
+    /// The last element of a binding vector is the list of the notes, each a pair of its key and its datum. The vector of a local variable has only that element.
+    pub fn note(self, id: Value<'gc>, key: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let syntax = Syntax::of(id).filter(|_| self.is_identifier(id)).ok_or(Fault::WrongType)?;
+        if Symbol::of(key).is_none() {
+            return Err(Fault::WrongType);
+        }
+        let mut own = syntax.notes(mc);
+        while let Some(pair) = Pair::of(own) {
+            fuel.spend(1)?;
+            let (name, datum) = self.note_parts(pair.head(mc))?.ok_or(Fault::Malformed)?;
+            if name == key {
+                return Ok(datum.unwrap_or(Value::TRUE));
+            }
+            own = pair.tail(mc);
+        }
+        let Some(binding) = syntax.binding(mc).and_then(AnyVector::of) else { return Ok(Value::FALSE) };
+        let mut notes = binding.len(mc).checked_sub(1).and_then(|last| binding.get(mc, last)).unwrap_or(Value::NULL);
+        while let Some(pair) = Pair::of(notes) {
+            fuel.spend(1)?;
+            if let Some(note) = Pair::of(pair.head(mc))
+                && note.head(mc) == key
+            {
+                return Ok(note.tail(mc));
+            }
+            notes = pair.tail(mc);
+        }
+        Ok(Value::FALSE)
+    }
+
+    /// Returns the key and the datum of `note`, or `None` if it is neither `(key)` nor `(key datum)`.
+    fn note_parts(self, note: Value<'gc>) -> Result<Option<(Value<'gc>, Option<Value<'gc>>)>, Fault> {
+        let mc = self.0;
+        let Some((parts, _)) = SyntaxCase(mc).list_items(note)? else { return Ok(None) };
+        let Some((&key, rest)) = parts.split_first() else { return Ok(None) };
+        let key = Syntax::of(key).filter(|_| self.is_identifier(key) && rest.len() <= 1);
+        Ok(key.map(|key| (key.datum(mc), rest.first().copied())))
+    }
+
+    /// Returns `value` with the note `(key datum)`, or `(key)` if `datum` is `#t` (implements `syntax-with-note`). Symbols in `datum` mean what they mean where `value` is. See
+    /// [`SyntaxObjects::with_notes`] for `form`.
+    pub fn with_note(self, value: Value<'gc>, key: Value<'gc>, datum: Value<'gc>, form: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        if Symbol::of(key).is_none() || Syntax::of(value).is_none() || !self.is_identifier(form) {
+            return Err(Fault::WrongType);
+        }
+        let mut parts = vec![self.to_syntax(form, key, fuel)?];
+        if datum != Value::TRUE {
+            parts.push(self.to_syntax(value, datum, fuel)?);
+        }
+        let note = Pairs::new(mc).list(&parts)?;
+        self.with_notes(value, &[note], form)
+    }
+
+    /// Returns `value` with `notes` in front of its other notes. On an identifier they become a part of it. Any other `value` is put into the list `(form note value)` for each note,
+    /// where `form` is the identifier `rg/note`. A template can make a list that is no note, which is a [`Fault::Syntax`].
+    pub fn with_notes(self, value: Value<'gc>, notes: &[Value<'gc>], form: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        let mc = self.0;
+        let pairs = Pairs::new(mc);
+        for &note in notes {
+            if self.note_parts(note)?.is_none() {
+                return Err(Fault::Syntax);
+            }
+        }
+        if let Some(id) = Syntax::of(value).filter(|_| self.is_identifier(value)) {
+            let notes = pairs.list_with_tail(notes.iter().copied(), id.notes(mc))?;
+            return Ok(id.with_notes(mc, notes)?.value(mc));
+        }
+        let context = Syntax::of(form).and_then(|form| form.context(mc));
+        let meta = SyntaxMeta::new(mc, SyntaxKind::List, context, None)?;
+        let span = Syntax::of(value).map(|syntax| syntax.span(mc)).unwrap_or_default();
+        let mut made = value;
+        for &note in notes.iter().rev() {
+            made = Syntax::new(mc, pairs.list(&[form, note, made])?, span, Some(meta))?.value(mc);
+        }
+        Ok(made)
+    }
+
+    /// Extracts `(module, name)` from a module-level binding vector.
     fn named(self, binding: Value<'gc>) -> Option<(Value<'gc>, Value<'gc>)> {
         let mc = self.0;
-        let vector = AnyVector::of(binding).filter(|vector| vector.len(mc) == 2)?;
+        let vector = AnyVector::of(binding).filter(|vector| vector.len(mc) == 3)?;
         Some((vector.get(mc, 0)?, vector.get(mc, 1)?))
     }
 
@@ -224,7 +312,7 @@ impl<'gc> SyntaxObjects<'_, 'gc> {
                 temporaries.push(Syntax::new(mc, named, span, Some(meta))?.value(mc));
                 at = pair.tail(mc);
             } else if let Some(rest) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)) {
-                at = rest.datum(mc);
+                at = rest.opened(mc)?;
             } else if at == Value::NULL {
                 break;
             } else {

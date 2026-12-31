@@ -45,9 +45,10 @@ use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::string::chars;
 use ragwort_common_types::table::Shape;
 use ragwort_compiler::front::Core;
-use ragwort_compiler::front::table_types::{Declaration, Declared, Planned};
+use ragwort_compiler::front::table_types::{Declaration, Declared, Member, Planned};
 
 use crate::expand::{Binding, Expander};
+use crate::core_data::Field;
 use crate::expander::Expand;
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
@@ -55,7 +56,7 @@ use crate::{ExpandError, ExpandErrorKind};
 /// The parsed parts of an `enum` form.
 struct EnumForm {
     name: Stx,
-    /// The name of each variant, and the names of its fields.
+    /// The name of each variant, and its fields.
     variants: Vec<(Stx, Vec<Stx>)>,
     /// The expression of `#:meta`, if the form has one.
     meta: Option<Stx>,
@@ -88,14 +89,21 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(self.engine.tree.id(symbol, scopes, self.engine.tree.span(from))?)
     }
 
+    /// Fails if `stx`, which stands where a form introduces a name, is not a name.
+    fn check_name(&mut self, stx: Stx) -> Result<(), ExpandError> {
+        if self.is_id(stx) {
+            Ok(())
+        } else {
+            Err(self.not_a_name(stx))
+        }
+    }
+
     /// Parses `form`, a `define-table-type` form.
     fn type_form(&mut self, form: Stx) -> Result<Form, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let &[_, name, list, ref options @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
-        if !self.is_id(name) {
-            return Err(self.not_a_name(name));
-        }
+        self.check_name(name)?;
         let specs = match self.engine.tree.view(list)? {
             View::List(specs, None) => specs,
             View::Datum(Value::NULL) => Vec::new(),
@@ -107,7 +115,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 (spec, false)
             } else {
                 match *self.proper(spec)?.as_slice() {
-                    [id, option] if self.is_id(id) && self.keyword_name(option).as_deref() == Some("mutable") => (id, true),
+                    [name, option] if self.keyword_name(option).as_deref() == Some("mutable") => {
+                        self.check_name(name)?;
+                        (name, true)
+                    }
                     _ => return Err(self.not_a_name(spec)),
                 }
             };
@@ -143,25 +154,36 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let parts = self.type_form(form)?;
         let mc = self.engine.mc;
         let mut fields = Vec::with_capacity(parts.fields.len());
-        for &(id, mutable) in &parts.fields {
-            let name = self.engine.tree.symbol(id).expect("an identifier").value(mc);
+        for &(field, mutable) in &parts.fields {
+            let name = self.engine.tree.symbol(field).expect("an identifier").value(mc);
             fields.push(Declaration { name, mutable });
         }
         let name = self.engine.tree.symbol(parts.name).expect("an identifier").value(mc);
         let planned = Planned::new(mc, name, &fields, parts.constructor).map_err(|error| self.module_error(error, form))?;
-        let declared = self.define_members(planned, &[parts.name], index)?;
-        self.written.mutable_fields(parts.fields.iter().map(|&(_, mutable)| mutable));
-        Ok((declared, parts.meta))
+        let mut fields = Vec::with_capacity(parts.fields.len());
+        for (field, mutable) in parts.fields {
+            fields.push(Field { name: field, mutable });
+        }
+        Ok((self.define_members(planned, &[parts.name], vec![fields], index)?, parts.meta))
     }
 
-    /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it.
-    fn define_members(&mut self, planned: Planned<'gc>, names: &[Stx], index: u32) -> Result<Declared<'gc>, ExpandError> {
+    /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it, and `fields` the fields of each. The notes on a
+    /// name go to the variable that the name is.
+    fn define_members(&mut self, planned: Planned<'gc>, names: &[Stx], fields: Vec<Vec<Field>>, index: u32) -> Result<Declared<'gc>, ExpandError> {
         let mut slots = Vec::with_capacity(planned.members.len());
         for (name, number, _) in &planned.members {
             let id = self.named_after(names[*number], name)?;
-            slots.push(self.define_top(id, index)?);
+            slots.push(self.define_variable(id, index)?);
         }
-        self.written.declared(&planned, &slots);
+        // A note can name any of the variables.
+        for (&slot, &(_, number, member)) in slots.iter().zip(&planned.members) {
+            if matches!(member, Member::Name | Member::Make) {
+                let notes = self.notes_on(names[number])?;
+                self.note_slots(slot, &notes)?;
+            }
+            self.note_defined(slot)?;
+        }
+        self.written.declared(&planned, &slots, fields);
         Ok(planned.declare(&mut self.engine.module, slots))
     }
 
@@ -170,9 +192,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let items = self.proper(form)?;
         let &[_, name, ref rest @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
-        if !self.is_id(name) {
-            return Err(self.not_a_name(name));
-        }
+        self.check_name(name)?;
         let (mut variants, mut names) = (Vec::with_capacity(rest.len()), Vec::with_capacity(rest.len()));
         let mut rest = rest.iter().copied().peekable();
         while let Some(variant) = rest.next_if(|&item| self.engine.tree.keyword(item).is_none()) {
@@ -184,12 +204,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 if parts.is_empty() {
                     return Err(self.error(BAD, variant));
                 }
-                for &part in &parts {
-                    if !self.is_id(part) {
-                        return Err(self.not_a_name(part));
-                    }
+                let mut fields = Vec::with_capacity(parts.len() - 1);
+                for part in parts.split_off(1) {
+                    self.check_name(part)?;
+                    fields.push(part);
                 }
-                let fields = parts.split_off(1);
+                self.check_name(parts[0])?;
                 self.distinct(&fields)?;
                 (parts[0], fields)
             };
@@ -219,19 +239,24 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let parts = self.enum_parts(form)?;
         let mc = self.engine.mc;
         let prefix = self.text(parts.name).expect("an identifier");
+        let enum_name = parts.name;
         let (mut names, mut variants) = (vec![parts.name], Vec::with_capacity(parts.variants.len()));
-        for (id, fields) in parts.variants {
-            let text = self.text(id).expect("an identifier");
-            let mut symbols = Vec::with_capacity(fields.len());
+        // The enum itself has no fields.
+        let mut noted = vec![Vec::new()];
+        for (named, fields) in parts.variants {
+            let text = self.text(named).expect("an identifier");
+            let (mut symbols, mut kept) = (Vec::with_capacity(fields.len()), Vec::with_capacity(fields.len()));
             for field in fields {
                 symbols.push(self.engine.tree.symbol(field).expect("an identifier").value(mc));
+                kept.push(Field { name: field, mutable: false });
             }
             variants.push((self.symbol(&format!("{prefix}:{text}"))?.value(mc), symbols));
-            names.push(id);
+            names.push(named);
+            noted.push(kept);
         }
-        let name = self.engine.tree.symbol(parts.name).expect("an identifier").value(mc);
+        let name = self.engine.tree.symbol(enum_name).expect("an identifier").value(mc);
         let planned = Planned::enumeration(mc, name, &variants, parts.constructor).map_err(|error| self.module_error(error, form))?;
-        Ok((self.define_members(planned, &names, index)?, parts.meta))
+        Ok((self.define_members(planned, &names, noted, index)?, parts.meta))
     }
 
     /// Returns the code of a declared `define-table-type` or `enum` form, which defines each of its variables.

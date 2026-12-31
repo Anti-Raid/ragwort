@@ -1,4 +1,6 @@
-use super::{Callable, Prim};
+use super::{Callable, Core, Guard, Note, Prim};
+use ragwort_common_types::gc::Value;
+use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_core::ExpectedArity;
 use ragwort_common_core::host::{HostDef, HostFlags};
 
@@ -37,4 +39,49 @@ fn only_a_name_that_is_taken_clashes() {
     // `rg/host` finds only host calls, so they can share a name with a primitive.
     assert_eq!(Callable::new(&[STANDARD, REQUEST]).clash(), None);
     assert_eq!(Callable::new(&[TEXT, TEXT]).clash(), Some("shout"));
+}
+
+impl Core<'_> {
+    /// Returns the same code with a note, and a note with only a place, around every expression.
+    pub(crate) fn with_notes(mut self) -> Self {
+        let mut todo = vec![&mut self];
+        while let Some(core) = todo.pop() {
+            let value = std::mem::replace(core, Core::Quote(Value::VOID));
+            let placed = Core::Note(Box::new(Note { span: SyntaxSpan::default(), note: None, value }));
+            *core = Core::Note(Box::new(Note { span: SyntaxSpan::default(), note: Some(Value::NULL), value: placed }));
+            let Core::Note(outer) = core else { continue };
+            let Core::Note(inner) = &mut outer.value else { continue };
+            match &mut inner.value {
+                Core::Quote(_) | Core::Ref(_) | Core::Import(_) => {}
+                Core::Continue(_, parts, _) | Core::Intrinsic(_, parts, _) | Core::ApplyIntrinsic(_, parts, _) => todo.extend(parts),
+                Core::Loop(_, binds, body) | Core::Let(binds, body) | Core::Letrec(binds, body) => {
+                    todo.extend(binds.iter_mut().map(|(_, value)| value));
+                    todo.push(body);
+                }
+                Core::Block(_, body) | Core::Break(_, body, _) | Core::Set(_, body) => todo.push(body),
+                Core::Receive(_, producer, body) => todo.extend([&mut **producer, &mut **body]),
+                Core::Guard(guard) => {
+                    let Guard { body, handler, .. } = &mut **guard;
+                    todo.extend([body, handler]);
+                }
+                Core::If(test, then, other) => todo.extend([&mut **test, &mut **then, &mut **other]),
+                Core::Switch(index, arms, other) => {
+                    todo.extend([&mut **index, &mut **other]);
+                    todo.extend(arms);
+                }
+                Core::App(procedure, args, _) => {
+                    todo.push(procedure);
+                    todo.extend(args);
+                }
+                Core::Lambda(lambda) => todo.push(&mut lambda.body),
+                Core::CaseLambda(case) => todo.extend(case.clauses.iter_mut().map(|clause| &mut *clause.body)),
+                Core::OptionalLambda(lambda) => {
+                    todo.extend(lambda.params.iter_mut().filter_map(|formal| formal.default.as_mut()));
+                    todo.push(&mut lambda.body);
+                }
+                Core::Note(note) => todo.push(&mut note.value),
+            }
+        }
+        self
+    }
 }

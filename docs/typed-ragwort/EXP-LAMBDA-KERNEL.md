@@ -605,9 +605,13 @@ is not.
 runtime depends on `runtime/typechk` or `runtime/typekernel`. While the type system is being worked on, it stays outside of ragwort's core, but "still parsed in expander so optimizer can
 just use core form".
 
-**The syntax is in the expander** (`runtime/scheme/base/src/typed_syntax.rs`, built 2026-12-31): `define:`, `typed-lambda`, `struct:`, `the`, and `[name Type]` for parameters and `let`
-bindings in typed code. The expander finds the types and leaves them out. So typed code runs like code without types. `int?` and
-`float?` are in the library `scheme/typed`, which `scheme` leaves out. Not read yet: `enum:`, `declare`, `inst`, `assert-type`, `(rg/typed)`, type variables, and the types of `make-effect`.
+**The syntax is a library of Scheme macros**, `runtime/scheme/base/prelude/typed.rg` (built 2026-12-31): `define:`, `typed-lambda`, `struct:`, `the`, and its own `lambda`, `case-lambda`,
+`let`, `let*`, `letrec` and `letrec*`, which take `[name Type]`. They write each type as a note and leave the rest as it is, so typed code runs like code without types. The core knows
+notes, not types. The library also has `int?` and `float?`. A typed module requires `scheme/typed`, which `scheme` leaves out. Not read yet: `enum:`, `declare`, `inst`, `assert-type`,
+`(rg/typed)`, type variables, and the types of `make-effect`.
+
+- In such a module, `[x N]` in any `lambda` is a parameter with the type `N` if `N` starts with a capital letter. `define` stays that of untyped code, also inside a `define:`.
+- Typed code loads in about 1.4 times the time of the same code without types for a small procedure (52 and 37 microseconds), and 1.13 times for one with about 80 names and numbers (151 and 133). The version in Rust before it took 1.9 times.
 
 **`ragwort-optimizer` is not built yet.** The user does not want a second copy of the runtime (2026-12-31), so linking the runtime into a file of the optimizer's own is out. The user
 approved this design on 2026-12-31, also since it "allows for plugins on top of ragwort":
@@ -617,6 +621,14 @@ approved this design on 2026-12-31, also since it "allows for plugins on top of 
   2026-12-31:** `gch_expand_module`, `Host::expand`, and the format in `CORE-FORMS.md`.
 - The data has the places in the source and the types that are written there. The types are syntax: names with what they refer to, and lists. The core does not know what they mean, so the
   type system can change alone. Nothing is made for them in a normal load.
+- **Types are notes** (user, 2026-12-31: "i want macros to be able to see types etc too", "macros can leave notes too", "w/ like rg/note form etc"). `#^(key datum)` puts a note on what follows, macros read
+  the notes on a name with `syntax-note`, and the compiler ignores them. Macros see types that are written, also of imports. Types that have to be worked out are for the optimizer, since the
+  checker is not in the runtime. See `runtime/scheme/base/src/notes.rs`.
+- **A note on a name is a part of the name**, like a mark, so macros see plain names (user: "can those be attributes on a datum (datum marks so to speak)"). A note on anything else is the
+  form `rg/note`, since a macro that takes a list apart would lose a mark on it. The reader writes both for `#^(key datum) x`, and `#^"text" x` is a `doc` note. This replaced `rg/doc` and
+  its short form `~` (user: "yes, drop ~, do we even need rg/doc").
+- **The data stays lists** (user: "lists are prob better then as a serialization format if they can be read cross-lang/directly from linear memoruy"). A schema file is to name the parts of each kind of
+  expression, and a Rust crate is to read the lists into an enum. Proposal, not built.
 - The checker reads the core forms in place of `front.rs`. `and`, `or` and named `let` are found again by their shapes.
 - To expand a module, the modules that it requires must have run, as in a normal load. So checking runs the top-level code of required modules, in the sandbox.
 

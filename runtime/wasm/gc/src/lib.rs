@@ -316,26 +316,24 @@ impl Runtime {
     fn collect_keeping(&mut self, work: Work) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
-        let collected: Result<(), i32> = self.arena.mutate(|mc| {
+        self.arena.mutate(|mc| {
             let mut kept = Vec::with_capacity(count);
             for index in 0..count {
                 let bits = HELD.with(|held| held[index].get());
-                kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
+                kept.push(mc.keep(Value::from_bits(bits)));
             }
             for bits in intrinsics::origin_arguments() {
-                kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
+                kept.push(mc.keep(Value::from_bits(bits)));
             }
             match work {
                 Work::Full => mc.collect_nonmoving(),
                 Work::Due => mc.maybe_collect_nonmoving(),
             };
-            Ok(())
         });
         if let Some(arena) = self.alone() {
             arena.free_refunded();
         }
         let status = self.collected(settled, OK);
-        collected?;
         if status < 0 {
             return Err(-status);
         }

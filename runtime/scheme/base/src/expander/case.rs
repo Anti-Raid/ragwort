@@ -143,7 +143,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(match *shape.nodes.last().expect("a template's root") {
             Template::Const(at) => Core::Quote(parts[at as usize]),
             Template::Var(_) => local(used[0].0),
-            Template::Seq { .. } => {
+            Template::Seq { .. } | Template::Noted { .. } => {
                 shape.depths = used.iter().map(|&(_, depth)| depth).collect();
                 let template = Core::Quote(SyntaxCase(self.mc).template(shape, &parts)?);
                 let args = std::iter::once(template).chain(used.iter().map(|&(var, _)| local(var)));
@@ -174,6 +174,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             Item(Stx, u32, u32),
             /// Builds a list or vector from its compiled items. `start` holds the lengths of `parts` and of the shape's nodes, items and slots before the items were compiled.
             Seq { t: Stx, ellipses: Vec<u32>, tail: bool, vector: bool, start: (usize, usize, usize, usize) },
+            /// Puts the notes compiled last on the identifier compiled before them. `t` is the identifier with its notes, and `start` is as in `Seq`.
+            Noted { t: Stx, start: (usize, usize, usize, usize) },
         }
         let mut shape = TemplateShape::default();
         let mut done: Vec<Made> = Vec::new();
@@ -190,6 +192,29 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     if ellipses > 0 && !made.slots.iter().any(|&slot| used[slot as usize].1 > nesting) {
                         return Err(self.error(ExpandErrorKind::BadSyntax, item));
                     }
+                    continue;
+                }
+                Task::Noted { t: template, start: (parts_at, nodes, items, slots) } => {
+                    let (notes, on) = (done.pop().expect("notes"), done.pop().expect("an identifier"));
+                    let escapes = notes.escapes || on.escapes;
+                    if notes.constant && on.constant && !escapes {
+                        parts.truncate(parts_at);
+                        shape.truncate(nodes, items, slots);
+                        parts.push(self.quote_pruned(template)?);
+                        done.push(Made { node: shape.add(Template::Const(index(&parts[..parts_at]))), slots: Vec::new(), constant: true, escapes: false });
+                        continue;
+                    }
+                    let mut all = on.slots;
+                    for slot in notes.slots {
+                        if !all.contains(&slot) {
+                            all.push(slot);
+                        }
+                    }
+                    let form = index(parts);
+                    let written = self.introduce("rg/note", template)?;
+                    parts.push(self.quote_pruned(written)?);
+                    let node = shape.add(Template::Noted { on: on.node, notes: notes.node, form });
+                    done.push(Made { node, slots: all, constant: false, escapes });
                     continue;
                 }
                 Task::Seq { t: template, ellipses, tail, vector, start: (parts_at, nodes, items, slots) } => {
@@ -232,6 +257,12 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
                     continue;
                 }
             };
+            if let Some(notes) = self.tree.notes(template)? {
+                let start = (parts.len(), shape.nodes.len(), shape.items.len(), shape.slots.len());
+                let id = self.tree.with_notes(template, None)?;
+                todo.extend([Task::Noted { t: template, start }, Task::Visit(notes, nesting, escaped), Task::Visit(id, nesting, escaped)]);
+                continue;
+            }
             let (items, tail, vector) = match self.tree.view(template)? {
                 View::Id if !escaped && self.is_ellipsis(template)? => return Err(self.error(ExpandErrorKind::BadSyntax, template)),
                 View::Id => {

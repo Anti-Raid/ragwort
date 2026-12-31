@@ -4,12 +4,16 @@
 //! identifiers resolve to base bindings (unshadowable by macro input), and per-step scope flips
 //! keep macro temporaries hygienic.
 
+use std::collections::HashSet;
+
+use ragwort_compiler::front::Core;
 use ragwort_compiler::front::steps::{self, Step};
 use ragwort_common_types::gc::Value;
 
+use crate::expander::Expand;
 use crate::expander::forms::CoreForm;
 
-use crate::expand::{Aux, Binding, Expander, Keyword, Macro};
+use crate::expand::{Aux, Binding, Ex, Expander, Keyword, Macro};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
@@ -19,6 +23,12 @@ enum Tag {
     Unquote,
     UnquoteSplicing,
     Quasiquote,
+}
+
+/// The bindings of a `with-syntax` in which each pattern is only a name.
+pub(crate) struct PatternNames {
+    names: Vec<Stx>,
+    values: Vec<Stx>,
 }
 
 /// Trampoline step for [`Expander::quasi`] (see [`steps`]).
@@ -387,8 +397,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut inits = Vec::new();
         for bind in self.proper(binds)? {
             match *self.proper(bind)?.as_slice() {
-                // The formals of the `lambda` take the type out.
-                [var, init] if self.bound_name(var).map(|(name, _)| self.is_id(name))? => {
+                [var, init] if self.is_id(var) => {
                     vars.push(var);
                     inits.push(init);
                 }
@@ -567,6 +576,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     ///   =>   (with-syntax ((t0 name) ((t1 ...) items)) (syntax (define t0 (list t1 ...))))
     /// ```
     ///
+    /// A note right before a `#,` goes on the variable, and so on what the expression gives, whether that is a name or a list.
+    ///
     /// A `quasisyntax` inside the template starts a level of its own. An `unsyntax` in it belongs to that level and stays as it is.
     fn quasisyntax(&mut self, stx: Stx, template: Stx) -> Result<Stx, ExpandError> {
         enum Task {
@@ -574,9 +585,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Done(Stx),
             List { at: Stx, count: usize, dotted: bool },
             Vector { at: Stx, count: usize },
+            /// Puts the last part made, a list of notes, on this identifier.
+            Notes(Stx),
         }
         let ellipsis = self.introduce("...", stx)?;
         let mut binds = Vec::new();
+        // The names of the variables that stand for the expressions.
+        let mut holes = HashSet::new();
         let mut done: Vec<Stx> = Vec::new();
         let mut todo = vec![Task::Visit(template, 0)];
         while let Some(task) = todo.pop() {
@@ -593,8 +608,20 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     } else {
                         None
                     };
+                    if let &[_, note, form] = items.as_slice()
+                        && self.is_hole(&holes, form)?
+                        && self.noted_form(at)?.is_some()
+                    {
+                        done.push(self.engine.tree.with_note(form, note)?);
+                        continue;
+                    }
                     let span = self.engine.tree.span(at);
                     done.push(self.engine.tree.list(&items, tail, span)?);
+                    continue;
+                }
+                Task::Notes(id) => {
+                    let notes = done.pop();
+                    done.push(self.engine.tree.with_notes(id, notes)?);
                     continue;
                 }
                 Task::Vector { at, count } => {
@@ -605,7 +632,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
             };
             let (items, tail, vector) = match self.engine.tree.view(part)? {
-                View::Id | View::Datum(_) => {
+                View::Id => {
+                    match self.engine.tree.notes(part)? {
+                        Some(notes) => todo.extend([Task::Notes(part), Task::Visit(notes, depth)]),
+                        None => done.push(part),
+                    }
+                    continue;
+                }
+                View::Datum(_) => {
                     done.push(part);
                     continue;
                 }
@@ -622,6 +656,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Some((Tag::Unquote, operand)) if depth == 0 => {
                     let variable = self.introduce(&format!("unsyntax{}", binds.len()), stx)?;
                     binds.push(self.list(&[variable, operand], part)?);
+                    holes.extend(self.engine.tree.symbol(variable).map(|name| name.value(self.engine.mc).to_bits()));
                     done.push(variable);
                     continue;
                 }
@@ -678,6 +713,44 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         let binds = self.list(&binds, stx)?;
         self.build(stx, "with-syntax", &[&[binds, quoted]])
+    }
+
+    /// Returns the names and the values of `binds`, the bindings of a `with-syntax`, if each pattern in them is only a name.
+    pub(crate) fn pattern_names(&mut self, binds: Stx) -> Result<Option<PatternNames>, ExpandError> {
+        let (mut names, mut values) = (Vec::new(), Vec::new());
+        for bind in self.proper(binds)? {
+            let &[name, value] = self.proper(bind)?.as_slice() else { return Err(self.error(ExpandErrorKind::BadSyntax, bind)) };
+            if !self.is_id(name) || self.engine.is_underscore(name)? || self.engine.is_ellipsis(name)? {
+                return Ok(None);
+            }
+            names.push(name);
+            values.push(value);
+        }
+        Ok(Some(PatternNames { names, values }))
+    }
+
+    /// Expands the `body` of the `with-syntax` form `stx`, where each name in `bound` is a pattern variable that stands for the value of its expression. There is nothing
+    /// to match, so the code only binds the values. A `quasisyntax` becomes this.
+    pub(crate) fn with_pattern_names(&mut self, stx: Stx, bound: PatternNames, body: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
+        let scope = self.engine.binding_scope()?;
+        let ids = self.scoped(&bound.names, scope)?;
+        self.distinct(&ids)?;
+        Self::exprs(bound.values, move |this, values| {
+            let mut binds = Vec::with_capacity(ids.len());
+            for (id, value) in ids.into_iter().zip(values) {
+                let var = this.fresh();
+                this.bind(id, Binding::Pattern { var, depth: 0 })?;
+                binds.push((var, value));
+            }
+            let body = this.scoped(&body, scope)?;
+            Self::body_then(stx, body, move |_, body| Ok(Step::Done(Core::Let(binds, Box::new(body)))))
+        })
+    }
+
+    /// Returns whether `stx` is one of the variables of [`Expander::quasisyntax`], whose names are `holes`.
+    fn is_hole(&mut self, holes: &HashSet<u64>, stx: Stx) -> Result<bool, ExpandError> {
+        let Some(name) = self.engine.tree.symbol(stx) else { return Ok(false) };
+        Ok(holes.contains(&name.value(self.engine.mc).to_bits()) && self.engine.tree.scopes_of(stx)? == self.engine.base)
     }
 
     /// Recognizes `(unsyntax x)`, `(unsyntax-splicing x)` and `(quasisyntax x)`, as [`Expander::tag`] does the forms of

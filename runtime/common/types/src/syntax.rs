@@ -362,7 +362,12 @@ impl<'gc> SyntaxMeta<'gc> {
         context: Option<SyntaxContext<'gc>>,
         origin: Option<SyntaxOrigin<'gc>>,
     ) -> Result<Self, OutOfMemory> {
-        Ok(Self(objects::SyntaxMeta::new(mc, kind.tag(), context.map(|inner| inner.0), origin.map(|inner| inner.0))?))
+        Ok(Self(objects::SyntaxMeta::new(mc, kind.tag(), context.map(|inner| inner.0), origin.map(|inner| inner.0), Value::NULL)?))
+    }
+
+    /// Returns this metadata with `notes` in place of its notes.
+    fn with_notes(self, mc: &Mutation<'gc>, notes: Value<'gc>) -> Result<Self, OutOfMemory> {
+        Ok(Self(objects::SyntaxMeta::new(mc, self.0.kind(mc), self.0.context(mc), self.0.origin(mc), notes)?))
     }
 
     /// Returns `None` if the stored tag is invalid.
@@ -378,6 +383,15 @@ impl<'gc> SyntaxMeta<'gc> {
         self.0.origin(mc).map(SyntaxOrigin)
     }
 }
+
+/// Makes the items of the syntax objects that [`Syntax::unopened`] made.
+pub trait SyntaxItems<'gc> {
+    /// Returns the datum of `syntax`: its list or vector of syntax objects.
+    fn items_of(&mut self, syntax: Syntax<'gc>) -> Result<Value<'gc>, OutOfMemory>;
+}
+
+/// Gets the datum of an unopened syntax object from the [`SyntaxItems`] of the code that is running. See [`Mutation::set_syntax_items`].
+pub type OpenSyntax = for<'gc> fn(&Mutation<'gc>, Syntax<'gc>) -> Result<Value<'gc>, OutOfMemory>;
 
 /// A datum and its span. Absent metadata means a literal without context or origin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -425,13 +439,58 @@ impl<'gc> Syntax<'gc> {
         Some(self.0.binding(mc)).filter(|&binding| binding != Value::FALSE)
     }
 
+    /// Returns the list of the notes that were written on this identifier itself, the newest first. Each is `(key)` or `(key datum)`, as a list or the syntax object of one, where
+    /// `key` is an identifier.
+    pub fn notes(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        self.metadata(mc).map_or(Value::NULL, |meta| meta.0.notes(mc))
+    }
+
+    /// Returns this identifier with `notes` in place of its notes. See [`Syntax::notes`].
+    pub fn with_notes(self, mc: &Mutation<'gc>, notes: Value<'gc>) -> Result<Self, OutOfMemory> {
+        let meta = match self.metadata(mc) {
+            Some(meta) => Some(meta.with_notes(mc, notes)?),
+            None => None,
+        };
+        Self::bound(mc, self.datum(mc), self.span(mc), meta, self.binding(mc))
+    }
+
     /// Returns `None` if the stored tag is invalid.
     pub fn kind(self, mc: &Mutation<'gc>) -> Option<SyntaxKind> {
         self.metadata(mc).map_or(Some(SyntaxKind::Literal), |meta| meta.kind(mc))
     }
 
+    /// Returns the datum as it is stored. Use [`Syntax::opened`] for the items of a list or vector.
     pub fn datum(self, mc: &Mutation<'gc>) -> Value<'gc> {
         self.0.datum(mc)
+    }
+
+    /// Creates the syntax object of a list or vector without its items, which [`Syntax::opened`] has made when something looks at them. Most of what a macro gets it only
+    /// passes on.
+    ///
+    /// Only the expansion that makes the object can make its items. So no code may get it that could keep it for longer.
+    pub fn unopened(mc: &Mutation<'gc>, span: SyntaxSpan<'gc>, meta: SyntaxMeta<'gc>) -> Result<Self, OutOfMemory> {
+        Self::new(mc, Value::BROKEN, span, Some(meta))
+    }
+
+    pub fn is_unopened(self, mc: &Mutation<'gc>) -> bool {
+        self.datum(mc) == Value::BROKEN
+    }
+
+    /// Returns the datum. Makes the items first if they are not made yet, and then keeps them.
+    pub fn opened(self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
+        if !self.is_unopened(mc) {
+            return Ok(self.datum(mc));
+        }
+        // No code has an unopened object outside of the expansion that made it.
+        let open = mc.syntax_items().ok_or(OutOfMemory)?;
+        let datum = open(mc, self)?;
+        self.set_items(mc, datum);
+        Ok(datum)
+    }
+
+    /// Stores `datum`, the items of an unopened list or vector.
+    pub fn set_items(self, mc: &Mutation<'gc>, datum: Value<'gc>) {
+        self.0.set_datum(mc, datum);
     }
 
     pub fn span(self, mc: &Mutation<'gc>) -> SyntaxSpan<'gc> {

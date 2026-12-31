@@ -53,7 +53,7 @@ fn without_a_collection_garbage_from_the_mutation_stays() {
     let mut arena = Arena::new(8 << 20, 1);
     let built = arena.mutate_and_collect(|mc| {
         garbage(mc, GARBAGE)?;
-        let head = mc.keep(Value::NULL)?;
+        let head = mc.keep(Value::NULL);
         build_kept(mc, &head, KEPT)
     });
     assert!(!matches!(built, Ok(Ok(()))), "the list fit without a collection: {built:?}");
@@ -66,7 +66,7 @@ fn a_collection_frees_the_garbage_of_its_mutation() {
     let built = arena.mutate_and_collect(|mc| {
         garbage(mc, GARBAGE)?;
         assert!(mc.collect_nonmoving());
-        let head = mc.keep(Value::NULL)?;
+        let head = mc.keep(Value::NULL);
         build_kept(mc, &head, KEPT)?;
         Ok::<_, OutOfMemory>(length(mc, head.get()))
     });
@@ -79,9 +79,9 @@ fn kept_values_survive_and_unreached_ones_die() {
     let mut arena = Arena::new(8 << 20, 1);
     arena
         .mutate_and_collect(|mc| {
-            let kept = mc.keep(pair(mc, Value::fixnum(1).expect("a small number"), Value::NULL)?)?;
+            let kept = mc.keep(pair(mc, Value::fixnum(1).expect("a small number"), Value::NULL)?);
             let watch = Watch::new(mc, Some(Pair::new(mc, Value::NULL, Value::NULL)?))?;
-            let watched = mc.keep(Value::object(mc, watch))?;
+            let watched = mc.keep(Value::object(mc, watch));
             assert!(mc.collect_nonmoving());
             assert!(watched.get().downcast::<Watch>(mc).expect("the kept watch").target(mc).is_none(), "an unreached pair survived");
             let first = kept.get().downcast::<Pair>(mc).expect("the kept pair").car(mc);
@@ -172,7 +172,7 @@ fn no_collection_inside_a_mutation_counts_as_a_move() {
     for full in [true, false] {
         let mut arena = Arena::new(8 << 20, 1);
         arena.mutate(|mc| {
-            let head = mc.keep(Value::NULL).expect("a slot");
+            let head = mc.keep(Value::NULL);
             build_kept(mc, &head, 20_000).expect("the list fits");
             mc.set_root(0, head.get());
         });

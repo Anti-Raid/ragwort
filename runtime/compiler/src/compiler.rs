@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::HostDef;
 use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_common_types::syntax::SyntaxItems;
 use ragwort_wasm_layout::objects::{LiteCode, WasmCaseClosure, WasmClosure, WasmContinuation};
 
 use crate::front::{CompileError, Compiled, Lowered, ir, module};
@@ -27,8 +28,8 @@ pub enum Called<'gc> {
 /// What the compiler asks of the runtime that it is part of.
 pub trait RuntimeAccess {
     /// Calls `procedure`, a closure or a program value whose module is finished, with `args`, and runs it to completion. Takes
-    /// what it used from `fuel`.
-    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault>;
+    /// what it used from `fuel`. `items` makes the items of the unopened syntax objects in `args`, if there are any.
+    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64, items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, Fault>;
 
     /// Returns the program vector of the form that made `procedure`, or `None` if it has none. The constants of the inline
     /// template of `procedure` are items of it, where `compile_form` put them after the form's own constants.
@@ -75,10 +76,10 @@ impl Compiler<'_> {
 
     /// Runs `procedure` with `args` to completion: a macro transformer, or the thunk of a form that this compiler compiled. Takes
     /// what it used from `fuel`.
-    pub fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+    pub fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64, items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, Fault> {
         match self {
-            Compiler::Wasm(compiler) => compiler.run(mc, procedure, args, fuel),
-            Compiler::Lite(compiler) => compiler.run(mc, procedure, args, fuel),
+            Compiler::Wasm(compiler) => compiler.run(mc, procedure, args, fuel, items),
+            Compiler::Lite(compiler) => compiler.run(mc, procedure, args, fuel, items),
         }
     }
 
@@ -161,11 +162,11 @@ impl<'r> WasmCompiler<'r> {
 
     /// Runs `procedure` with `args` to completion: a macro transformer, or the thunk of a form that this compiler compiled, whose
     /// module it finishes first. Takes what it used from `fuel`.
-    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64, items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, Fault> {
         if ProgramValue::of(mc, procedure).is_some_and(|program| program.bytes(mc).is_none()) {
             self.finish(mc).map_err(|_| Fault::OutOfMemory)?;
         }
-        self.runtime.run(mc, procedure, args, fuel)
+        self.runtime.run(mc, procedure, args, fuel, items)
     }
 
     /// Returns whether `value` is a procedure that the expander may call as a macro transformer.
@@ -240,7 +241,7 @@ pub(crate) struct NoRuntime;
 
 #[cfg(test)]
 impl RuntimeAccess for NoRuntime {
-    fn run<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>, _args: &[Value<'gc>], _fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+    fn run<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>, _args: &[Value<'gc>], _fuel: &mut u64, _items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, Fault> {
         Err(Fault::NotPending)
     }
 

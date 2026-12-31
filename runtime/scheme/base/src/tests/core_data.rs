@@ -48,13 +48,13 @@ fn code_as_data() {
     let mut repl = arena();
     for (text, forms) in [
         ("(define x 5)", "(define 0 (quote @ 5))"),
-        ("(define x 5) (define (f) (set! x 6) x)", "(define 0 (quote @ 5)) (define 1 (lambda @ (0 () #f #f (let #f (((0 #f #f) (set-variable @ 0 (quote @ 6)))) (variable @ 0)))))"),
-        ("(lambda (a [b a] . c) (set! a b))", "(expression (lambda @ (0 (((0 a #f)) ((1 b #f) (local @ 0))) (2 c #f) #f (set-local @ 0 (local @ 1)))))"),
-        ("(case-lambda ((a) a) (b b))", "(expression (case-lambda @ (0 (((0 a #f))) #f #f (local @ 0)) (1 () (1 b #f) #f (local @ 1))))"),
-        ("(letrec ((f (lambda () (f)))) f)", "(expression (letrec @ (((0 f #f) (lambda @ (0 () #f #f (call @ (local @ 0)))))) (local @ 0)))"),
+        ("(define x 5) (define (f) (set! x 6) x)", "(define 0 (quote @ 5)) (define 1 (lambda @ (0 () #f (let #f (((0 #f ()) (set-variable @ 0 (quote @ 6)))) (variable @ 0)))))"),
+        ("(lambda (a [b a] . c) (set! a b))", "(expression (lambda @ (0 (((0 a ())) ((1 b ()) (local @ 0))) (2 c ()) (set-local @ 0 (local @ 1)))))"),
+        ("(case-lambda ((a) a) (b b))", "(expression (case-lambda @ (0 (((0 a ()))) #f (local @ 0)) (1 () (1 b ()) (local @ 1))))"),
+        ("(letrec ((f (lambda () (f)))) f)", "(expression (letrec @ (((0 f ()) (lambda @ (0 () #f (call @ (local @ 0)))))) (local @ 0)))"),
         ("(rg/intr + 1 2.5)", "(expression (primitive @ intrinsic + (quote @ 1) (quote @ 2.5)))"),
-        ("(rg/loop l ((i 0)) (if (rg/intr < i 9) (rg/continue l 1) (rg/break l i)))", "(expression (loop @ 0 (((1 i #f) (quote @ 0))) (if @ (primitive @ intrinsic < (local @ 1) (quote @ 9)) (continue @ 0 (quote @ 1)) (break @ 0 (local @ 1)))))"),
-        ("(rg/block b (rg/break b 1))", "(expression (block @ 0 (break @ 0 (quote @ 1))))"),
+        ("(rg/loop l ((i 0)) (if (rg/intr < i 9) (rg/continue l 1) (rg/break l i)))", "(expression (note @ (macro rg/loop) (loop @ 0 (((1 i ()) (quote @ 0))) (if @ (primitive @ intrinsic < (local @ 1) (quote @ 9)) (note @ (macro rg/continue) (continue @ 0 (quote @ 1))) (note @ (macro rg/break) (break @ 0 (local @ 1)))))))"),
+        ("(rg/block b (rg/break b 1))", "(expression (note @ (macro rg/block) (block @ 0 (note @ (macro rg/break) (break @ 0 (quote @ 1))))))"),
         ("'(a #(1 \"s\" #\\x) . #nil)", "(expression (quote @ (a #(1 \"s\" #\\x) . #nil)))"),
         ("(car '(1))", "(expression (call @ (import #f scheme/list 0 car) (quote @ (1))))"),
         ("", ""),
@@ -71,35 +71,53 @@ fn code_as_data() {
 }
 
 #[test]
+fn notes_as_data() {
+    let mut repl = arena();
+    for (text, name, expected) in [
+        ("#^\"Text.\" (define (f #^(a b) x) #^(c) x)", "forms", "(define 0 (lambda @ (0 (((0 x ((a b))))) #f (note @ (c) (local @ 0)))))"),
+        ("#^\"Text.\" (define x 5) #^(a car) (define #^(b x) y 5)", "variables", "(x ((doc \"Text.\")) #f) (y ((a #(car scheme/list 0)) (b #(x #t 0))) #f)"),
+        ("(struct #^(a) p (#^\"Text.\" x [#^(b) y #:mutable] [#^(c) #^(d) z #:mutable]) #:no-constructor)", "types",
+            "(table p 1 0 2 #f ((x ((doc \"Text.\")) #f) (y ((b)) #t) (z ((c) (d)) #t)))"),
+        ("(enum E (#^(a) V #^(b) x) #^(c) U)", "types", "(enum E 0 0 1 #f ()) (variant E:V 3 2 4 #t ((x ((b)) #f))) (variant E:U 6 5 7 #t ())"),
+        ("(enum #^(d) E (#^(a) V #^(b) x) #^(c) U)", "variables",
+            "(E ((d)) #f) (E? () #f) (E:V-type () #f) (E:V ((a)) #f) (E:V? () #f) (E:U-type () #f) (E:U ((c)) #f) (E:U? () #f)"),
+        ("(define x 1) (define-syntax-rule (m) 1) (provide (rename-out [x y]) m car)", "provide", "(variable y 0) (syntax m) (import car scheme/list 0 car)"),
+    ] {
+        assert_eq!(found(&mut repl, text, name), expected, "{text}");
+    }
+}
+
+/// What the macros of `scheme/typed` leave.
+#[test]
 fn types_as_data() {
     let mut repl = arena();
     for (text, name, expected) in [
-        ("(define: (f [n Int] [m (List Int) '()] . r) -> (-> (Int) Int) n)", "forms",
-            "(define 0 (typed @ (lambda @ (0 (((0 n Int)) ((1 m (List Int)) (quote @ ()))) (2 r #f) (-> (Int) Int) (local @ 0)))))"),
+        ("(define: (f [n Int] [m (List Int) '()] . r) -> (-> (Int) Int?) n)", "forms",
+            "(define 0 (lambda @ (0 (((0 n ((type Int)))) ((1 m ((type (List Int)))) (quote @ ()))) (2 r ()) (note @ (type (-> (Int) (? Int))) (let @ () (local @ 0))))))"),
         ("(define: (f) (let (([a Int] 1) (b 2)) (the Int a)))", "forms",
-            "(define 0 (typed @ (lambda @ (0 () #f #f (let @ (((0 a Int) (quote @ 1)) ((1 b #f) (quote @ 2))) (the @ Int (local @ 0)))))))"),
-        ("(define: (f) (let loop (([i Int] 0)) (loop i)))", "forms",
-            "(define 0 (typed @ (lambda @ (1 () #f #f (call @ (letrec @ (((0 loop #f) (lambda @ (0 (((1 i Int))) #f #f (call @ (local @ 0) (local @ 1)))))) (local @ 0)) (quote @ 0))))))"),
-        // Only the code inside is typed.
+            "(define 0 (lambda @ (0 () #f (note @ (macro let) (let @ (((0 a ((type Int))) (quote @ 1)) ((1 b ()) (quote @ 2))) (note @ (macro the) (note @ (type Int) (local @ 0))))))))"),
         ("(define (f) (define: [x Int] 1) (typed-lambda ([y Int]) x))", "forms",
-            "(define 0 (lambda @ (1 () #f #f (letrec #f (((0 x Int) (typed @ (quote @ 1)))) (typed @ (lambda @ (0 (((1 y Int))) #f #f (local @ 0))))))))"),
+            "(define 0 (lambda @ (1 () #f (letrec #f (((0 x ((typed) (type Int))) (quote @ 1))) (note @ (macro typed-lambda) (note @ (typed) (lambda @ (0 (((1 y ((type Int))))) #f (local @ 0)))))))))"),
         // A type can name what comes later, and itself.
-        ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "variables", "(a #(B #t 2) #f) (B-type #f #f) (B #f #f) (B? #f #f)"),
-        ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "types", "(table B 2 1 3 #t ((b (? #(B #t 2)) #f) (c (List A) #t)))"),
-        ("(struct p (x (y #:mutable)) #:no-constructor)", "types", "(table p 1 0 2 #f ((x #f #f) (y #f #t)))"),
-        ("(enum E (V a) U)", "types", "(enum E 0 0 1 #f ()) (variant E:V 3 2 4 #t ((a #f #f))) (variant E:U 6 5 7 #t ())"),
-        ("(define x 1) (define-syntax-rule (m) 1) (provide (rename-out [x y]) m car)", "provide", "(variable y 0) (syntax m) (import car scheme/list 0 car)"),
+        ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "variables",
+            "(a ((typed) (type #(B #t 2))) #f) (B-type () #f) (B ((fields ((b (? #(B #t 2))) (c (List A) #:mutable)))) #f) (B? () #f)"),
+        ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "types", "(table B 2 1 3 #t ((b () #f) (c () #t)))"),
         // A name that is a variable is no name of the type system.
         ("(define: (f [a Int]) (let ((Int 1)) (the Int a)))", "forms",
-            "(define 0 (typed @ (lambda @ (0 (((0 a Int))) #f #f (let @ (((1 Int #f) (quote @ 1))) (the @ #(Int #f #f) (local @ 0)))))))"),
+            "(define 0 (lambda @ (0 (((0 a ((type Int))))) #f (note @ (macro let) (let @ (((1 Int ()) (quote @ 1))) (note @ (macro the) (note @ (type #(Int #f #f)) (local @ 0))))))))"),
     ] {
-        let data = data_of(&mut repl, text).expect("no limit stops it").unwrap_or_else(|problem| panic!("{text}: {problem}"));
-        let mut found = without_places(entry(&data, name));
-        if let Some(at) = found.find("scheme/list ") {
-            found = format!("{}0{}", &found[..at + 12], found[at + 12..].trim_start_matches(|digit: char| digit.is_ascii_digit()));
-        }
-        assert_eq!(found, expected, "{text}");
+        assert_eq!(found(&mut repl, &format!("(require scheme/typed) {text}"), name), expected, "{text}");
     }
+}
+
+/// Returns an entry of the data of `text` without places. The slot of a library's variable, which changes with the library, is 0.
+fn found(repl: &mut Repl, text: &str, name: &str) -> String {
+    let data = data_of(repl, text).expect("no limit stops it").unwrap_or_else(|problem| panic!("{text}: {problem}"));
+    let mut found = without_places(entry(&data, name)).replace(" (main () #f)", "");
+    if let Some(at) = found.find("scheme/list ") {
+        found = format!("{}0{}", &found[..at + 12], found[at + 12..].trim_start_matches(|digit: char| digit.is_ascii_digit()));
+    }
+    found
 }
 
 #[test]
@@ -110,7 +128,7 @@ fn places_are_exact() {
     let data = data_of(&mut repl, text).expect("no limit stops it").expect("it expands");
     let forms = entry(&data, "forms");
     assert_eq!((&text[39..48], &text[46..47], &text[49..59], &text[56..58]), ("(twice 7)", "7", "(and 1 'a)", "'a"));
-    assert!(forms.starts_with("(expression (call (0 39 48) (import"), "{forms}");
+    assert!(forms.starts_with("(expression (note (0 39 48) (macro twice) (call (0 39 48) (import"), "{forms}");
     assert!(forms.contains("(quote (0 46 47) 7)"), "{forms}");
     assert!(forms.contains("(quote (0 56 58) a)"), "{forms}");
     assert_eq!(entry(&data, "files"), "\"main.rg\"");
@@ -124,7 +142,7 @@ fn expanding_runs_no_form() {
     let data = data_of(&mut repl, text).expect("no limit stops it").expect("it expands");
     assert!(data.contains("(quote (0 68 73) 5)"), "{data}");
     // The same runtime still loads and runs code.
-    assert_eq!(eval_in(&mut repl, "(define: (f [n Int]) -> Int (+ n 1)) (f 2)"), Ok(Ok("3".into())));
+    assert_eq!(eval_in(&mut repl, "(require scheme/typed) (define: (f [n Int]) -> Int (+ n 1)) (f 2)"), Ok(Ok("3".into())));
 }
 
 #[test]
@@ -146,7 +164,7 @@ fn problems_and_limits() {
     let depth = 20_000;
     let deep = format!("(define x {}1{})", "(car ".repeat(depth), ")".repeat(depth));
     assert!(data_of(&mut repl, &deep).is_ok_and(|data| data.is_ok()));
-    let deep = format!("(define: [x {}Int{}] 1)", "(List ".repeat(depth), ")".repeat(depth));
+    let deep = format!("(rg/note (type {}Int{}) (define x 1))", "(List ".repeat(depth), ")".repeat(depth));
     assert!(data_of(&mut repl, &deep).is_ok_and(|data| data.is_ok()));
     let implicit: Vec<&Root> = repl.prelude.iter().collect();
     let wide = format!("(define x '({}))", "1 ".repeat(1000));

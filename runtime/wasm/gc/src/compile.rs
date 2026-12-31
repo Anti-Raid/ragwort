@@ -2,6 +2,7 @@
 //! phase-1 compile-time code and macro transformers through [`crate::calls`].
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::module::Modules;
@@ -18,11 +19,11 @@ use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
 
 use crate::coroutines::lite::Functions;
 use ragwort_compiler::{Compiler, RuntimeAccess, WasmCompiler};
-use ragwort_common_types::gc::{Charge, Gc, Mutation, Value};
+use ragwort_common_types::gc::{Charge, Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
+use ragwort_common_types::syntax::{Syntax, SyntaxItems, SyntaxSession};
 use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_scheme::{Error, Located, Source, expand_with, load_with};
@@ -324,10 +325,47 @@ impl Access {
     }
 }
 
+/// The expander that a running macro transformer gets its input from, as a pointer to a `&mut dyn SyntaxItems`. The intrinsics that open a syntax object are exports, which the
+/// transformer's code calls, so there is no other way to hand it to them.
+#[derive(Clone, Copy)]
+struct Items(NonNull<()>);
+
+thread_local! {
+    /// The expander of the innermost transformer that runs. [`Access::run`] sets it.
+    static ITEMS: Cell<Option<Items>> = const { Cell::new(None) };
+}
+
+impl Items {
+    /// Has the expander make the items of `syntax`.
+    #[allow(unsafe_code)]
+    fn open<'gc>(_mc: &Mutation<'gc>, syntax: Syntax<'gc>) -> Result<Value<'gc>, OutOfMemory> {
+        // Nothing may get the expander again while it works.
+        let running = ITEMS.take().ok_or(OutOfMemory)?;
+        // SAFETY: `Access::run` made the pointer from a `&mut dyn SyntaxItems` that it owns, and takes it out of `ITEMS` before it returns, so the reference is alive. It does not use the
+        // reference itself in between, and `ITEMS` is empty while this one exists, so there is no other. The runtime has one thread. The lifetime differs only in name: the
+        // expander and `syntax` belong to the one arena of the runtime, and nothing is freed or moved while a load runs.
+        let items = unsafe { running.0.cast::<&mut dyn SyntaxItems<'gc>>().as_mut() };
+        let datum = items.items_of(syntax);
+        ITEMS.set(Some(running));
+        datum
+    }
+}
+
 impl RuntimeAccess for Access {
-    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64, items: Option<&mut dyn SyntaxItems<'gc>>) -> Result<Called<'gc>, Fault> {
         let outer = mc.begin_work(fuel.saturating_mul(PER_FUEL));
-        let ran = Self::call(mc, procedure, args);
+        let ran = match items {
+            Some(mut items) => {
+                let running = Items(NonNull::from(&mut items).cast());
+                let outer_items = ITEMS.replace(Some(running));
+                let outer_open = mc.set_syntax_items(Some(Items::open));
+                let ran = Self::call(mc, procedure, args);
+                mc.set_syntax_items(outer_open);
+                ITEMS.set(outer_items);
+                ran
+            }
+            None => Self::call(mc, procedure, args),
+        };
         let spent = mc.end_work(outer);
         *fuel = fuel.saturating_sub(spent.div_ceil(PER_FUEL));
         ran.map_err(|status| match status {

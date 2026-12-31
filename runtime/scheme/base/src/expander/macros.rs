@@ -7,6 +7,7 @@
 //! identifies its binding, and its patterns and templates are VM values. If a transformer raises a syntax error
 //! and does not catch it, the expander reports bad syntax at the form that the error names.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use ragwort_compiler::front::{CompileError, Core};
@@ -22,6 +23,9 @@ use crate::expander::engine::{Binding, Engine};
 use crate::expander::scope::Op;
 use crate::expander::tree::Stx;
 use crate::expander::{ExpandError, ExpandErrorKind};
+
+/// The units of work that looking at one procedure that a macro calls counts as. See [`ragwort_common_types::gc::Mutation::spend_work`].
+const CALLED_WORK: u64 = 8;
 
 impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// Returns the identifier that the `define-syntax` form `form` binds, and the expression for its transformer.
@@ -43,7 +47,29 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.macros.push(transformer);
         self.macro_names.push(None);
         self.macro_refs.push(Vec::new());
+        let keeps_nothing = self.keeps_nothing(core);
+        self.macro_keeps_nothing.push(keeps_nothing);
         Ok(macro_index)
+    }
+
+    /// Returns whether `core`, the expansion of a transformer expression, is a procedure that keeps nothing of what it gets, and neither do the compile-time procedures that it calls.
+    fn keeps_nothing(&self, core: &Core<'gc>) -> bool {
+        // Code that runs during expansion reads no variables of the module.
+        let Some(callees) = core.keeps_nothing(self.mc).filter(|callees| callees.slots.is_empty()) else { return false };
+        let mut todo = callees.boxes;
+        let mut seen = HashSet::new();
+        while let Some(cell) = todo.pop() {
+            if !seen.insert(cell.to_bits()) {
+                continue;
+            }
+            let Some(called) = self.compile_keeps_nothing.get(&cell.to_bits()) else { return false };
+            // Many macros can call many procedures.
+            if self.mc.spend_work(CALLED_WORK * (called.len() as u64 + 1)).is_err() {
+                return false;
+            }
+            todo.extend(called);
+        }
+        true
     }
 
     /// Compiles and runs `core`, the expansion of `expr`, which is code of the form `at` that runs during expansion. Returns its value.
@@ -73,10 +99,18 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(index)
     }
 
-    /// Sets compile-time variable `index` to `value`.
-    pub fn set_compile_time(&mut self, index: u32, value: Value<'gc>) {
+    /// Sets compile-time variable `index` to `value`, the value of `core`.
+    pub fn set_compile_time(&mut self, index: u32, core: &Core<'gc>, value: Value<'gc>) {
         let cell = self.compile_vars[index as usize].downcast::<objects::Box>(self.mc).expect("a compile-time variable is a box");
         cell.set_value(self.mc, value);
+        if let Some(callees) = core.keeps_nothing(self.mc).filter(|callees| callees.slots.is_empty()) {
+            let cell = Value::object(self.mc, cell);
+            self.compile_keeps_nothing.insert(cell.to_bits(), callees.boxes);
+            // The other files of the module and other modules only learn whether it keeps nothing, not what it calls.
+            if self.keeps_nothing(core) {
+                self.module.set_compile_time_keeps_nothing(cell);
+            }
+        }
     }
 
     /// Returns the box of compile-time variable `index` as a constant, for the code of the reference `id`. Fails with
@@ -96,6 +130,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if self.compile_imported[index as usize] {
             return Err(self.error(ExpandErrorKind::Immutable, id));
         }
+        self.module.assign_compile_time();
         Ok(cell)
     }
 
@@ -103,7 +138,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     pub fn expand_macro(&mut self, macro_index: u32, stx: Stx) -> Result<Stx, ExpandError> {
         let intro = self.tree.scopes.fresh()?;
         let input = self.tree.with(stx, intro, Op::Flip)?;
-        let input = self.wrap(input)?;
+        // The transformer may keep a part of its input for a later macro use, which could not make the items anymore.
+        let on_demand = self.macro_keeps_nothing[macro_index as usize] && !self.module.assigns_compile_time();
+        let input = if on_demand {
+            self.wrap_outside(input)?
+        } else {
+            self.wrap(input)?
+        };
         let output = self.run(self.macros[macro_index as usize], &[input], stx)?;
         let output = self.unwrap(output, stx)?;
         Ok(self.tree.with(output, intro, Op::Flip)?)
@@ -117,7 +158,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         // the allowance can pay for.
         let allowed = self.fuel.min(mc.work_left() / PER_FUEL);
         let mut left = allowed;
-        let result = match self.module.compiler().run(mc, procedure, args, &mut left) {
+        let compiler = self.module.compiler();
+        let result = match compiler.run(mc, procedure, args, &mut left, Some(self)) {
             Ok(Called::Returned(value)) => Ok(value),
             Ok(Called::Raised(raised)) => Err(self.raised(raised, at)),
             Err(fault) => Err(self.failed(fault, at)),

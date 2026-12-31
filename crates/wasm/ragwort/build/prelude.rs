@@ -41,6 +41,7 @@
 //! - It provides every variable that it defines, with `(provide (all-var-defined-out))`. That leaves out a helper whose name starts
 //!   with `%`. A library can also leave out helpers in one line, with `(provide (except-out (all-var-defined-out) helper ...))`.
 //! - Each of its definitions starts at the beginning of a line.
+//! - A `provide` form with a `rename-out` has nothing else in it and stands on one line.
 //!
 //! A test of the `ragwort-scheme` crate checks `PROVIDED` against what the built libraries export.
 
@@ -91,6 +92,15 @@ pub fn write() {
             }
             if let Some(rest) = line.strip_prefix("(provide ") {
                 named.extend(rest.split_whitespace().map(|word| word.trim_matches(|c| c == '(' || c == ')')));
+            }
+        }
+        // `(provide (rename-out (%let let) ...))`: the library provides each second name.
+        for line in text.lines() {
+            let Some(pairs) = line.strip_prefix("(provide (rename-out ") else { continue };
+            for pair in pairs.split('(').skip(1) {
+                if let Some(outer) = pair.split_whitespace().nth(1) {
+                    provided.push((outer.trim_end_matches(')').to_string(), name.clone()));
+                }
             }
         }
         for line in text.lines() {

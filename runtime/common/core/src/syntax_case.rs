@@ -88,6 +88,9 @@ pub enum Template {
     /// Constructs a list or vector from template `items` (with an optional improper `tail` for lists),
     /// transferring source spans and lexical scopes from the prototype syntax object at item index `like`.
     Seq { items: Range<u32>, tail: Option<u32>, vector: bool, like: u32 },
+    /// Puts the notes that the list template `notes` makes on what the template `on` makes. `form` is the item index of the identifier `rg/note`. See
+    /// [`SyntaxObjects::with_notes`].
+    Noted { on: u32, notes: u32, form: u32 },
 }
 
 /// An element within a sequence template, instantiated once per iteration across the pattern variables
@@ -135,6 +138,9 @@ impl TemplateShape {
     }
 }
 
+/// The items of a list or vector, and what is left of it at each item and after the last one.
+type Items<'gc> = (Vec<Value<'gc>>, Vec<Value<'gc>>);
+
 /// Matching of compiled `syntax-case` patterns and building of templates: `SyntaxCase(mc).matched(pattern, input, fuel)`.
 #[derive(Clone, Copy)]
 pub struct SyntaxCase<'m, 'gc>(pub &'m Mutation<'gc>);
@@ -172,7 +178,16 @@ impl<'gc> SyntaxCase<'_, 'gc> {
         let mc = self.0;
         let pattern = pattern.downcast::<SyntaxPattern>(mc).ok_or(Fault::WrongType)?;
         let shape = pattern.shape(mc).ok_or(Fault::Malformed)?;
-        let mut matcher = Matcher { mc, pattern, out: vec![Value::VOID; shape.vars as usize], count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
+        let count = shape.vars as usize;
+        // Most patterns have few variables, and a macro matches many of them.
+        let (mut few, mut many) = ([Value::VOID; 8], Vec::new());
+        let out = if count <= few.len() {
+            &mut few[..count]
+        } else {
+            many.resize(count, Value::VOID);
+            &mut many[..]
+        };
+        let mut matcher = Matcher { mc, pattern, out, count: 0, most: fuel.left().saturating_mul(PER_FUEL) };
         let matched = match shape.nodes.len().checked_sub(1) {
             Some(root) => matcher.matches(shape, Self::index(root), input)?,
             None => return Err(Fault::Malformed),
@@ -181,21 +196,21 @@ impl<'gc> SyntaxCase<'_, 'gc> {
         if !matched {
             return Ok(Value::FALSE);
         }
-        Ok(Vectors::new(mc).immutable_from_slice(&matcher.out)?.value(mc))
+        Ok(Vectors::new(mc).immutable_from_slice(matcher.out)?.value(mc))
     }
 
     /// Deconstructs a Scheme list or syntax-wrapped list `value` into a pair of vectors `(items, rests)`,
     /// where `items` contains the list elements and `rests` contains the successive tail values at each step
     /// and after the final element; returns `None` if `value` is neither a list nor list syntax.
-    fn list_items(self, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
+    pub(crate) fn list_items(self, value: Value<'gc>) -> Result<Option<Items<'gc>>, Fault> {
         let mc = self.0;
         let mut at = match Syntax::of(value) {
-            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::List) => syntax.datum(mc),
-            Some(_) => return None,
+            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::List) => syntax.opened(mc)?,
+            Some(_) => return Ok(None),
             None => value,
         };
         if at != Value::NULL && Pair::of(at).is_none() {
-            return None;
+            return Ok(None);
         }
         let (mut items, mut rests) = (Vec::new(), Vec::new());
         loop {
@@ -203,27 +218,27 @@ impl<'gc> SyntaxCase<'_, 'gc> {
                 items.push(pair.head(mc));
                 rests.push(at);
                 at = pair.tail(mc);
-            } else if let Some(datum) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)).map(|syntax| syntax.datum(mc)) {
-                at = datum;
+            } else if let Some(syntax) = Syntax::of(at).filter(|syntax| syntax.kind(mc) == Some(SyntaxKind::List)) {
+                at = syntax.opened(mc)?;
             } else {
                 break;
             }
         }
         rests.push(at);
-        Some((items, rests))
+        Ok(Some((items, rests)))
     }
 
-    fn vector_items(self, value: Value<'gc>) -> Option<(Vec<Value<'gc>>, Vec<Value<'gc>>)> {
+    fn vector_items(self, value: Value<'gc>) -> Result<Option<Items<'gc>>, Fault> {
         let mc = self.0;
         let datum = match Syntax::of(value) {
-            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::Vector) => syntax.datum(mc),
-            Some(_) => return None,
+            Some(syntax) if syntax.kind(mc) == Some(SyntaxKind::Vector) => syntax.opened(mc)?,
+            Some(_) => return Ok(None),
             None => value,
         };
-        let vector = AnyVector::of(datum)?;
+        let Some(vector) = AnyVector::of(datum) else { return Ok(None) };
         let items: Vec<_> = (0..vector.len(mc)).filter_map(|i| vector.get(mc, i)).collect();
         let rests = vec![Value::NULL; items.len() + 1];
-        Some((items, rests))
+        Ok(Some((items, rests)))
     }
 
     /// Instantiates syntax from `template` using pattern variable bindings in `values` (implements the `syntax-build` intrinsic).
@@ -257,13 +272,52 @@ enum Match<'p, 'gc> {
 struct Matcher<'m, 'gc> {
     mc: &'m Mutation<'gc>,
     pattern: Gc<'gc, SyntaxPattern>,
-    out: Vec<Value<'gc>>,
+    /// The match of each variable.
+    out: &'m mut [Value<'gc>],
     /// Cumulative number of matching comparisons performed, bounded by `most` to enforce fuel limits.
     count: u64,
     most: u64,
 }
 
 impl<'gc> Matcher<'_, 'gc> {
+    /// Returns the pairs that `value` stands for, `()` at the end of a list, or another value: a list can go on in the syntax object of a list.
+    fn pairs_of(&self, mut value: Value<'gc>) -> Result<Value<'gc>, Fault> {
+        while let Some(syntax) = Syntax::of(value).filter(|syntax| syntax.kind(self.mc) == Some(SyntaxKind::List)) {
+            value = syntax.opened(self.mc)?;
+        }
+        Ok(value)
+    }
+
+    /// Matches `value` with a list pattern without an ellipsis: the items `before`, and then `tail` or the end of the list. It looks at no more of the list than the pattern
+    /// has items. Adds the patterns that are left to match to `todo`, and returns `false` if the list has too few or too many items.
+    fn matches_list<'p>(&mut self, shape: &'p PatternShape, before: &Range<u32>, tail: Option<u32>, value: Value<'gc>, todo: &mut Vec<Match<'p, 'gc>>) -> Result<bool, Fault> {
+        let mut rest = self.pairs_of(value)?;
+        for &node in shape.of(before) {
+            let Some(pair) = Pair::of(rest) else { return Ok(false) };
+            self.part(shape, node, pair.head(self.mc), todo)?;
+            rest = self.pairs_of(pair.tail(self.mc))?;
+        }
+        match tail {
+            // With no items before it, the tail is not the rest of a list.
+            Some(node) if rest == Value::NULL || Pair::of(rest).is_some() || !before.is_empty() => self.part(shape, node, rest, todo)?,
+            Some(_) => return Ok(false),
+            None if rest != Value::NULL => return Ok(false),
+            None => {}
+        }
+        Ok(true)
+    }
+
+    /// Matches `value` with the pattern `node` if that is a variable, and else adds the pattern to `todo`.
+    fn part<'p>(&mut self, shape: &'p PatternShape, node: u32, value: Value<'gc>, todo: &mut Vec<Match<'p, 'gc>>) -> Result<(), Fault> {
+        self.charge(1)?;
+        match shape.nodes.get(node as usize).ok_or(Fault::Malformed)? {
+            Pattern::Any => {}
+            Pattern::Var(slot) => *self.slot(*slot)? = value,
+            _ => todo.push(Match::Node(node, value)),
+        }
+        Ok(())
+    }
+
     fn item(&self, index: u32) -> Result<Value<'gc>, Fault> {
         let items = self.pattern.items(self.mc);
         if index as usize >= items.len() {
@@ -318,16 +372,18 @@ impl<'gc> Matcher<'_, 'gc> {
                 }
                 Pattern::Literal(index) => SyntaxObjects(mc).is_identifier(value) && SyntaxObjects(mc).same_binding(self.item(*index)?, value)?,
                 Pattern::Datum(index) => {
+                    // A list or vector is no datum of a pattern, so its items are not needed.
                     let datum = Syntax::of(value).map_or(value, |syntax| syntax.datum(mc));
                     let (same, compared) = Equality(mc).equal(datum, self.item(*index)?, self.most.saturating_sub(self.count))?;
                     self.charge(compared)?;
                     same
                 }
+                Pattern::Seq { before, repeat: None, tail, vector: false, .. } => self.matches_list(shape, before, *tail, value, &mut todo)?,
                 Pattern::Seq { before, repeat, after, tail, vector } => {
                     let items = if *vector {
-                        SyntaxCase(mc).vector_items(value)
+                        SyntaxCase(mc).vector_items(value)?
                     } else {
-                        SyntaxCase(mc).list_items(value)
+                        SyntaxCase(mc).list_items(value)?
                     };
                     let Some((items, rests)) = items else { return Ok(false) };
                     self.charge(items.len() as u64)?;
@@ -383,6 +439,8 @@ enum Build<'gc> {
     Item(u32, u32),
     Bind(Vec<(usize, (Value<'gc>, u32))>),
     Seq(u32, usize),
+    /// Puts the notes that were made last on what was made before them. The field is the item index of the identifier `rg/note`.
+    Noted(u32),
 }
 
 struct Builder<'m, 'gc> {
@@ -423,6 +481,7 @@ impl<'gc> Builder<'_, 'gc> {
                     match shape.nodes.get(node as usize).ok_or(Fault::Malformed)? {
                         Template::Const(index) => made.push(self.item(*index)?),
                         Template::Var(slot) => made.push(self.var(*slot)?.0),
+                        Template::Noted { on, notes, form } => todo.extend([Build::Noted(*form), Build::Node(*notes), Build::Node(*on)]),
                         Template::Seq { items, tail, vector, .. } => {
                             todo.push(Build::Seq(node, made.len()));
                             if let Some(tail) = tail.filter(|_| !vector) {
@@ -438,6 +497,11 @@ impl<'gc> Builder<'_, 'gc> {
                 Build::Item(index, 0) => todo.push(Build::Node(shape.items[index as usize].template)),
                 Build::Item(index, ellipses) => self.repeat(shape, index, ellipses, &mut todo)?,
                 Build::Bind(bound) => bound.into_iter().for_each(|(slot, was)| self.env[slot] = was),
+                Build::Noted(form) => {
+                    let (Some(notes), Some(on)) = (made.pop(), made.pop()) else { return Err(Fault::Malformed) };
+                    let (notes, _) = SyntaxCase(mc).list_items(notes)?.ok_or(Fault::Malformed)?;
+                    made.push(SyntaxObjects(mc).with_notes(on, &notes, self.item(form)?)?);
+                }
                 Build::Seq(node, start) => {
                     let Template::Seq { tail, vector, like, .. } = shape.nodes[node as usize] else { unreachable!("a sequence's node") };
                     let like = Syntax::of(self.item(like)?).ok_or(Fault::Malformed)?;
@@ -470,8 +534,11 @@ impl<'gc> Builder<'_, 'gc> {
                 drivers.push(slot as usize);
             }
         }
-        let lists = drivers.iter().map(|&slot| SyntaxCase(self.mc).list_items(self.env[slot].0).map(|(items, _)| items)).collect::<Option<Vec<_>>>();
-        let lists = lists.ok_or(Fault::WrongType)?;
+        let mut lists = Vec::with_capacity(drivers.len());
+        for &slot in &drivers {
+            let (items, _) = SyntaxCase(self.mc).list_items(self.env[slot].0)?.ok_or(Fault::WrongType)?;
+            lists.push(items);
+        }
         let Some(len) = lists.first().map(Vec::len) else { return Err(Fault::Malformed) };
         if lists.iter().any(|list| list.len() != len) {
             return Err(Fault::Syntax);

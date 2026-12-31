@@ -215,6 +215,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_common_gc_region::Region;
 
+use crate::syntax::OpenSyntax;
+
 
 mod frozen;
 mod budget;
@@ -1767,6 +1769,8 @@ struct Meta {
     depth: Cell<usize>,
     /// Whether a collection runs inside a mutation. Nothing may move then.
     nonmoving: Cell<bool>,
+    /// See [`Mutation::set_syntax_items`].
+    syntax_items: Cell<Option<OpenSyntax>>,
     /// Whether a collection inside a mutation refunded dead values whose memory is not freed yet. The next
     /// [`Arena::finish`] then frees all of them.
     refunded_dead: Cell<bool>,
@@ -2135,6 +2139,7 @@ impl Arena {
             cramped: Cell::new(0),
             depth: Cell::new(0),
             nonmoving: Cell::new(false),
+            syntax_items: Cell::new(None),
             refunded_dead: Cell::new(false),
             paced_at: Cell::new(0),
             unpaid: Cell::new(0),
@@ -2728,8 +2733,18 @@ impl<'gc> Mutation<'gc> {
         self.heap.may_collect()
     }
 
+    /// Sets what makes the items of unopened syntax objects ([`Syntax::unopened`](crate::syntax::Syntax::unopened)), and returns what did until now. The expander's host sets it while a
+    /// macro runs that gets such objects.
+    pub fn set_syntax_items(&self, open: Option<OpenSyntax>) -> Option<OpenSyntax> {
+        self.heap.m.syntax_items.replace(open)
+    }
+
+    pub(crate) fn syntax_items(&self) -> Option<OpenSyntax> {
+        self.heap.m.syntax_items.get()
+    }
+
     /// Keeps `value` alive through the collections inside this mutation. See [`Mutation::collect_nonmoving`].
-    pub fn keep(&self, value: Value<'gc>) -> Result<Kept<'gc>, OutOfMemory> {
+    pub fn keep(&self, value: Value<'gc>) -> Kept<'gc> {
         Kept::new(self, value)
     }
 

@@ -345,3 +345,155 @@ fn macro_3d_syntax_is_rejected() {
               (ok)";
     assert_eq!(eval(ok), "(42 3.5 1/2 \"hi\" #\\a #t #u8(1 2))");
 }
+
+/// A `with-syntax` whose patterns are only names binds them without matching. The others still match.
+#[test]
+fn with_syntax_binds_names_and_matches_patterns() {
+    for (text, result) in [
+        ("(define-syntax m (lambda (s) (with-syntax ((a #'1) (b #'(2 3))) #'(list a 'b)))) (m)", "(1 (2 3))"),
+        ("(define-syntax m (lambda (s) (define a #'9) (with-syntax ((a #'1) (b a)) #'(list a b)))) (m)", "(1 9)"),
+        ("(define-syntax m (lambda (s) (with-syntax ((a #'1)) (define b #'2) #`(list a #,b)))) (m)", "(1 2)"),
+        ("(define-syntax m (lambda (s) (with-syntax ((_ #'1) (a #'2)) #'a))) (m)", "2"),
+        ("(define-syntax m (lambda (s) (with-syntax (((a ...) #'(1 2)) (b #'3)) #'(list b a ...)))) (m)", "(3 1 2)"),
+        ("(define-syntax m (lambda (s) (with-syntax () #'5))) (m)", "5"),
+        // A pattern looks at no more items than it has, and at the end of the list.
+        ("(define-syntax m (lambda (s) (syntax-case s () ((_ a) #'1) ((_ a b) #'2) ((_ a . r) #'(list 'r))))) (list (m 1) (m 1 2) (m 1 2 3))", "(1 2 ((2 3)))"),
+        ("(define-syntax m (lambda (s) (syntax-case s () ((_ a . b) (identifier? #'b) #''(dotted b)) ((_ a . ()) #''one) (_ #''other)))) (list (m 1 . x) (m 1) (m 1 2))", "((dotted x) one other)"),
+    ] {
+        assert_eq!(eval(text), result, "{text}");
+    }
+    assert_eq!(error("(define-syntax m (lambda (s) (with-syntax ((a #'1) (a #'2)) #'a))) (m)").0, ExpandErrorKind::Duplicate);
+    assert_eq!(error("(define-syntax m (lambda (s) (with-syntax ((a)) #'1))) (m)").0, ExpandErrorKind::BadSyntax);
+}
+
+/// A macro gets the items of its input when it looks at them, but only if it keeps nothing. Each of these macros keeps its input, which a later macro takes apart when the form
+/// that it is from is expanded and gone.
+#[test]
+fn a_macro_can_keep_its_input_for_a_later_one() {
+    let read = "(define-syntax-rule (between) (list 1 (list 2 3))) (between)
+        (define-syntax read (lambda (s) (syntax-case (kept) () ((_ (a (b c ...)) . rest) #'(list a (quote (c ...)) (quote rest)))))) (let ((z 1)) (read))";
+    for (name, keep) in [
+        ("an assigned variable", "(define-for-syntax cell #f) (define-for-syntax (kept) cell) (define-syntax keep (lambda (s) (set! cell s) #''kept))"),
+        ("a list", "(define-for-syntax cell '()) (define-for-syntax (kept) (car cell)) (define-syntax keep (lambda (s) (set! cell (cons s cell)) #''kept))"),
+        ("a box", "(define-for-syntax cell (rg/intr box #f)) (define-for-syntax (kept) (rg/intr unbox cell)) (define-syntax keep (lambda (s) (rg/intr set-box! cell s) #''kept))"),
+        ("a table", "(define-for-syntax cell (make-table)) (define-for-syntax (kept) (table-ref cell 'x)) (define-syntax keep (lambda (s) (table-set! cell 'x s) #''kept))"),
+        ("a table, with intrinsics", "(define-for-syntax cell (rg/intr make-table)) (define-for-syntax (kept) (rg/intr table-ref cell 'x)) (define-syntax keep (lambda (s) (rg/intr table-set! cell 'x s) #''kept))"),
+        ("a helper", "(define-for-syntax cell (rg/intr box #f)) (define-for-syntax (kept) (rg/intr unbox cell)) (define-for-syntax (put s) (rg/intr set-box! cell s))
+            (define-for-syntax (pass s) (put s)) (define-syntax keep (lambda (s) (pass s) #''kept))"),
+        ("a helper that is found at run time", "(define-for-syntax cell (rg/intr box #f)) (define-for-syntax (kept) (rg/intr unbox cell))
+            (define-for-syntax helpers (rg/intr vector (lambda (s) (rg/intr set-box! cell s)))) (define-syntax keep (lambda (s) ((rg/intr vector-ref helpers 0) s) #''kept))"),
+        ("a helper that is replaced", "(define-for-syntax cell (rg/intr box #f)) (define-for-syntax (kept) (rg/intr unbox cell)) (define-for-syntax (put s) s)
+            (begin-for-syntax (set! put (lambda (s) (rg/intr set-box! cell s)))) (define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("a helper that is replaced after the macro", "(define-for-syntax cell (rg/intr box #f)) (define-for-syntax (kept) (rg/intr unbox cell)) (define-for-syntax (put s) s)
+            (define-syntax keep (lambda (s) (put s) #''kept)) (begin-for-syntax (set! put (lambda (s) (rg/intr set-box! cell s))))"),
+        ("a variable of the transformer", "(define-for-syntax ask (rg/intr box #f)) (define-for-syntax (kept) ((rg/intr unbox ask)))
+            (define-syntax keep (let ((own #f)) (rg/intr set-box! ask (lambda () own)) (lambda (s) (set! own s) #''kept)))"),
+        ("a procedure", "(define-for-syntax cell #f) (define-for-syntax (kept) (cell)) (define-syntax keep (lambda (s) (set! cell (lambda () s)) #''kept))"),
+        ("a part of the input", "(define-for-syntax cell #f) (define-for-syntax (kept) #`(x . #,cell)) (define-syntax keep (lambda (s) (syntax-case s () ((_ . parts) (set! cell #'parts))) #''kept))"),
+        ("a coroutine", "(define-for-syntax co (make-coroutine (lambda (first) (co/yield 0) first))) (define-for-syntax (kept) (co/resume co #f))
+            (define-syntax keep (lambda (s) (co/resume co s) #''kept))"),
+        ("a continuation", "(define-for-syntax cell #f) (define-for-syntax (kept) cell) (define-syntax keep (lambda (s) (call/cc (lambda (k) (set! cell s) (k #f))) #''kept))"),
+    ] {
+        let text = format!("{keep} (keep (1 (b (d e) f)) (g (h)) i) {read}");
+        assert_eq!(eval(&text), "(1 ((d e) f) ((g (h)) i))", "{name}");
+    }
+}
+
+/// A macro that keeps nothing, which looks at its input in different ways.
+#[test]
+fn macros_look_at_their_input_when_they_need_it() {
+    for (transformer, use_of, result) in [
+        ("(lambda (s) (syntax-case s () ((_ a . rest) #'(quote rest))))", "(m 1 (2 (3 #(4 (5)))) . 6)", "((2 (3 #(4 (5)))) . 6)"),
+        ("(lambda (s) #`(quote #,(rg/intr datum->syntax #'x (rg/intr syntax->datum s))))", "(m (1 (2 (3 #(4 (5))))) . 6)", "(m (1 (2 (3 #(4 (5))))) . 6)"),
+        ("(lambda (s) (syntax-case s () ((_ (a b ...) ...) #'(quote ((b ... a) ...)))))", "(m (1 2 (3)) (4) (5 (6 7)))", "((2 (3) 1) (4) ((6 7) 5))"),
+        ("(lambda (s) (syntax-case s () ((_ #(a (b c)) d) #'(list a b c (quote d)))))", "(m #(1 (2 3)) #(4 (5)))", "(1 2 3 #(4 (5)))"),
+        // The tail of a list in the output is a list of the input that nothing looked at.
+        ("(lambda (s) (syntax-case s () ((_ a) (rg/intr cons #'list #'a))))", "(m (1 (+ 1 1) 3))", "(1 2 3)"),
+        ("(lambda (s) (syntax-case s () ((_ a) (rg/intr cons #'list (rg/intr cons #'0 #'a)))))", "(m (1 (+ 1 1) 3))", "(0 1 2 3)"),
+        ("(lambda (s) (syntax-case s () ((_ a) (with-syntax (((t ...) (rg/intr generate-temporaries #'a 't))) #'(let-values (((t ...) (values . a))) (list t ...))))))", "(m (1 (+ 1 1) 3))", "(1 2 3)"),
+        ("(lambda (s) (syntax-case s () ((_ x) (rg/intr syntax-with-note #'x 'a #'(b (c)) #'rg/note))))", "(m (+ 1 2))", "3"),
+        // The same list twice, once looked at and once not.
+        ("(lambda (s) (syntax-case s () ((_ x) (syntax-case #'x () ((f y) #'(list x (f x) y))))))", "(m (- (+ 1 2)))", "(-3 3 3)"),
+        ("(lambda (s) (syntax-case s () ((_ (f x)) (rg/intr free-identifier=? #'f #'car) #'1) ((_ (f x)) #'2)))", "(list (m (car x)) (m (cdr x)))", "(1 2)"),
+        ("(lambda (s) (syntax-case s () ((_ a) (rg/intr equal? (rg/intr syntax->datum #'a) '(1 (2))) #''same) (_ #''other)))", "(list (m (1 (2))) (m (1 (3))) (m ()))", "(same other other)"),
+        // An error that the macro catches, and one that a local macro makes of the input of an outer one.
+        ("(lambda (s) (syntax-case s () ((_ a) (guard (e [#t #''caught]) (syntax-case #'a () ((x) #'x))))))", "(list (m (5)) (m (1 (2))))", "(5 caught)"),
+        ("(lambda (s) (syntax-case s () ((_ (a (b c))) #'(let-syntax ((n (syntax-rules () ((_ (x y)) (list y x a))))) (n (b c))))))", "(m (1 (2 3)))", "(3 2 1)"),
+    ] {
+        assert_eq!(eval(&format!("(define-syntax m {transformer}) {use_of}")), result, "{transformer} {use_of}");
+        // The same macro, with its input made at once: it calls a procedure of a library.
+        let keeps = transformer.replacen("(lambda (s) ", "(lambda (s) (identity-of s) ", 1);
+        assert_eq!(eval(&format!("(define-for-syntax (identity-of s) (list s)) (define-syntax m {keeps}) {use_of}")), result, "{keeps} {use_of}");
+    }
+    assert_eq!(error("(define-syntax m (lambda (s) (syntax-case s () ((_ (a b)) #'1)))) (m (1 (2) 3))").0, ExpandErrorKind::BadSyntax);
+    // The names keep their meaning in parts that nothing looked at.
+    assert_eq!(eval("(define-syntax-rule (m x e) (let ((x 1) (y 2)) (list x y e))) (define y 5) (m x (let ((z (+ x y))) (list z y)))"), "(1 2 (6 5))");
+}
+
+/// As [`a_macro_can_keep_its_input_for_a_later_one`], for macros that keep it through a procedure of a library or of another module.
+#[test]
+fn a_macro_can_keep_its_input_through_other_modules() {
+    let read = "(define-syntax-rule (between) (list 1 (list 2 3))) (between)
+        (define-syntax read (lambda (s) (syntax-case (kept) () ((_ (a (b c ...)) . rest) #'(list a (quote (c ...)) (quote rest)))))) (let ((z 1)) (read))";
+    let boxed = "(define-for-syntax cell (box #f)) (define-for-syntax (kept) (unbox cell))";
+    for (name, lib, keep) in [
+        ("a procedure that stores", "", "(define-for-syntax cell (box #f)) (define-for-syntax (kept) (unbox cell)) (define-syntax keep (lambda (s) (set-box! cell s) #''kept))"),
+        ("a table", "", "(define-for-syntax cell (make-table)) (define-for-syntax (kept) (table-ref cell 'x)) (define-syntax keep (lambda (s) (table-set! cell 'x s) #''kept))"),
+        ("a storing procedure given to map", "", "BOXED (define-syntax keep (lambda (s) (map (lambda (x) (set-box! cell x)) (list s)) #''kept))"),
+        ("a storing procedure given to for-each by name", "", "BOXED (define-for-syntax (put x) (set-box! cell x)) (define-syntax keep (lambda (s) (for-each put (list s)) #''kept))"),
+        ("a library's storing procedure as a value", "", "BOXED (define-syntax keep (lambda (s) (apply set-box! (list cell s)) #''kept))"),
+        ("a variable of another module", "(provide put kept) (define cell #f) (define (put x) (set! cell x)) (define (kept) cell)", "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("a helper of another module", "(provide pass kept) (define cell (box #f)) (define (pass x) (car (list (put x)))) (define (put x) (set-box! cell x)) (define (kept) (unbox cell))",
+            "(define-syntax keep (lambda (s) (pass s) #''kept))"),
+        ("a cycle of helpers", "(provide even kept) (define cell (box #f)) (define (even n x) (if (= n 0) (set-box! cell x) (odd (- n 1) x))) (define (odd n x) (even (- n 1) x)) (define (kept) (unbox cell))",
+            "(define-syntax keep (lambda (s) (even 4 s) #''kept))"),
+        ("a helper that its module replaces", "(provide put kept) (define cell (box #f)) (define (put x) x) (define (kept) (unbox cell)) (set! put (lambda (x) (set-box! cell x)))",
+            "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("a helper of a helper that is replaced", "(provide put kept) (define cell (box #f)) (define (put x) (own x)) (define (own x) x) (define (kept) (unbox cell)) (set! own (lambda (x) (set-box! cell x)))",
+            "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("another name for one", "(provide put kept) (define cell (box #f)) (define (own x) (set-box! cell x)) (define put own) (define (kept) (unbox cell))", "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("a variable around the procedure", "(provide ask kept) (define ask (let ((own #f)) (lambda (x) (if x (set! own x) own)))) (define (kept) (ask #f))", "(define-syntax keep (lambda (s) (ask s) #''kept))"),
+        ("a variable around the procedure that a local one assigns", "(provide ask kept) (define ask (letrec ((own #f) (put (lambda (x) (set! own x)))) (lambda (x) (if x (put x) own)))) (define (kept) (ask #f))",
+            "(define-syntax keep (lambda (s) (ask s) #''kept))"),
+        ("a procedure that a call made", "(provide ask kept) (define (make) (let ((own #f)) (lambda (x) (if x (set! own x) own)))) (define ask (make)) (define (kept) (ask #f))",
+            "(define-syntax keep (lambda (s) (ask s) #''kept))"),
+        ("a procedure around one that a call made", "(provide ask kept) (define (make) (let ((own #f)) (lambda (x) (if x (set! own x) own)))) (define ask (let ((made (make))) (lambda (x) (made x)))) (define (kept) (ask #f))",
+            "(define-syntax keep (lambda (s) (ask s) #''kept))"),
+        ("a compile-time procedure of another module", "(provide put kept) (define-for-syntax cell (box #f)) (define-for-syntax (put x) (set-box! cell x)) (define-for-syntax (kept) (unbox cell))",
+            "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("one that its module replaces", "(provide put kept) (define-for-syntax cell (box #f)) (define-for-syntax (put x) x) (define-for-syntax (kept) (unbox cell)) (begin-for-syntax (set! put (lambda (x) (set-box! cell x))))",
+            "(define-syntax keep (lambda (s) (put s) #''kept))"),
+        ("a macro of another module", "(provide keep kept) (define-for-syntax cell (box #f)) (define-for-syntax (kept) (unbox cell)) (define-syntax keep (lambda (s) (set-box! cell s) #''kept))", ""),
+        ("a coroutine", "(provide co kept) (define co (make-coroutine (lambda (first) (co/yield 0) first))) (define (kept) (co/resume co #f))", "(define-syntax keep (lambda (s) (co/resume co s) #''kept))"),
+    ] {
+        let mut arena = arena();
+        let mut require = "";
+        if !lib.is_empty() {
+            super::modules::module_in(&mut arena, "lib", lib).unwrap().unwrap();
+            require = "(require lib)";
+        }
+        let text = format!("{require} {} (keep (1 (b (d e) f)) (g (h)) i) {read}", keep.replace("BOXED", boxed));
+        assert_eq!(super::modules::module_in(&mut arena, "main", &text).unwrap().unwrap(), "(1 ((d e) f) ((g (h)) i))", "{name}");
+    }
+}
+
+/// Macros that call procedures of libraries and of another module, which get the items of their input when they look at them.
+#[test]
+fn macros_with_library_procedures_look_at_their_input() {
+    let mut arena = arena();
+    let lib = "(provide doubled last-of shared) (define (doubled xs) (append xs xs)) (define (last-of xs) (if (null? (cdr xs)) (car xs) (last-of (cdr xs))))
+        (define-for-syntax (shared x) (reverse (cdr (syntax->list x))))";
+    super::modules::module_in(&mut arena, "lib", lib).unwrap().unwrap();
+    for (body, use_of, result) in [
+        ("#`(list #,@(map (lambda (x) #`(quote #,x)) (cdr (syntax->list s))))", "(m (1 (2)) #(3 (4)) x)", "((1 (2)) #(3 (4)) x)"),
+        ("(datum->syntax #'here (cons 'list (cdr (syntax->datum s))))", "(m 1 (+ 1 1) (car '(3 (4))))", "(1 2 3)"),
+        ("#`(list #,@(doubled (cdr (syntax->list s))))", "(m 1 (+ 1 1))", "(1 2 1 2)"),
+        ("#`(quote #,(last-of (syntax->list s)))", "(m 1 (2 (3)))", "(2 (3))"),
+        ("#`(quote #,(shared s))", "(m 1 (2 (3)))", "((2 (3)) 1)"),
+        ("#`(quote #,(foldl cons '() (filter (lambda (x) (not (identifier? x))) (cdr (syntax->list s)))))", "(m a (1) b (2 (3)))", "((2 (3)) (1))"),
+        ("#`(quote #,(cadr (syntax->list (caddr (syntax->list s)))))", "(m a (1 (2 (3))))", "(2 (3))"),
+    ] {
+        let text = format!("(require lib) (define-syntax m (lambda (s) {body})) {use_of}");
+        assert_eq!(super::modules::module_in(&mut arena, "main", &text).unwrap().unwrap(), result, "{body}");
+    }
+}

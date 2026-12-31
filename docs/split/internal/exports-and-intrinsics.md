@@ -345,6 +345,8 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_datum->syntax` | 2 |
 | `gci_bound-identifier=?` | 2 |
 | `gci_free-identifier=?` | 2 |
+| `gci_syntax-note` | 2 |
+| `gci_syntax-with-note` | 4 |
 | `gci_generate-temporaries` | 2 |
 | `gci_make-syntax-error` | 2 or more |
 | `gci_syntax?` | 1 |

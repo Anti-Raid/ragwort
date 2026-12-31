@@ -66,9 +66,6 @@ use crate::front::ir::{Origins, Supply};
 use crate::front::module::{Import, Unit};
 use crate::front::{CaseLambda, CompileError, Core, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
 
-/// Code with notes is made to be read, not compiled. See [`Core::Note`].
-const NOTED: CompileError = CompileError::InvalidIrFound("a note");
-
 /// The tasks that [`lower`] runs between two checks of the room for its table.
 const TASKS_PER_CHECK: usize = 1024;
 
@@ -124,6 +121,7 @@ pub(crate) fn lower<'id, 'gc>(
         pass.tree.at(site);
         match task {
             Task::Expr(core) => {
+                let core = core.bare();
                 if let Some(at) = core.position() {
                     site = pass.site(at, site);
                     pass.tree.at(site);
@@ -157,7 +155,7 @@ pub(crate) fn lower<'id, 'gc>(
                 vals.push(pass.tree.add(node));
             }
             Task::Tail(core, exit) => {
-                pass.tail(core, exit, &mut vals, &mut then)?;
+                pass.tail(core.bare(), exit, &mut vals, &mut then)?;
                 todo.extend(then.drain(..).rev().map(|task| (task, site)));
             }
             Task::Bindings(binds, body, exit) => {
@@ -339,7 +337,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 self.statement(core, then);
                 return Ok(None);
             }
-            Core::Note(_) => return Err(NOTED),
+            Core::Note(_) => unreachable!("notes are looked through"),
             // Any jump reached in value position is invalid.
             Core::Break(label, _, span) | Core::Continue(label, _, span) => return Err(jump(*label, *span)),
             // Value-position guard: jumps cannot exit. `guard.var` is only referenced in `handler` by the expander.
@@ -538,7 +536,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Core::Set(Place::Local(var), _) => Node::Set(*var, last(vals, 1)[0]),
             Core::Set(Place::Slot { slot, checked }, value) => {
                 // An unnamed lambda takes the name of the module variable that it defines.
-                let unnamed = match &**value {
+                let unnamed = match value.bare() {
                     Core::Lambda(lambda) if lambda.name.is_none() => Some(lambda.id),
                     Core::OptionalLambda(lambda) if lambda.name.is_none() => Some(lambda.id),
                     Core::CaseLambda(case) if case.name.is_none() => Some(case.id),
@@ -575,14 +573,14 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             Core::ApplyIntrinsic(prim, args, _) => Node::ApplyIntrinsic(*prim, self.tree.list(last(vals, args.len()))),
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::CaseLambda(_) => unreachable!("optional lambdas and case lambdas have tasks of their own"),
-            Core::Note(_) => unreachable!("notes are refused as they're reached"),
+            Core::Note(_) => unreachable!("notes are looked through"),
             Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Receive(..) => unreachable!("loops, blocks, jumps and receives have tasks of their own"),
         })
     }
 
     /// Assigns `var`'s name to `init` if `init` is an unnamed lambda.
     fn name_bound(&mut self, var: Var, init: &Core<'gc>) {
-        let unnamed = match init {
+        let unnamed = match init.bare() {
             Core::Lambda(lambda) if lambda.name.is_none() => Some(lambda.id),
             Core::OptionalLambda(lambda) if lambda.name.is_none() => Some(lambda.id),
             Core::CaseLambda(case) if case.name.is_none() => Some(case.id),
@@ -701,7 +699,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
 
     /// Returns whether `core` may contain a statement-position `Break` or `Continue`.
     fn jumps(&self, core: &Core<'_>) -> bool {
-        matches!(core, Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Receive(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_))
+        matches!(core.bare(), Core::If(..) | Core::Switch(..) | Core::Let(..) | Core::Letrec(..) | Core::Receive(..) | Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Guard(_))
     }
 
     /// Lowers a value-position loop or block while hiding enclosing loop/block targets.

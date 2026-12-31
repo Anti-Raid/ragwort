@@ -120,7 +120,7 @@ impl Op {
 /// and the raw bits of symbols.
 pub type Map<K, V> = HashMap<K, V, Seeded>;
 
-/// A hasher builder that uses a folded multiply. The multiply mixes every bit of a word into the whole word. It is far
+/// A hasher builder that multiplies and shifts. Each word takes one multiply of 64 bits, since wasm has no wider one and would call a function for it. It is far
 /// cheaper than the standard library's default hasher on the long scope sets of deeply nested code. The seed is that of
 /// the arena, so the program being expanded cannot choose keys that collide.
 #[derive(Clone, Copy)]
@@ -169,12 +169,14 @@ impl Hasher for Folded {
     }
 
     fn write_u64(&mut self, value: u64) {
-        let product = u128::from(self.0 ^ value) * 0x9E37_79B9_7F4A_7C15;
-        self.0 = (product >> 64) as u64 ^ product as u64;
+        // The high half of a product depends on every bit of the word, and the shift brings it to the low half.
+        let product = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = product ^ (product >> 32);
     }
 
     fn finish(&self) -> u64 {
-        self.0
+        let product = self.0.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        product ^ (product >> 32)
     }
 }
 
@@ -265,6 +267,10 @@ pub struct Scopes<'gc> {
     ops: Interned<'gc, (Scope, Op)>,
     applied: Map<(Set, Ops), Set>,
     composed: Map<(Ops, Ops), Ops>,
+    /// The last result of [`Scopes::apply`]. Pieces of syntax that stand next to each other mostly have the same scopes.
+    last_applied: Option<(Set, Ops, Set)>,
+    /// The last result of [`Scopes::compose`].
+    last_composed: Option<(Ops, Ops, Ops)>,
     next: Scope,
     /// Scratch buffers for building a set or a sequence of operations. They are kept between calls to reuse their capacity.
     scratch_set: Vec<Scope>,
@@ -288,7 +294,7 @@ impl<'gc> Scopes<'gc> {
         let mut charge = mc.charge();
         let sets = Interned::new(mc, &mut charge, hasher)?;
         let ops = Interned::new(mc, &mut charge, hasher)?;
-        Ok(Self { charge, sets, ops, applied: Map::with_hasher(hasher), composed: Map::with_hasher(hasher), next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() })
+        Ok(Self { charge, sets, ops, applied: Map::with_hasher(hasher), composed: Map::with_hasher(hasher), last_applied: None, last_composed: None, next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() })
     }
 
     /// Returns a mark of the sets and operations interned so far, and of the next fresh scope.
@@ -315,6 +321,8 @@ impl<'gc> Scopes<'gc> {
         self.charge.shrink((self.applied.len() + self.composed.len()) * RESULT);
         self.applied.clear();
         self.composed.clear();
+        self.last_applied = None;
+        self.last_composed = None;
     }
 
     pub fn charge(&mut self, bytes: usize) -> Result<(), OutOfMemory> {
@@ -378,7 +386,14 @@ impl<'gc> Scopes<'gc> {
             };
             return Ok(composed);
         }
+        if let Some((last_first, last_then, ops)) = self.last_composed
+            && last_first == first
+            && last_then == then
+        {
+            return Ok(ops);
+        }
         if let Some(&ops) = self.composed.get(&(first, then)) {
+            self.last_composed = Some((first, then, ops));
             return Ok(ops);
         }
         let (mut left_one, mut right_one) = ([(0, Op::Add)], [(0, Op::Add)]);
@@ -406,6 +421,7 @@ impl<'gc> Scopes<'gc> {
         let ops = ops?;
         self.charge.grow(RESULT)?;
         self.composed.insert((first, then), ops);
+        self.last_composed = Some((first, then, ops));
         Ok(ops)
     }
 
@@ -414,7 +430,14 @@ impl<'gc> Scopes<'gc> {
         if ops == Ops::NONE {
             return Ok(set);
         }
+        if let Some((last_set, last_ops, applied)) = self.last_applied
+            && last_set == set
+            && last_ops == ops
+        {
+            return Ok(applied);
+        }
         if let Some(&applied) = self.applied.get(&(set, ops)) {
+            self.last_applied = Some((set, ops, applied));
             return Ok(applied);
         }
         let mut one = [(0, Op::Add)];
@@ -448,6 +471,7 @@ impl<'gc> Scopes<'gc> {
         let applied = applied?;
         self.charge.grow(RESULT)?;
         self.applied.insert((set, ops), applied);
+        self.last_applied = Some((set, ops, applied));
         Ok(applied)
     }
 }

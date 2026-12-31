@@ -627,7 +627,7 @@ fn only_a_mutation_that_is_not_nested_collects_and_kept_values_stay() {
         for index in 0..10_000 {
             garbage = pair(mc, Value::fixnum(index).expect("a small number"), garbage).expect("room for garbage");
         }
-        let kept = mc.keep(pair(mc, Value::fixnum(7).expect("a small number"), Value::NULL).expect("room")).expect("a root");
+        let kept = mc.keep(pair(mc, Value::fixnum(7).expect("a small number"), Value::NULL).expect("room"));
         assert!(mc.collect_nonmoving());
         // New pairs reuse the garbage's memory but not the kept pair's.
         for _ in 0..10_000 {
@@ -637,4 +637,23 @@ fn only_a_mutation_that_is_not_nested_collects_and_kept_values_stay() {
     });
     assert_eq!(car, Some(7));
     arena.maybe_collect().expect("room");
+}
+
+/// A collection keeps the values that the caller holds first. It must do so when no byte is left, since it is what frees some.
+#[test]
+fn values_are_kept_for_a_collection_with_no_byte_left() {
+    let arena = Arena::new(1 << 20, 1);
+    arena.mutate(|mc| {
+        while pair(mc, Value::NULL, Value::NULL).is_ok() {}
+        let mut rest = mc.charge();
+        for bytes in [4096, 512, 64, 8, 1] {
+            while rest.grow(bytes).is_ok() {}
+        }
+        let mut kept = Vec::new();
+        for index in 0..8 {
+            kept.push(mc.keep(Value::fixnum(index).expect("a small number")));
+        }
+        assert!(mc.collect_nonmoving());
+        pair(mc, Value::NULL, Value::NULL).expect("room after the collection");
+    });
 }

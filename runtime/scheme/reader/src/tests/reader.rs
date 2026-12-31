@@ -382,3 +382,32 @@ fn a_hole_holds_exactly_one_datum() {
     assert_eq!(error(r#"#~"{x"#), (ErrorKind::Unclosed, 0, 3));
     assert_eq!(error(r#"#~"{x}"#), (ErrorKind::Unclosed, 0, 3));
 }
+
+#[test]
+fn a_note_on_an_identifier_is_a_part_of_it() {
+    let text = r##"#^(type Int) n #^"Text." n (a . #^(k) b) #^(k) #;skip b #^ #;skip (k) b"##;
+    assert_eq!(read(text).unwrap(), ["n", "n", "(a . b)", "b", "b"]);
+    // On anything else it is a form.
+    let text = r##"#^(type Int) (f x) #^"Text." 5 #^(k) 'x #^(k) #^(j) #(1) #^(k) a.b"##;
+    assert_eq!(read(text).unwrap(), ["(rg/note (type Int) (f x))", "(rg/note (doc \"Text.\") 5)", "(rg/note (k) 'x)", "(rg/note (k) (rg/note (j) #(1)))", "(rg/note (k) (rg/intr table-ref a 'b))"]);
+    arena().mutate(|mc| {
+        let session = SyntaxSession::new(mc, r##"  #^(type Int) #^"Text." n"##).unwrap();
+        let [node] = read_all(mc, symbols(mc), &session).unwrap()[..] else { panic!("one datum") };
+        assert_eq!(node.kind(mc), Some(SyntaxKind::Identifier));
+        assert_eq!((node.span(mc).start(), node.span(mc).end()), (25, 26));
+        let notes: Vec<_> = Pairs::new(mc).elements(node.notes(mc)).filter_map(Syntax::of).map(|note| show(mc, note)).collect();
+        assert_eq!(notes, ["(type Int)", "(doc \"Text.\")"]);
+    });
+}
+
+#[test]
+fn a_note_is_a_text_or_a_key_with_at_most_one_datum() {
+    for (text, start, end) in [("#^k x", 2, 3), ("#^5 x", 2, 3), ("#^() x", 2, 4), ("#^(1) x", 2, 5), ("#^(a b c) x", 2, 9), ("#^(a . b) x", 2, 9), ("#^'k x", 2, 4), ("#^#(a) x", 2, 6), ("(#^#^(a) b c)", 9, 10)] {
+        assert_eq!(error(text), (ErrorKind::BadNote, start, end), "{text}");
+    }
+    for (text, start, end) in [("#^", 0, 2), ("#^(a)", 0, 2), ("(b #^(a))", 3, 5), ("(#^)", 1, 3), ("#^\"a\" #;b", 0, 2)] {
+        assert_eq!(error(text), (ErrorKind::EmptyQuote, start, end), "{text}");
+    }
+    let deep = format!("{}x", "#^(a) #;(b) ".repeat(1_000));
+    assert_eq!(read(&deep).unwrap(), ["x"]);
+}

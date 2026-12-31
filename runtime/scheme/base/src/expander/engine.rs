@@ -1,5 +1,6 @@
 //! The state of one expansion, and the binding and resolution of identifiers.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use ragwort_compiler::front::module::{self, Filter, Import, Imports, ModuleBuilder, ModuleError, RequireSpec, RequireStep, Unusable, Warning, WarningKind};
@@ -116,6 +117,8 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) macro_names: Vec<Option<(Value<'gc>, Value<'gc>)>>,
     /// Parallel to `macros`: module bindings referenced by quoted syntax inside each top-level macro transformer.
     pub(crate) macro_refs: Vec<Vec<Value<'gc>>>,
+    /// Parallel to `macros`: whether the transformer keeps nothing of what it gets. See [`Engine::keeps_nothing`].
+    pub(crate) macro_keeps_nothing: Vec<bool>,
     /// Cache mapping `(module_bits, slot)` to `macros` index for imported macros.
     imported: Map<(u64, u32), u32>,
     /// Cache mapping `slot` to `macros` index for macros defined in other files of this module.
@@ -132,10 +135,14 @@ pub struct Engine<'a, 'gc, K> {
     pub compile_time: bool,
     /// Whether the core forms get notes, see [`Core::Note`](ragwort_compiler::front::Core::Note). A load has none.
     pub(crate) noting: bool,
+    /// The notes on each local variable as data, innermost first, if the core forms get notes.
+    pub(crate) local_notes: HashMap<Var, Vec<Value<'gc>>>,
     /// The box of each compile-time variable. Code reads and assigns the variable through its box, which is a constant of the code.
     pub compile_vars: Vec<Value<'gc>>,
     /// Parallel to `compile_vars`: whether another module defines the variable. Such a variable can't be assigned, as any import.
     pub(crate) compile_imported: Vec<bool>,
+    /// The boxes that the procedure of a compile-time variable reads other procedures from, by the bits of the variable's own box. Only for those that keep nothing themselves. See [`Engine::keeps_nothing`].
+    pub(crate) compile_keeps_nothing: Map<u64, Vec<Value<'gc>>>,
     /// Cache mapping `slot` to `compile_vars` index for compile-time variables of other files of this module.
     shared_vars: Map<u32, u32>,
     /// Cache mapping `(module_bits, slot)` to `compile_vars` index for imported compile-time variables.
@@ -262,6 +269,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             macros: Vec::new(),
             macro_names: Vec::new(),
             macro_refs: Vec::new(),
+            macro_keeps_nothing: Vec::new(),
             imported: Map::with_hasher(hasher),
             shared: Map::with_hasher(hasher),
             quoting: false,
@@ -269,8 +277,10 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             in_transformer: false,
             compile_time: false,
             noting: false,
+            local_notes: HashMap::new(),
             compile_vars: Vec::new(),
             compile_imported: Vec::new(),
+            compile_keeps_nothing: Map::with_hasher(hasher),
             shared_vars: Map::with_hasher(hasher),
             imported_vars: Map::with_hasher(hasher),
             fuel: MACRO_FUEL,
@@ -338,15 +348,19 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// so scope-keyed tables remain valid.
     pub fn roll_back(&mut self, mark: &Mark) {
         let scopes = &mark.tree.scopes;
+        let made = self.macros.len() as u32;
         self.bindings.roll_back(&mut self.tree.scopes, mark.bindings);
         self.labels.roll_back(&mut self.tree.scopes, mark.labels);
         self.macros.truncate(mark.macros);
         self.macro_names.truncate(mark.macros);
         self.macro_refs.truncate(mark.macros);
+        self.macro_keeps_nothing.truncate(mark.macros);
         let macros = mark.macros as u32;
         self.imported.retain(|_, &mut index| index < macros);
         self.shared.retain(|_, &mut index| index < macros);
-        self.binding_values.retain(|stamp, _| !matches!(*stamp, Stamp::Own(1, index) if index >= macros));
+        for index in macros..made {
+            self.binding_values.remove(&Stamp::Own(1, index));
+        }
         self.lambda_scopes.retain(|&scope, _| scopes.keeps_scope(scope));
         self.binding_scopes.retain(|&scope, _| scopes.keeps_scope(scope));
         self.unwrapped.retain(|_, &mut stx| mark.tree.keeps(stx));
@@ -356,6 +370,18 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         // A form that failed can leave the flags set.
         self.compile_time = false;
         self.local_from = None;
+    }
+
+    /// Forgets which node each syntax object came from or became, and the shared parts of syntax objects. Each is made again when it is needed, so this only saves memory and time:
+    /// a module can use a macro in every form, and [`Engine::roll_back`] looks at all that is left here.
+    pub fn forget_syntax(&mut self) {
+        let bytes = self.unwrapped.len() * size_of::<(u64, Stx)>() + self.metas.len() * size_of::<((Set, usize), SyntaxMeta)>();
+        self.tree.scopes.refund(bytes);
+        let hasher = *self.unwrapped.hasher();
+        // New maps, since a cleared map keeps its size, and going over it takes time in proportion to that.
+        self.unwrapped = Map::with_hasher(hasher);
+        self.metas = Map::with_hasher(hasher);
+        self.contexts = Map::with_hasher(hasher);
     }
 
     /// Adds the `TOP` scope to `form`, a form that the reader built in the tree.
@@ -508,6 +534,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.macros.push(transformer);
         self.macro_refs.push(Vec::new());
         self.macro_names.push(Some((self.module.name(), bound_as)));
+        self.macro_keeps_nothing.push(self.module.macro_keeps_nothing(slot));
         self.shared.insert(slot, macro_index);
         Ok(macro_index)
     }
@@ -519,6 +546,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         }
         let Some(cell) = self.module.compile_time_at(slot) else { return Err(self.error(ExpandErrorKind::Unbound, at)) };
         let index = self.kept_compile_time(cell, false, at)?;
+        if self.module.compile_time_keeps_nothing(cell) {
+            self.compile_keeps_nothing.insert(cell.to_bits(), Vec::new());
+        }
         self.shared_vars.insert(slot, index);
         Ok(index)
     }
@@ -534,7 +564,11 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         if import.export.slot as usize >= items.len() {
             return Err(self.error(ExpandErrorKind::Unbound, at));
         }
-        let index = self.kept_compile_time(items.get(import.export.slot as usize), true, at)?;
+        let cell = items.get(import.export.slot as usize);
+        let index = self.kept_compile_time(cell, true, at)?;
+        if import.export.keeps_nothing {
+            self.compile_keeps_nothing.insert(cell.to_bits(), Vec::new());
+        }
         self.imported_vars.insert(imported_key, index);
         Ok(index)
     }
@@ -588,6 +622,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         self.macros.push(transformer);
         self.macro_refs.push(Vec::new());
         self.macro_names.push(Some((Value::object(mc, import.module), internal_name(mc, import))));
+        self.macro_keeps_nothing.push(import.export.keeps_nothing);
         self.imported.insert(imported_key, macro_index);
         Ok(macro_index)
     }
@@ -610,6 +645,9 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         // Forward quoted-syntax references so `ModuleBuilder::finish` retains them if this macro is reachable.
         let refers_to = std::mem::take(&mut self.macro_refs[macro_index as usize]);
         self.module.macro_refers(slot, refers_to);
+        if self.macro_keeps_nothing[macro_index as usize] {
+            self.module.set_macro_keeps_nothing(slot);
+        }
         Ok(())
     }
 
@@ -625,7 +663,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             let form = usize::try_from(index).ok().and_then(|index| CoreForm::ALL.get(index));
             return Found::Bound(form.map_or(Binding::Free, |&form| Binding::Core(form)));
         }
-        let named = AnyVector::of(origin).filter(|vector| vector.len(mc) == 2);
+        let named = AnyVector::of(origin).filter(|vector| vector.len(mc) == 3);
         let Some((bound_in, key)) = named.and_then(|vector| Some((vector.get(mc, 0)?, vector.get(mc, 1)?))) else { return Found::Bound(Binding::Free) };
         let slot = key.as_fixnum().and_then(|slot| u32::try_from(slot).ok());
         // Cross-file macro from this module (not yet finalized): resolve via `self.module`.
@@ -714,13 +752,15 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(self.bindings.bind(&mut self.tree.scopes, key(symbol, self.mc), set, binding)?)
     }
 
-    /// Allocates a local variable for the identifier `id` and binds `id` to it. If the variable is later bound to a lambda, error reports show the lambda under this name.
+    /// Allocates a local variable for the identifier `id` and binds `id` to it. The variable gets the notes on `id`. If the variable is later bound to a lambda, error reports show the lambda under this name.
     pub fn local(&mut self, id: Stx) -> Result<Var, ExpandError> {
         let var = match self.tree.symbol(id) {
             Some(name) => self.module.locals().named(name.value(self.mc)),
             None => self.fresh(),
         };
         self.bind(id, Binding::Local(var))?;
+        let notes = self.notes_on(id)?;
+        self.note_locals(var, &notes)?;
         Ok(var)
     }
 

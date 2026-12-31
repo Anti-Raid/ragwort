@@ -4,13 +4,14 @@ Companion to **[Examples & Walkthrough](EXAMPLES.md)**.
 
 This document specifies Ragwort's **opt-in-per-`define:` compiler-enforced static type system**: a fast, linear-time bidirectional checker with rank-1 generics, first-class OCaml 5-style typed-payload algebraic effects (`(Effect Req Res)`), and `AnySafe(T)` soundness guards at every typed ↔ untyped boundary.
 
-Plain `(define ...)` remains 100% backwards-compatible untyped Scheme with zero module headers, while `(define: ...)` opts in to strict checking and **100% compiler-verified types** — keeping existing optimizations for untyped code while making typed code far more directly optimizable (zero-check calls, direct shaped-table field loads, and optional unboxed L5/Wasm lowering) without changing Ragwort's tagged `Value` representation.
+Plain `(define ...)` remains 100% backwards-compatible untyped Scheme with zero module headers, while `(define: ...)`, from the library `scheme/typed`, opts in to strict checking and **100% compiler-verified types** — keeping existing optimizations for untyped code while making typed code far more directly optimizable (zero-check calls, direct shaped-table field loads, and optional unboxed L5/Wasm lowering) without changing Ragwort's tagged `Value` representation.
 
 ---
 
 ## 1. Core Design Principles
 
-1. **Opt-in per `define:` (no module header, 100% R7RS backwards compatible):**
+1. **Opt-in per `define:` (untyped code needs no module header, 100% R7RS backwards compatible):**
+   - The typed forms are macros of the library `scheme/typed`, so a module with typed code starts with `(require scheme/typed)`.
    - Plain `(define ...)` stays traditional untyped Scheme (`Any` / `(-> (Any ...) Any)`), so every existing `.scm` file, quick script (`(define (first xs) (car xs))`), and runtime-error test works untouched with zero ceremony.
    - `(define: ...)` and `(typed-lambda ...)` opt in to strict static checking — mix typed and untyped functions freely in the same file. (Optional `(rg/typed)` at the top of a file treats all plain `define`s in that file as `define:`.)
    - Every plain untyped `(define ...)` body obeys two tiny `AnySafe` boundary rules:

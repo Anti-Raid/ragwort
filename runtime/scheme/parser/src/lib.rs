@@ -6,6 +6,8 @@
 //! - `#~"` opens an interpolated string (e.g. `#~"hello {name}"`); text segments are read via
 //!   [`Lexer::piece`] with `{{`/`}}` as escaped braces, and holes are lexed normally.
 //!
+//! - `#^` starts a note on the next datum (e.g. `#^(type Int) n`).
+//!
 //! Bracket matching and datum construction are handled by the reader.
 
 #[cfg(test)]
@@ -83,6 +85,8 @@ pub enum Token<'a> {
     Prefix(Prefix),
     /// `#;`, commenting out the following datum.
     DatumComment,
+    /// `#^`, followed by a note and the datum that the note is on.
+    Note,
     /// Standalone `.` separating a dotted list tail.
     Dot,
     Boolean(bool),
@@ -292,6 +296,7 @@ impl<'a> Lexer<'a> {
             [b'~', b'"', ..] => (Token::OpenInterpolation, 2),
             [b'u' | b'U', b'8', b'(', ..] => (Token::OpenBytevector, 3),
             [b';', ..] => (Token::DatumComment, 1),
+            [b'^', ..] => (Token::Note, 1),
             [b'\\', ..] => return self.character(start).map(Some),
             [b':', ..] => return self.keyword(start).map(Some),
             _ => return self.hash_name(start),

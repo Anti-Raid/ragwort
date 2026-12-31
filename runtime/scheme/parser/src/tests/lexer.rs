@@ -16,14 +16,14 @@ fn brackets_prefixes_and_atoms_are_tokens() {
         Identifier(Cow::Borrowed(name))
     }
     assert_eq!(
-        tokens("(a [b] . c) 'x `y ,z ,@w #'s #`t #,u #,@v #(1) #u8(2) #;q #t #false #\\a #\\space").unwrap(),
+        tokens("(a [b] . c) 'x `y ,z ,@w #'s #`t #,u #,@v #(1) #u8(2) #;q #^n #t #false #\\a #\\space").unwrap(),
         [
             Open(Bracket::Round), id("a"), Open(Bracket::Square), id("b"), Close(Bracket::Square), Dot, id("c"), Close(Bracket::Round),
             Prefix(super::Prefix::Quote), id("x"), Prefix(super::Prefix::Quasiquote), id("y"), Prefix(super::Prefix::Unquote), id("z"),
             Prefix(super::Prefix::UnquoteSplicing), id("w"), Prefix(super::Prefix::Syntax), id("s"), Prefix(super::Prefix::Quasisyntax), id("t"),
             Prefix(super::Prefix::Unsyntax), id("u"), Prefix(super::Prefix::UnsyntaxSplicing), id("v"),
             OpenVector, Number("1"), Close(Bracket::Round), OpenBytevector, Number("2"), Close(Bracket::Round),
-            DatumComment, id("q"), Boolean(true), Boolean(false), Char('a'), Char(' '),
+            DatumComment, id("q"), Note, id("n"), Boolean(true), Boolean(false), Char('a'), Char(' '),
         ]
     );
     // A brace is a bracket of its own, and it ends a name as the others do.

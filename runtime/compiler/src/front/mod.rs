@@ -11,6 +11,7 @@
 
 pub(crate) mod hash;
 pub(crate) mod ir;
+mod keeps;
 mod lower;
 mod machine_op;
 pub mod module;
@@ -308,6 +309,15 @@ impl<'gc> Position<'gc> {
 }
 
 impl<'gc> Core<'gc> {
+    /// Returns the expression without the notes around it. Code that asks what kind of expression this is has to ask this one.
+    pub fn bare(&self) -> &Self {
+        let mut core = self;
+        while let Core::Note(note) = core {
+            core = &note.value;
+        }
+        core
+    }
+
     /// Returns the source position of this call or intrinsic expression, if present.
     pub fn position(&self) -> Option<Position<'gc>> {
         match self {
@@ -362,22 +372,13 @@ pub struct Guard<'gc> {
     pub traced: bool,
 }
 
-/// What a [`Core::Note`] says about its expression.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Noted<'gc> {
-    /// Only its place in the source.
-    Place,
-    /// `the` gives it this type, as data. Nothing here knows what a type means.
-    Type(Value<'gc>),
-    /// It is typed code in code that is not.
-    Typed,
-}
-
 /// The parts of a [`Core::Note`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note<'gc> {
+    /// Where the expression is in the source.
     pub span: SyntaxSpan<'gc>,
-    pub what: Noted<'gc>,
+    /// The note as data, `(key)` or `(key datum)`, or `None` if only the place is known. Nothing here knows what a key means.
+    pub note: Option<Value<'gc>>,
     pub value: Core<'gc>,
 }
 
@@ -449,7 +450,7 @@ pub enum Core<'gc> {
     Guard(Box<Guard<'gc>>),
     /// Reference to an imported binding; calls to imported procedures with an inline template are inlined.
     Import(module::Import<'gc>),
-    /// An expression with what the source says about it. A front end makes notes only for a host that asks for the core forms, and never for code that is compiled.
+    /// An expression with what the source says about it. It means what the expression means: the compiler looks through it, see [`Core::bare`].
     Note(Box<Note<'gc>>),
 }
 

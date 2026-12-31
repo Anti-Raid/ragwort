@@ -63,7 +63,7 @@ pub fn load_with<'gc>(
     load.run(mc, symbols, source, resolver, compiler).map_err(|error| Located { error, file: load.file })
 }
 
-/// Expands the module that `source` describes, and returns it as data: see [`crate::core_data`]. It compiles and runs none of the module's forms, only the code that runs during
+/// Expands the module that `source` describes, and returns it as data, as `docs/typed-ragwort/CORE-FORMS.md` describes. It compiles and runs none of the module's forms, only the code that runs during
 /// expansion. The arguments are those of [`load_with`].
 pub fn expand_with<'gc>(
     mc: &Mutation<'gc>,

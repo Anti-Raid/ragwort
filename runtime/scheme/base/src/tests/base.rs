@@ -14,7 +14,7 @@ struct Repl {
     runtime: TestRuntime,
     /// The table that `require`s resolve in: the libraries, and the modules that [`modules::module_in`] registered.
     libraries: Root,
-    /// The libraries' modules, in load order.
+    /// The libraries' modules, in load order, without `scheme/typed`.
     prelude: Vec<Root>,
     /// The modules that [`eval_in`] loaded, in order.
     loaded: Vec<Root>,
@@ -35,7 +35,10 @@ fn arena_of(bytes: usize) -> Repl {
             Outcome::Ran { module, warnings, .. } => {
                 assert_eq!(runtime.strings(&warnings), Vec::<String>::new(), "{name}");
                 runtime.add_to_libraries(&libraries, name, &module);
-                prelude.push(module);
+                // Its `let` and `lambda` would replace those of every test.
+                if name != "scheme/typed" {
+                    prelude.push(module);
+                }
             }
             Outcome::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
             Outcome::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
@@ -45,10 +48,10 @@ fn arena_of(bytes: usize) -> Repl {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 23] = [
+const EXPAND_KINDS: [ExpandErrorKind; 24] = [
     BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined,
     Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
-    NoSpread, Label, LabelInLambda, Language, DottedName,
+    NoSpread, Label, LabelInLambda, Language, DottedName, MisplacedNote,
 ];
 
 /// Returns the error of a source that did not load, from what the load said.
@@ -3455,6 +3458,8 @@ mod macros;
 mod typed_syntax;
 #[path = "core_data.rs"]
 mod core_data;
+#[path = "notes.rs"]
+mod notes;
 
 #[path = "modules.rs"]
 mod modules;
