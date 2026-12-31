@@ -2,7 +2,7 @@ use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
-    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
+    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
     EXTERNAL_INDEXED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
     WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
@@ -160,11 +160,12 @@ impl Probe {
     }
 
     /// Emits the probe, with calls of the helpers of [`PROBE_HELPERS`] from function `helpers` on if there are any.
-    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>, helpers: Option<u32>) {
-        let (mut barrier, mut tables, mut cons, mut make_closure) = (None, None, None, None);
+    /// `read` is that of [`Helper::TableRead`], which every module with table reads has.
+    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>, read: u32, helpers: Option<u32>) {
+        let (mut barrier, mut tables, mut cons, mut make_closure) = (None, TableHelpers { read, get: None }, None, None);
         if let Some(first) = helpers {
             barrier = Some(first);
-            tables = Some(TableHelpers { read: first + 1, get: first + 2 });
+            tables = TableHelpers { read: first + 1, get: Some(first + 2) };
             cons = Some(first + 3);
             make_closure = Some(first + 4);
         }
@@ -196,11 +197,47 @@ impl Probe {
             Probe::MakeTyped => paths.make_shaped_table(code, import_of("make-typed-table"), &[0, 1, 2], &[], None),
             Probe::ClosureFirst => paths.closure_item(code, 0, 0),
             Probe::ClosureThird => paths.closure_item(code, 0, 2),
-            Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[], tables),
-            Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3, &[], tables),
+            Probe::TableRef => Probe::read_table(paths, code, 0, tables),
+            Probe::TableRefOther => Probe::read_table(paths, code, HINT_CELL_BYTES, tables),
             _ => {}
         }
     }
+
+    /// Reads key 1 of table 0 through the cell at byte offset `cell`.
+    fn read_table(paths: &FastPaths, code: &mut InstructionSink<'_>, cell: u32, tables: TableHelpers) {
+        let view = view_after(5);
+        empty_cell_of_other_key(code, cell);
+        paths.view_table(code, 0, view);
+        paths.table_ref_hinted(code, 0, 1, CELLS, cell, view, &[], tables);
+    }
+}
+
+/// Returns the view whose locals start at `first`: two `i64`s, then two `i32`s.
+fn view_after(first: u32) -> TableView {
+    TableView { shape: first, owner: first + 1, items: first + 2, count: first + 3 }
+}
+
+/// Empties the cell at byte offset `cell` unless it is of the key in local 1. In a compiled module each site has a constant key and a cell of its own, and the
+/// probes are a different site for each key.
+fn empty_cell_of_other_key(code: &mut InstructionSink<'_>, cell: u32) {
+    let word = |offset: u32| MemArg { offset: u64::from(cell + offset), align: 3, target: MemArgTarget::Memory(0), ordering: None };
+    code.global_get(CELLS).i64_load(word(HINT_CELL_KEY)).local_get(1).i64_ne().if_(BlockType::Empty);
+    code.global_get(CELLS).i64_const(0).i64_store(word(HINT_CELL_SHAPE)).end();
+}
+
+/// Returns a function with the parameters of [`Helper::TableWrite`] that writes through a view and the first cell, as a site does. It returns `Value::VOID`, or
+/// `Value::BROKEN` if the view fails.
+fn view_write(paths: &FastPaths, barrier: Option<u32>) -> Function {
+    let paths = FastPaths { scratch: 4, result: 5, ..*paths };
+    let view = view_after(6);
+    let mut function = Function::new([(1, ValType::I32), (3, ValType::I64), (2, ValType::I32)]);
+    let mut code = function.instructions();
+    empty_cell_of_other_key(&mut code, 0);
+    paths.view_table(&mut code, 0, view);
+    paths.write_viewed(&mut code, view, CELLS, 0, 2, barrier);
+    code.i64_const(Value::VOID.to_bits() as i64).return_().end();
+    code.i64_const(BROKEN as i64).end();
+    function
 }
 
 /// The intrinsics that the probe module imports, after the imports of [`Import`].
@@ -287,26 +324,10 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     exports.export("cells", ExportKind::Global, CELLS);
 
     // The helpers follow the probes, the shared intrinsic calls and the helper of two kept values.
+    let first_helper = first_function + 1 + (Probe::ALL.len() + SHARED.len()) as u32;
     let mut helpers = None;
     if sharing {
-        helpers = Some(first_function + 1 + (Probe::ALL.len() + SHARED.len()) as u32 + 1);
-    }
-    for (position, probe) in (1..).zip(Probe::ALL) {
-        types.ty().function(probe.params().iter().copied(), probe.results().iter().copied());
-        declared.function(first_type + position);
-        let paths = FastPaths { scratch: probe.params().len() as u32, result: probe.params().len() as u32 + 2, ..paths };
-        // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads and one for results.
-        let mut function = Function::new([(1, ValType::I32), (2, ValType::I64)]);
-        probe.emit(&paths, &mut function.instructions(), helpers);
-        function.instructions().end();
-        code.function(&function);
-        exports.export(probe.name(), ExportKind::Func, first_function + position);
-    }
-    for (position, (name, intrinsic, args, kept)) in (1 + Probe::ALL.len() as u32..).zip(SHARED) {
-        types.ty().function(vec![ValType::I64; kept + args], [ValType::I64]);
-        declared.function(first_type + position);
-        code.function(&paths.helper(Helper::Intrinsic { function: import_of(intrinsic), args, kept }));
-        exports.export(name, ExportKind::Func, first_function + position);
+        helpers = Some(first_helper + 1);
     }
     let mut others = vec![Helper::Kept(Import::TableGetHinted, 2)];
     if sharing {
@@ -317,6 +338,24 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         if !others.contains(&helper) {
             others.push(helper);
         }
+    }
+    let read = first_helper + others.iter().position(|helper| *helper == Helper::TableRead).expect("the helper is exported") as u32;
+    for (position, probe) in (1..).zip(Probe::ALL) {
+        types.ty().function(probe.params().iter().copied(), probe.results().iter().copied());
+        declared.function(first_type + position);
+        let paths = FastPaths { scratch: probe.params().len() as u32, result: probe.params().len() as u32 + 2, ..paths };
+        // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads and one for results.
+        let mut function = Function::new([(1, ValType::I32), (4, ValType::I64), (2, ValType::I32)]);
+        probe.emit(&paths, &mut function.instructions(), read, helpers);
+        function.instructions().end();
+        code.function(&function);
+        exports.export(probe.name(), ExportKind::Func, first_function + position);
+    }
+    for (position, (name, intrinsic, args, kept)) in (1 + Probe::ALL.len() as u32..).zip(SHARED) {
+        types.ty().function(vec![ValType::I64; kept + args], [ValType::I64]);
+        declared.function(first_type + position);
+        code.function(&paths.helper(Helper::Intrinsic { function: import_of(intrinsic), args, kept }));
+        exports.export(name, ExportKind::Func, first_function + position);
     }
     for (position, helper) in (1 + (Probe::ALL.len() + SHARED.len()) as u32..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
@@ -338,14 +377,21 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         }
     }
 
+    types.ty().function([ValType::I64; 4], [ValType::I64]);
+    let position = declared.len();
+    declared.function(first_type + position);
+    code.function(&view_write(&paths, helpers));
+    exports.export("view_write", ExportKind::Func, first_function + position);
+
     let mut module = Module::new();
     module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&code);
     module.finish()
 }
 
 /// The helpers that the test module exports, whose parameters are all values.
-const EXPORTED_HELPERS: [(Helper, &str); 9] = [
+const EXPORTED_HELPERS: [(Helper, &str); 10] = [
     (Helper::TableRead, "table_read"),
+    (Helper::ViewShape, "view_shape"),
     (Helper::TableOfType, "table_of_type"),
     (Helper::VariantIndex, "variant_index"),
     (Helper::KeyedRead, "keyed_read"),
@@ -1368,44 +1414,72 @@ fn check_table_reads(mut linked: Linked) {
 /// Each write goes to an old object at another slot, so a barrier with the wrong owner or slot dirties the wrong card.
 #[test]
 fn inline_table_writes_store_the_value_and_apply_the_barrier() {
-    for (keys, shaped) in [(16, true), (16, false), (40, false)] {
-        let mut linked = Linked::new();
-        let names: Vec<String> = (0..keys).map(|key| format!("key{key}")).collect();
-        let symbols: Vec<u64> = names.iter().map(|name| linked.symbol(name)).collect();
-        let table = if shaped {
-            let shape = linked.shape(&symbols);
-            linked.record(shape, &vec![fixnum(0); keys])
-        } else {
-            let entries: Vec<(u64, u64)> = symbols.iter().map(|&key| (key, fixnum(0))).collect();
-            linked.table(&entries)
-        };
-        linked.set_root(0, table);
-        linked.collect("gch_collect", None);
-        let cell = linked.cells() as i64;
-        for (position, name) in names.iter().enumerate() {
-            let (table, key) = (linked.root(0), linked.symbol(name));
-            let written = linked.probe_call::<(i64, i64, i64, i64), i64>("table_write", (table as i64, key as i64, fixnum(1) as i64, cell));
-            assert_eq!(written as u64, BROKEN, "the cell is of another key");
-            let before = linked.stack_depth();
-            let set = linked.probe_call::<(i64, i64, i64, i64, i64), i64>("table_set_keeping_one", (fixnum(5) as i64, table as i64, key as i64, fixnum(2) as i64, cell));
-            assert_eq!(set as u64, Value::VOID.to_bits());
-            assert_eq!(linked.stack_depth(), before, "the call left its values on the stack");
-            let pair = linked.cons(fixnum(position as i64), fixnum(8));
-            let watch = linked.intrinsic("make-weak", &[pair]);
-            linked.set_root(1, watch);
-            let written = linked.probe_call::<(i64, i64, i64, i64), i64>("table_write", (table as i64, key as i64, pair as i64, cell));
-            assert_eq!(written as u64, Value::VOID.to_bits(), "{name} of {keys}");
-            linked.collect("gch_collect_minor", None);
-            let watch = linked.root(1);
-            assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "{name} of {keys}: the stored pair was collected");
-        }
-        // Every value is where the export finds it, so no write went to another entry.
-        for (position, name) in names.iter().enumerate() {
-            let (table, key) = (linked.root(0), linked.symbol(name));
-            let pair = linked.runtime_call::<(i64, i64), i64>("gch_table_get", (table as i64, key as i64));
-            assert_eq!(linked.intrinsic("car", &[pair as u64]), fixnum(position as i64));
+    for sharing in [false, true] {
+        for write in ["table_write", "view_write"] {
+            for (keys, shaped) in [(16, true), (16, false), (40, false)] {
+                check_table_writes(Linked::with(sharing), write, keys, shaped);
+            }
         }
     }
+}
+
+/// Writes to each key of a table with the function `write` of the probe module.
+fn check_table_writes(mut linked: Linked, write: &str, keys: usize, shaped: bool) {
+    let names: Vec<String> = (0..keys).map(|key| format!("key{key}")).collect();
+    let symbols: Vec<u64> = names.iter().map(|name| linked.symbol(name)).collect();
+    let table = if shaped {
+        let shape = linked.shape(&symbols);
+        linked.record(shape, &vec![fixnum(0); keys])
+    } else {
+        let entries: Vec<(u64, u64)> = symbols.iter().map(|&key| (key, fixnum(0))).collect();
+        linked.table(&entries)
+    };
+    linked.set_root(0, table);
+    linked.collect("gch_collect", None);
+    let cell = linked.cells() as i64;
+    for (position, name) in names.iter().enumerate() {
+        let (table, key) = (linked.root(0), linked.symbol(name));
+        let written = linked.probe_call::<(i64, i64, i64, i64), i64>(write, (table as i64, key as i64, fixnum(1) as i64, cell));
+        assert_eq!(written as u64, BROKEN, "the cell is of another key");
+        let before = linked.stack_depth();
+        let set = linked.probe_call::<(i64, i64, i64, i64, i64), i64>("table_set_keeping_one", (fixnum(5) as i64, table as i64, key as i64, fixnum(2) as i64, cell));
+        assert_eq!(set as u64, Value::VOID.to_bits());
+        assert_eq!(linked.stack_depth(), before, "the call left its values on the stack");
+        let pair = linked.cons(fixnum(position as i64), fixnum(8));
+        let watch = linked.intrinsic("make-weak", &[pair]);
+        linked.set_root(1, watch);
+        let written = linked.probe_call::<(i64, i64, i64, i64), i64>(write, (table as i64, key as i64, pair as i64, cell));
+        assert_eq!(written as u64, Value::VOID.to_bits(), "{name} of {keys}");
+        linked.collect("gch_collect_minor", None);
+        let watch = linked.root(1);
+        assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "{name} of {keys}: the stored pair was collected");
+    }
+    // Every value is where the export finds it, so no write went to another entry.
+    for (position, name) in names.iter().enumerate() {
+        let (table, key) = (linked.root(0), linked.symbol(name));
+        let pair = linked.runtime_call::<(i64, i64), i64>("gch_table_get", (table as i64, key as i64));
+        assert_eq!(linked.intrinsic("car", &[pair as u64]), fixnum(position as i64));
+    }
+}
+
+/// After a write that may have added a key, only the view of a compact table that kept its shape is still right.
+#[test]
+fn a_view_is_right_as_long_as_a_compact_table_keeps_its_shape() {
+    let mut linked = Linked::new();
+    let (first, second) = (linked.symbol("first"), linked.symbol("second"));
+    let shape = linked.shape(&[first]);
+    let record = linked.record(shape, &[fixnum(1)]);
+    // The first access fills a cell, whose shape word is that of a view of the same table.
+    linked.check_read(Probe::TableRef, record, first);
+    let word = linked.cell_shape(Probe::TableRef);
+    let check = |linked: &mut Linked, owner: u64, word: u64| linked.probe_call::<(i64, i64), i64>("view_shape", (owner as i64, word as i64)) as u64;
+    assert_eq!(check(&mut linked, record, word), word);
+    let table = linked.table(&[(first, fixnum(1))]);
+    for (owner, word) in [(record, word ^ 1), (table, word), (fixnum(1), word), (record, u64::MAX)] {
+        assert_eq!(check(&mut linked, owner, word), u64::MAX, "{owner:#x}");
+    }
+    assert_eq!(linked.runtime_call::<(i64, i64, i64), i32>("gch_table_set", (record as i64, second as i64, 0)), 0);
+    assert_eq!(check(&mut linked, record, word), u64::MAX, "the table has another shape now");
 }
 
 /// The entries lie in the order that they were added in, from any first key. Each write goes to an old object, as above.
@@ -1736,11 +1810,11 @@ fn a_cursor_never_moves_past_the_largest_offset() {
 #[test]
 fn a_filled_cell_reads_without_calling_the_runtime() {
     for sharing in [false, true] {
-        check_filled_cell(Linked::with(sharing), sharing);
+        check_filled_cell(Linked::with(sharing));
     }
 }
 
-fn check_filled_cell(mut linked: Linked, sharing: bool) {
+fn check_filled_cell(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     let (a, e) = (keys[0], keys[4]);
     // Tables with and without a shape, frozen and compact.
@@ -1751,12 +1825,12 @@ fn check_filled_cell(mut linked: Linked, sharing: bool) {
         assert_ne!(linked.cell_shape(Probe::TableRef) >> HINT_EPOCH_SHIFT, 0);
         assert!(!linked.read_calls(Probe::TableRef, table, key, value), "a filled cell for {table:#x} called the runtime");
     }
-    // A cell of another key calls the runtime. With a cell of another table's shape, only the shared helper searches the table itself.
+    // A cell of another key calls the runtime. With a cell of another table's shape, the helper searches the table.
     let (b, d) = (keys[1], keys[3]);
     linked.check_read(Probe::TableRef, tables[0], a);
     assert!(linked.read_calls(Probe::TableRef, tables[0], b, 2 << 1));
     linked.check_read(Probe::TableRef, tables[1], a);
-    assert_eq!(linked.read_calls(Probe::TableRef, tables[0], a, 1 << 1), !sharing);
+    assert!(!linked.read_calls(Probe::TableRef, tables[0], a, 1 << 1));
     linked.check_read(Probe::TableRef, tables[2], b);
     assert!(linked.read_calls(Probe::TableRef, tables[2], b, ERROR_SENTINEL));
     // An absent key fills the cell with the shape that lacks it.
@@ -1789,8 +1863,8 @@ fn a_position_past_the_items_is_not_read() {
             assert_ne!(linked.check_read(Probe::TableRef, table, keys[0]), ERROR_SENTINEL);
             let position = linked.cells() + HINT_CELL_POSITION as usize;
             linked.memory.write(&mut linked.store, position, &1_000_u32.to_le_bytes()).expect("the cell");
-            // The shared helper searches the table instead. `slow_read` checks the value.
-            assert_eq!(linked.slow_read(Probe::TableRef, table, keys[0]), !sharing, "{table:#x}");
+            // The helper searches the table instead. `slow_read` checks the value.
+            assert!(!linked.slow_read(Probe::TableRef, table, keys[0]), "{table:#x}");
         }
     }
 }
@@ -1856,11 +1930,11 @@ fn check_freed_shape(mut linked: Linked) {
 #[test]
 fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
     for sharing in [false, true] {
-        check_absent_key(Linked::with(sharing), sharing);
+        check_absent_key(Linked::with(sharing));
     }
 }
 
-fn check_absent_key(mut linked: Linked, sharing: bool) {
+fn check_absent_key(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     let d = keys[3];
     // The grown table, the frozen table, and the compact records.
@@ -1880,7 +1954,7 @@ fn check_absent_key(mut linked: Linked, sharing: bool) {
         for key in [d, fixnum(150)] {
             linked.slow_read(Probe::TableRef, tables[7], key);
             for _ in 0..2 {
-                assert_eq!(linked.slow_read(Probe::TableRef, table, key), !sharing, "a key of {table:#x}");
+                assert!(!linked.slow_read(Probe::TableRef, table, key), "a key of {table:#x}");
                 assert_ne!(linked.cell_shape(Probe::TableRef) as u32 as u64, linked.shape_word_of(table), "an absent key of {table:#x} was remembered");
             }
         }

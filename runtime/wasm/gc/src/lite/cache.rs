@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How many misses of an operation that meets several shapes there are for each new shape in its cell. A power of two.
+const MISSES_KEPT: u32 = 64;
+
 impl<'gc> Machine<'_, 'gc> {
     /// Returns the key of `cell`, a cell of `code`.
     #[inline(always)]
@@ -34,7 +37,17 @@ impl<'gc> Machine<'_, 'gc> {
             // As on the full tier, the error does not name the default.
             return Err(self.failed(intrinsic, Fault::WrongType, &args[..2]));
         }
-        let value = self.intrinsic(intrinsic, args)?;
+        let mut found = None;
+        if self.knows_another(cell) {
+            found = match *args {
+                [table, key, default] => self.searched(table, key).map(|value| value.unwrap_or(default)),
+                _ => self.read_key(args[0], args[1]),
+            };
+        }
+        let value = match found {
+            Some(value) => value,
+            None => self.intrinsic(intrinsic, args)?,
+        };
         self.fill_cell(code, cell, args[0]);
         Ok(value)
     }
@@ -50,19 +63,27 @@ impl<'gc> Machine<'_, 'gc> {
         {
             return Ok(());
         }
-        self.intrinsic(Intrinsic::TableSet, &[table, key, value])?;
+        if !self.knows_another(cell) || self.write_key(table, key, value).is_none() {
+            self.intrinsic(Intrinsic::TableSet, &[table, key, value])?;
+        }
         self.fill_cell(code, cell, table);
         Ok(())
     }
 
+    /// Returns whether `cell`, which did not know the table of an operation, knows another one. Such an operation meets several shapes, so it searches without
+    /// the cost of a call of the intrinsic.
+    fn knows_another(&self, cell: &LiteCell) -> bool {
+        cell.changes.get() == self.mc.hint_changes().wrapping_add(1)
+    }
+
     /// Makes `cell` remember where `table` has its key.
     ///
-    /// This is another search. A cell that knows another table changes at one call in eight, so an operation that meets several shapes in
+    /// This is another search. A cell that knows another table changes at one call in [`MISSES_KEPT`], so an operation that meets several shapes in
     /// turn does not search twice each time.
     fn fill_cell(&self, code: Gc<'gc, LiteCode>, cell: &LiteCell, table: Value<'gc>) {
         let mc = self.mc;
         let changes = mc.hint_changes().wrapping_add(1);
-        if cell.changes.get() == changes && !crate::hints::one_in_eight() {
+        if cell.changes.get() == changes && !crate::hints::one_in(MISSES_KEPT) {
             return;
         }
         let Some(table) = Table::of(table) else { return };

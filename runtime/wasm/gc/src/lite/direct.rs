@@ -163,7 +163,7 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Returns the value of `key` in `table`, or `None` if the intrinsic has to run.
     #[inline]
-    fn read_key(&self, table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
+    pub(super) fn read_key(&self, table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
         match self.searched(table, key)? {
             Some(value) => Some(value),
             None if Table::of(table)?.is_strict(self.mc) => None,
@@ -173,13 +173,13 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Writes `value` to `key` in `table` and returns void, or returns `None` if the intrinsic has to run.
     #[inline]
-    fn write_key(&self, table: Value<'gc>, key: Value<'gc>, value: Value<'gc>) -> Option<Value<'gc>> {
+    pub(super) fn write_key(&self, table: Value<'gc>, key: Value<'gc>, value: Value<'gc>) -> Option<Value<'gc>> {
         self.searchable(table, key)?.set(self.mc, key, value).ok()?;
         Some(Value::VOID)
     }
 
     /// Searches `table` for `key`. Returns `None` if [`Machine::searchable`] does.
-    fn searched(&self, table: Value<'gc>, key: Value<'gc>) -> Option<Option<Value<'gc>>> {
+    pub(super) fn searched(&self, table: Value<'gc>, key: Value<'gc>) -> Option<Option<Value<'gc>>> {
         self.searchable(table, key)?.get(self.mc, key).ok()
     }
 

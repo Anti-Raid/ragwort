@@ -134,8 +134,9 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Host tail call** | Host function replied `HOST_TAIL_CALL` | `procedure` |
 | **Write barrier** | Stored value is a heap object | `owner`, `slot_word_offset`, `value` |
 | **Table read** | Fast inline shaped-table read misses | `table`, `key`, `cell_addr` (returns `BROKEN` if runtime fallback needed) |
-| **Table write** | `table-set!` with constant key | `table`, `key`, `value`, `cell_addr` (returns `BROKEN` if runtime fallback needed) |
+| **Table write** | Inline `table-set!` with a constant key misses | `table`, `key`, `value`, `cell_addr` (returns `BROKEN` if runtime fallback needed) |
 | **Table write call** | Table write helper returned `BROKEN` | live values to spill, `table`, `key`, `value`, `cell_addr` |
+| **View check** | A write that may have added a key ran while another table is [checked already](layout-barriers-and-inline.md#b-constant-key-writes-hint-cells) | the `owner` and `shape` of the view (returns the shape, or `-1` if it is not right any more) |
 | **Flonum op** | Arithmetic/comparison (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`) on inline flonums / mixed fixnum+flonum | two operands (returns `BROKEN` for boxed/NaN/Inf/edge cases -> intrinsic) |
 | **Pack flonum** | An unboxed `f64` needs its flonum word | the bits of the double (returns `BROKEN` if the word cannot hold it -> `gc_flonum`) |
 | **Unpack flonum** | An `f64` is read from a special double or a flonum that is an object | the flonum (returns the bits of its double) |

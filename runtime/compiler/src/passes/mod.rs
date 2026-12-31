@@ -8,6 +8,7 @@ mod closure;
 mod contify;
 mod cp0;
 mod escapes;
+pub(crate) mod fields;
 pub mod ir;
 pub mod l5;
 mod letrec;
@@ -321,6 +322,7 @@ impl Pipeline<'_> {
                 if let Some(flow) = l5::Flow::of(function) {
                     if passes.contains(Passes::MERGE) {
                         function.merge(&flow);
+                        function.reuse_fields(&flow);
                     }
                     if passes.contains(Passes::LICM) {
                         function.hoist(&flow);

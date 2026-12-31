@@ -15,7 +15,7 @@ use crate::front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Shape;
-use ragwort_wasm_inline::{FixnumOp, FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
+use ragwort_wasm_inline::{FixnumOp, FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers, TableView};
 use ragwort_wasm_layout::{
     KINDS,
     ContinuationKind, ERR_NO_FIELD, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
@@ -28,6 +28,7 @@ use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 use super::floats::{FloatRun, Input, Integers, Lazy, Operand, Step};
 use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
+use super::views::{Use, Views};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
 use crate::wasm::{Control, Convention, NATIVE_RAISE, Record, Scratch};
 
@@ -67,12 +68,15 @@ pub(super) struct Values<'gc> {
     reads: Vec<u32>,
     /// The flonums that can stay unpacked.
     lazy: Lazy,
+    /// The tables that several accesses share a check of.
+    views: Views,
 }
 
 impl<'gc> Values<'gc> {
     pub(super) fn with_lazy(mc: &Mutation<'gc>, function: &Function<'_, 'gc>, flow: &Flow) -> Result<Values<'gc>, CompileError> {
         let mut values = Values::of(function);
         values.lazy = Lazy::of(mc, function, flow, &values)?;
+        values.views = Views::of(mc, function, flow, &values)?;
         Ok(values)
     }
 
@@ -110,7 +114,7 @@ impl<'gc> Values<'gc> {
                 reads[value.0 as usize] += 1;
             }
         }
-        Values { constant_of, loaded_from, reads, lazy: Lazy::none() }
+        Values { constant_of, loaded_from, reads, lazy: Lazy::none(), views: Views::none() }
     }
 
     pub(super) fn constant(&self, value: Val) -> Option<Value<'gc>> {
@@ -151,6 +155,10 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// The address of the program vector's header, which the region reads once it has the vector.
     program_at: u32,
     status: u32,
+    /// The first of the locals of the [`Views`]: two `i64`s for each, then two `i32`s for each.
+    first_view: u32,
+    /// The view of the instruction being emitted, until its code uses it.
+    view: Option<Use>,
     /// The first of the `f64` locals of [`Lazy`] values, which come last with those of [`FloatRun`]s after them, and the most that a run needs.
     first_lazy: u32,
     floats: u32,
@@ -215,7 +223,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let scratch_first = program + 6;
         let f64_base = scratch_first + Scratch::COUNT;
         let i32_base = f64_base + assigned.f64_count;
-        let first_lazy = i32_base + assigned.i32_count;
+        let first_view = i32_base + assigned.i32_count;
+        let views = values.views.count;
+        let first_lazy = first_view + 4 * views;
         assigned.finalize(function, f64_base, i32_base);
         let mut locals = vec![(program - assigned.params + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
         if assigned.f64_count > 0 {
@@ -223,6 +233,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if assigned.i32_count > 0 {
             locals.push((assigned.i32_count, ValType::I32));
+        }
+        if views > 0 {
+            locals.extend([(2 * views, ValType::I64), (2 * views, ValType::I32)]);
         }
         Ok(Emitter {
             mc,
@@ -243,6 +256,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             index_local: program + 3,
             status: program + 4,
             program_at: program + 5,
+            first_view,
+            view: None,
             first_lazy,
             floats: 0,
             settled: Vec::new(),
@@ -1828,7 +1843,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.intrinsic_apply(code, *intrinsic, self.local(*dst), args);
             }
             Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: false } => {
+                self.view = self.values.views.get(*dst);
                 self.intrinsic(code, *intrinsic, self.local(*dst), args);
+                if self.view.is_some() {
+                    // The runtime made the access, so there is no view. The result can already be in the local of the table.
+                    self.check_views(code);
+                    self.view = None;
+                }
             }
             Inst::Prim { dst, prim: Prim::Slot(op, slot), args, .. } => self.slot(code, *op, *slot, self.local(*dst), args),
             Inst::Prim { dst, prim: Prim::Machine(op), args, .. } => self.machine_op(code, *op, self.local(*dst), args),
@@ -2543,13 +2564,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: Option<u32>, into: u32) {
         let cell = self.next_cell();
-        let mut shared = None;
-        if let Some(get) = self.helper(Helper::kept(Import::TableGetHinted, self.keep.len()))
-            && let Some(read) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableRead))
-        {
-            shared = Some(TableHelpers { read, get });
-        }
-        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep, shared);
+        let read = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableRead)).expect("a helper of three values");
+        let helpers = TableHelpers { read, get: self.helper(Helper::kept(Import::TableGetHinted, self.keep.len())) };
+        let view = self.view(code, table);
+        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, view, &self.keep, helpers);
+        self.view = None;
         code.local_set(into);
         code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
@@ -2566,12 +2585,49 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
+    /// Returns the locals of view `number`.
+    fn view_locals(&self, number: u32) -> TableView {
+        let first = self.first_view;
+        let views = self.values.views.count;
+        TableView { shape: first + number, owner: first + views + number, items: first + 2 * views + number, count: first + 3 * views + number }
+    }
+
+    /// Returns the view of `table` for the access being emitted, after the code that makes it if the access is the first one.
+    fn view(&self, code: &mut InstructionSink<'_>, table: u32) -> TableView {
+        let Use { number, known, .. } = self.view.expect("each access to a constant key has a view");
+        let view = self.view_locals(number);
+        if !known {
+            self.convention.paths.view_table(code, table, view);
+        }
+        view
+    }
+
+    /// Makes those views fail that code after the access can use and that are not right any more. The access may have added a key, most likely to its own table,
+    /// but other views can be of the same one.
+    fn check_views(&self, code: &mut InstructionSink<'_>) {
+        let Some(Use { number: own, live, .. }) = self.view else { return };
+        for number in (0..self.values.views.count).filter(|number| live >> number & 1 == 1) {
+            let view = self.view_locals(number);
+            if number != own
+                && let Some(check) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::ViewShape))
+            {
+                code.local_get(view.owner).local_get(view.shape).call(check).local_set(view.shape);
+            } else {
+                self.convention.paths.forget_view(code, view);
+            }
+        }
+    }
+
     /// Writes `new` to the constant key in `key` of `table` through an inline cache cell of this site. Emits nothing and returns `false`
     /// if the site keeps too many values for a helper. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     fn table_set(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, new: u32, into: u32) -> bool {
         let args = [table, key, new];
         let Some(helpers) = self.cell_helpers(ragwort_wasm_inline::Helper::TableWrite, Import::TableSetHinted, args.len()) else { return false };
+        let view = self.view(code, table);
         let cell = self.next_cell();
+        code.block(BlockType::Empty);
+        self.convention.paths.write_viewed(code, view, self.plan.cells, cell, new, self.barrier());
+        code.i64_const(Value::VOID.to_bits() as i64).local_set(into).br(1).end();
         code.block(BlockType::Empty);
         for local in args {
             code.local_get(local);
@@ -2579,6 +2635,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.cell_address(code, cell);
         code.call(helpers.inline);
         self.call_unless_done(code, helpers, cell, &args, into);
+        self.check_views(code);
+        self.view = None;
+        code.end();
         true
     }
 

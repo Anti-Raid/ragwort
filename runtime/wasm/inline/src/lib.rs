@@ -360,6 +360,9 @@ pub enum Helper {
     /// Writes a value to a table through a hint cell. Its parameters are the table, the key, the value and the cell's address. It
     /// returns `Value::VOID`, or `Value::BROKEN` if it wrote nothing and only `gc_table_set_hinted` can write.
     TableWrite,
+    /// Checks a [`TableView`] after a write that may have added a key to any table. Its parameters are the view's owner and shape. It returns the shape if the
+    /// view is still right, and else one with which it fails.
+    ViewShape,
     /// Calls import `.0`, which takes its arguments off the stack and the address of a hint cell as its parameter. The helper's
     /// parameters are `.1` values, which are the kept values and then the arguments, and then the cell's address.
     Hinted(Import, usize),
@@ -481,7 +484,7 @@ impl Helper {
             Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
             Helper::Float(op) => op.operands(),
-            Helper::Fixnums(_) | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
+            Helper::Fixnums(_) | Helper::ViewShape | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::TableMeta | Helper::StringLength => 1,
         }
@@ -501,9 +504,25 @@ impl Helper {
 pub struct TableHelpers {
     /// [`Helper::TableRead`].
     pub read: u32,
-    /// [`Helper::Kept`] of [`Import::TableGetHinted`], for the values that the site keeps.
-    pub get: u32,
+    /// [`Helper::Kept`] of [`Import::TableGetHinted`], for the values that the site keeps. `None` if they are too many for a helper.
+    pub get: Option<u32>,
 }
+
+/// The locals that hold what [`FastPaths::view_table`] finds out about a table. They stay right until something changes the shape of the table.
+#[derive(Clone, Copy, Debug)]
+pub struct TableView {
+    /// The table's shape word joined with the epoch, as a hint cell has it, or `NO_SHAPE`.
+    pub shape: u32,
+    /// A reference to the object that holds the values, for the write barrier.
+    pub owner: u32,
+    /// The address of the first value, an `i32`.
+    pub items: u32,
+    /// The number of values, an `i32`.
+    pub count: u32,
+}
+
+/// The shape word of a [`TableView`] that fails. No cell has it.
+const NO_SHAPE: i64 = -1;
 
 /// The place of a hint cell of [`FastPaths::table_ref_hinted`].
 #[derive(Clone, Copy)]
@@ -773,6 +792,15 @@ impl FastPaths {
             Helper::TableWrite => {
                 code.local_get(3).i32_wrap_i64().local_set(cell);
                 paths.write_shaped_table(&mut code, HintCell::Local(cell), Search::after(params), wide);
+            }
+            Helper::ViewShape => {
+                // The entries of a table do not tell its shape.
+                paths.is_object(&mut code, 0, TABLE_RECORD);
+                code.if_(BlockType::Empty);
+                paths.object_field(&mut code, 0, TABLE_RECORD, TABLE_RECORD_SHAPE);
+                code.global_get(paths.hint_epoch).i64_load(paths.memarg(0)).i64_or().local_get(1).i64_eq();
+                code.if_(BlockType::Empty).local_get(1).return_().end().end();
+                code.i64_const(NO_SHAPE);
             }
             Helper::Hinted(import, values) => {
                 let locals: Vec<u32> = (0..values as u32).collect();
@@ -1758,7 +1786,7 @@ impl FastPaths {
 
     /// `gc_table_get_hinted`: pushes the value of the key in local `key` in the table `table`, or the error sentinel. The
     /// cell is `cell` bytes past the address in global `cells` (see [`FastPaths::hint_cells`]); each read site has its own.
-    /// `wide` is an `i64` local that it overwrites, as it does the scratch local.
+    /// It overwrites the scratch local.
     ///
     /// The table is a compact table that holds one value per key
     /// of its shape, or a table that holds them in its entries array. The read compares `key` with the cell's key, and
@@ -1772,81 +1800,93 @@ impl FastPaths {
     ///
     /// The slow path keeps the values in locals `kept` through a collection in the call. See [`FastPaths::keep`].
     ///
-    /// With `shared`, the site itself reads only a compact table or a table with a shape, for a key that is present. The helpers
-    /// do the rest.
+    /// The site itself reads only through `view`, the [view](FastPaths::view_table) of `table`, and only a key that is present. The `helpers` do the rest.
     #[allow(clippy::too_many_arguments)]
-    pub fn table_ref_hinted(
-        &self,
-        code: &mut InstructionSink<'_>,
-        table: u32,
-        key: u32,
-        cells: u32,
-        cell: u32,
-        wide: u32,
-        kept: &[u32],
-        shared: Option<TableHelpers>,
-    ) {
-        let hint = HintCell::Global { cells, offset: cell };
+    pub fn table_ref_hinted(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cells: u32, cell: u32, view: TableView, kept: &[u32], helpers: TableHelpers) {
         code.block(BlockType::Empty);
-        if let Some(TableHelpers { read, get }) = shared {
-            self.read_shaped_table(code, table, key, hint, wide);
-            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
-            code.call(read).local_tee(self.result).i64_const(BROKEN as i64).i64_ne().br_if(0);
-            self.begin_kept(code, kept, Some(get));
-            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
-            self.end_kept(code, Import::TableGetHinted, kept, Some(get));
-        } else {
-            self.read_any_table(code, table, key, hint, wide);
-            self.begin_kept(code, kept, None);
-            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add();
-            self.end_kept(code, Import::TableGetHinted, kept, None);
+        self.read_viewed(code, view, cells, cell);
+        code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
+        code.call(helpers.read).local_tee(self.result).i64_const(BROKEN as i64).i64_ne().br_if(0);
+        self.begin_kept(code, kept, helpers.get);
+        code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add();
+        if helpers.get.is_some() {
+            code.i64_extend_i32_u();
         }
+        self.end_kept(code, Import::TableGetHinted, kept, helpers.get);
         code.local_set(self.result).end().local_get(self.result);
     }
 
-    /// The part of [`FastPaths::table_ref_hinted`] that a site always does itself: reads the value of a key that is present in a
-    /// compact table or in a table with a shape. It is emitted directly inside a block. With the value in `result` it leaves
-    /// that block, and otherwise it goes on after its own code.
-    fn read_shaped_table(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cell: HintCell, wide: u32) {
-        let holder = self.scratch;
+    /// Makes `view` the view of the value in local `table`: a compact table, or a table with a shape. The view of anything else fails.
+    pub fn view_table(&self, code: &mut InstructionSink<'_>, table: u32, view: TableView) {
+        self.forget_view(code, view);
         code.block(BlockType::Empty);
-        self.cell_key(code, cell);
-        code.local_get(key).i64_ne().br_if(0);
         self.is_object(code, table, TABLE_RECORD);
         code.if_(BlockType::Empty);
         self.header(code, table);
-        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
-        self.matches_cell(code, wide, cell);
-        code.i32_eqz().br_if(1);
-        self.shaped_value(code, TABLE_RECORD, cell, wide, 1);
-        code.end();
+        code.local_tee(view.items).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(self.result).i64_eqz().br_if(1);
+        code.local_get(table).local_set(view.owner);
+        self.view_items(code, TABLE_RECORD, view);
+        code.else_();
         self.is_object(code, table, TABLE);
-        code.i32_eqz().br_if(0);
+        code.i32_eqz().br_if(1);
         self.header(code, table);
-        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
-        self.matches_cell(code, wide, cell);
-        code.i32_eqz().br_if(0);
-        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
-        self.member_header(code, wide);
-        code.local_set(holder);
-        self.shaped_value(code, TABLE_ENTRIES, cell, wide, 0);
+        code.local_tee(view.items).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(self.result).i64_eqz().br_if(1);
+        code.local_get(view.items).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(view.owner).i64_eqz().br_if(1);
+        self.member_header(code, view.owner);
+        code.local_set(view.items);
+        code.local_get(view.owner).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(TABLE_ENTRIES.reference_bits() as i64).i64_or().local_set(view.owner);
+        self.view_items(code, TABLE_ENTRIES, view);
+        code.end();
+        code.local_get(self.result).global_get(self.hint_epoch).i64_load(self.memarg(0)).i64_or().local_set(view.shape);
         code.end();
     }
 
-    /// Reads the item at the cell's position of the object of `layout` whose header is at `scratch`, which holds one value per key
-    /// of its shape. It branches to `slow` if the position is past the items or the value is absent, else to `slow + 1` with the
-    /// value in `result`.
-    fn shaped_value(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, cell: HintCell, wide: u32, slow: u32) {
-        let holder = self.scratch;
-        self.cell_position(code, cell);
-        code.local_get(holder);
+    /// Sets the count of `view`, and its items from the header of the object of `layout` there.
+    fn view_items(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, view: TableView) {
+        code.local_get(view.items);
         Self::item_count(code, self.memarg(0));
-        code.i32_ge_u().br_if(slow);
-        code.local_get(holder);
+        code.local_set(view.count);
+        code.local_get(view.items).i32_const(layout.items_offset() as i32).i32_add().local_set(view.items);
+    }
+
+    /// Makes `view` fail until it is made again.
+    pub fn forget_view(&self, code: &mut InstructionSink<'_>, view: TableView) {
+        code.i64_const(NO_SHAPE).local_set(view.shape);
+    }
+
+    /// Leaves the address of the item in `scratch` that `view` has at the position of the cell. It branches to `slow` if the cell is for another shape, or the
+    /// item is absent. A cell has only the key of its site, so the shape tells that the key is right too.
+    fn viewed_item(&self, code: &mut InstructionSink<'_>, view: TableView, cells: u32, cell: u32, slow: u32) {
+        let cell = HintCell::Global { cells, offset: cell };
+        let at = cell.push(code);
+        code.i64_load(self.memarg(at + HINT_CELL_SHAPE)).local_get(view.shape).i64_ne().br_if(slow);
         self.cell_position(code, cell);
-        code.i32_const(3).i32_shl().i32_add().i64_load(self.memarg(layout.items_offset())).local_tee(wide);
-        code.i64_const(BROKEN as i64).i64_eq().br_if(slow);
-        code.local_get(wide).local_set(self.result).br(slow + 1);
+        code.local_tee(self.scratch).local_get(view.count).i32_ge_u().br_if(slow);
+        code.local_get(view.items).local_get(self.scratch).i32_const(3).i32_shl().i32_add();
+    }
+
+    /// Reads through `view` and leaves the block that it is emitted in, with the value in `result`. It goes on after its own code if it cannot.
+    fn read_viewed(&self, code: &mut InstructionSink<'_>, view: TableView, cells: u32, cell: u32) {
+        code.block(BlockType::Empty);
+        self.viewed_item(code, view, cells, cell, 0);
+        code.i64_load(self.memarg(0)).local_tee(self.result).i64_const(BROKEN as i64).i64_ne().br_if(1);
+        code.end();
+    }
+
+    /// Writes the value in local `value` through `view` and applies the write barrier, whose [`Helper::WriteBarrier`] is `shared`. It opens a block, which
+    /// it leaves if it cannot write.
+    pub fn write_viewed(&self, code: &mut InstructionSink<'_>, view: TableView, cells: u32, cell: u32, value: u32, shared: Option<u32>) {
+        code.block(BlockType::Empty);
+        self.viewed_item(code, view, cells, cell, 0);
+        code.local_tee(self.scratch).i64_load(self.memarg(0)).i64_const(BROKEN as i64).i64_eq().br_if(0);
+        code.local_get(self.scratch).local_get(value).i64_store(self.memarg(0));
+        code.block(BlockType::Empty);
+        code.local_get(value).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(OBJECT_TAG as i32).i32_ne().br_if(0);
+        code.local_get(self.scratch).global_get(self.heap_base).i32_sub().i32_const(3).i32_shr_u();
+        Self::word_index(code, view.owner);
+        code.i32_sub().i64_extend_i32_u().local_set(self.result);
+        self.shared_barrier(code, view.owner, Slot::Offset(self.result), value, shared);
+        code.end();
     }
 
     /// Reads any kind of table through the cell, without a call. It is emitted directly inside a block. With the answer in `result`
@@ -2411,6 +2451,12 @@ impl FastPaths {
         code.block(BlockType::Empty);
         code.local_get(value).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(OBJECT_TAG as i32).i32_ne();
         code.br_if(0);
+        self.shared_barrier(code, owner, slot, value, shared);
+        code.end();
+    }
+
+    /// The rest of [`FastPaths::write_barrier`] for a `value` that is an object. It is emitted directly inside a block.
+    fn shared_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32, shared: Option<u32>) {
         if let Some(shared) = shared {
             code.local_get(owner);
             Self::slot_offset(code, slot);
@@ -2418,7 +2464,6 @@ impl FastPaths {
         } else {
             self.object_barrier(code, owner, slot, value);
         }
-        code.end();
     }
 
     /// The part of [`FastPaths::write_barrier`] after its test of `value`, which is an object. It is emitted directly inside a

@@ -3473,6 +3473,9 @@ mod arity;
 #[path = "dot.rs"]
 mod dot;
 
+#[path = "fields.rs"]
+mod fields;
+
 #[path = "cond_expand.rs"]
 mod cond_expand;
 

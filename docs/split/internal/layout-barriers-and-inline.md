@@ -151,6 +151,15 @@ Then it stores the value at `position`, the cell's shape in `table.shape`, and `
 
 Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. A shape with read-only keys is a shape of its own too (`table_shape.locked` has bit `n` set for the key at position `n`), and the runtime never fills a write cell for such a key. Existing cells for another shape are only overwritten occasionally to avoid thrashing.
 
+**One check for several fields:** code that reads or writes several fields of a table checks the table only at the first one. That access computes a *view* of the table, which stays in four Wasm locals: `(epoch_word | shape)`, the object that holds the values, the address of the first value, and the number of values. Every access with a constant key then compares its cell's shape with the view, checks the position, and loads or stores the value. Each cell belongs to one site and one key, so this path does not compare keys. If any test fails, the access goes on with the read or write helper, as described above.
+
+- The view of anything but a compact table or a table with a shape has the shape `-1`, which no cell has.
+- A call, or an operation that can change tables in other ways, ends all views. So does a point where the function can pause, since objects can move then.
+- A write that the helper or the runtime made may have added a key. The view of its table then gets the shape `-1`. Other views can be of the same table, so they are kept only if they are of a compact table that still has their shape.
+- A function keeps at most four views at a time.
+
+Before that, the compiler removes reads of fields that it knows already (`runtime/compiler/src/passes/fields.rs`): a second read of `t.x`, or a read after `(set! t.x v)`, uses the value from before, if nothing in between can have changed the field.
+
 **Dots:** `v.x` is `(table-ref v 'x)`, and `(set! v.x new)` is `(table-set! v 'x new)`, so both use these cells.
 
 ### C. Computed / Dynamic Keys

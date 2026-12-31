@@ -64,7 +64,7 @@ impl Inst<'_, '_> {
 
 impl Val {
     /// Returns the value that replaces this one in `same`, or this one if none does.
-    fn replaced(self, same: &[Option<Val>]) -> Val {
+    pub(crate) fn replaced(self, same: &[Option<Val>]) -> Val {
         same[self.0 as usize].unwrap_or(self)
     }
 }
@@ -315,6 +315,11 @@ impl<'gc> Function<'_, 'gc> {
                 }
             }
         }
+        self.replace_merged(&same, merged);
+    }
+
+    /// Removes the instructions at `merged`, each a block and a position in it, and reads the values in `same` in place of their results.
+    pub(crate) fn replace_merged(&mut self, same: &[Option<Val>], mut merged: Vec<(usize, usize)>) {
         if merged.is_empty() {
             return;
         }
@@ -340,11 +345,11 @@ impl<'gc> Function<'_, 'gc> {
             data.sites.truncate(kept);
         }
         for block in &mut self.blocks {
-            block.insts.iter_mut().for_each(|inst| inst.each_use_mut(|value| *value = value.replaced(&same)));
-            block.end.each_use_mut(|value| *value = value.replaced(&same));
+            block.insts.iter_mut().for_each(|inst| inst.each_use_mut(|value| *value = value.replaced(same)));
+            block.end.each_use_mut(|value| *value = value.replaced(same));
         }
         for (value, _) in self.waits.iter_mut().flat_map(|wait| &mut wait.registers) {
-            *value = value.replaced(&same);
+            *value = value.replaced(same);
         }
     }
 }

@@ -138,7 +138,7 @@ impl Function<'_, '_> {
             }
         }
         self.verify_guards(&preds)?;
-        let idom = Flow::dominators(&self.blocks, &preds)?;
+        let idom = Flow::dominators(&Flow::order(&self.blocks)?, &preds);
         // The register allocator processes blocks in topological/dominator order; every block must appear
         // after its immediate dominator (`idom[b] < b`).
         if let Some(block) = (1..count).find(|&block| idom[block] >= block) {

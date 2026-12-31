@@ -9,6 +9,8 @@ pub struct Flow {
     pub idom: std::vec::Vec<usize>,
     /// Whether each block is a loop's header: it dominates a block that goes to it.
     pub headers: std::vec::Vec<bool>,
+    /// The blocks in reverse postorder.
+    pub order: std::vec::Vec<usize>,
 }
 
 impl Flow {
@@ -21,8 +23,9 @@ impl Flow {
                 preds[to.0 as usize].push(index);
             }
         }
-        let idom = Flow::dominators(&function.blocks, &preds).ok()?;
-        let mut flow = Flow { preds, idom, headers: vec![false; count] };
+        let order = Flow::order(&function.blocks).ok()?;
+        let idom = Flow::dominators(&order, &preds);
+        let mut flow = Flow { preds, idom, headers: vec![false; count], order };
         for block in 0..count {
             flow.headers[block] = flow.preds[block].iter().any(|&pred| flow.dominates(block, pred));
         }
@@ -42,9 +45,8 @@ impl Flow {
         }
     }
 
-    /// Computes the immediate dominator of each basic block using the iterative algorithm of Cooper, Harvey,
-    /// and Kennedy. Returns an error if any block is unreachable from the entry block.
-    pub fn dominators(blocks: &[BlockData<'_, '_>], preds: &[impl AsRef<[usize]>]) -> Result<std::vec::Vec<usize>, String> {
+    /// Returns `blocks` in reverse postorder, or an error if any block is unreachable from the entry block.
+    pub fn order(blocks: &[BlockData<'_, '_>]) -> Result<std::vec::Vec<usize>, String> {
         let count = blocks.len();
         let mut order = std::vec::Vec::with_capacity(count);
         let mut seen = vec![false; count];
@@ -67,6 +69,13 @@ impl Flow {
             return Err(format!("b{block} can't be reached"));
         }
         order.reverse();
+        Ok(order)
+    }
+
+    /// Computes the immediate dominator of each basic block using the iterative algorithm of Cooper, Harvey,
+    /// and Kennedy. `order` is the blocks' [`Flow::order`].
+    pub fn dominators(order: &[usize], preds: &[impl AsRef<[usize]>]) -> std::vec::Vec<usize> {
+        let count = order.len();
         let mut number = vec![0; count];
         for (i, &block) in order.iter().enumerate() {
             number[block] = i;
@@ -104,6 +113,6 @@ impl Flow {
                 }
             }
         }
-        Ok(idom.into_iter().map(|dominator| dominator.expect("every block reached")).collect())
+        idom.into_iter().map(|dominator| dominator.expect("every block reached")).collect()
     }
 }

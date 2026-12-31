@@ -27,7 +27,7 @@ use crate::{ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR
 
 /// Words of one cell.
 const CELL_WORDS: usize = (HINT_CELL_BYTES / 8) as usize;
-/// The multiplier of the linear congruential generator of [`one_in_eight`].
+/// The multiplier of the linear congruential generator of [`one_in`].
 const MULTIPLIER: u32 = 1_664_525;
 
 /// The record [`TableReads`], as the runtime writes it.
@@ -55,7 +55,7 @@ thread_local! {
     static AREAS: RefCell<Vec<Box<[Cell<u64>]>>> = const { RefCell::new(Vec::new()) };
     /// The arena's `Arena::hint_changes` when the epoch last changed.
     static SEEN: Cell<u64> = const { Cell::new(0) };
-    /// The state of the generator of [`one_in_eight`].
+    /// The state of the generator of [`one_in`].
     static MISSES: Cell<u32> = const { Cell::new(0) };
     /// The cell of the running [`run_hinted`], for its entry point, which gets only the arguments of the operation.
     static RUNNING: Cell<Place> = const { Cell::new(Place { area: 0, first: 0 }) };
@@ -219,11 +219,11 @@ impl Place {
     }
 }
 
-/// Returns `true` one time in eight. A plain count could stay in step with a loop, and then pick the same site each time.
-pub(crate) fn one_in_eight() -> bool {
+/// Returns `true` one time in `count`, a power of two. A plain count could stay in step with a loop, and then pick the same site each time.
+pub(crate) fn one_in(count: u32) -> bool {
     let next = MISSES.get().wrapping_mul(MULTIPLIER).wrapping_add(1);
     MISSES.set(next);
-    next >> 29 == 0
+    next.leading_zeros() >= count.trailing_zeros()
 }
 
 /// Returns the value of `key` in `table`, as `gch_table_get` does, but fails with `ERR_NO_FIELD` if a strict table lacks the key, and fills the cell at byte address `cell` with where the
@@ -302,7 +302,7 @@ fn set_filling<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, args: &[Value<'gc>]) ->
     let cell = RUNNING.get();
     // The write is done, so a failure here only leaves the cell as it was.
     if before.is_some()
-        && (!cell.is_filled(key.to_bits()) || one_in_eight())
+        && (!cell.is_filled(key.to_bits()) || one_in(8))
         && let Ok(Some((shape, position))) = table.inline_place(mc, key, found.position)
     {
         cell.fill(key.to_bits(), epoch_word() | u64::from(shape), position);

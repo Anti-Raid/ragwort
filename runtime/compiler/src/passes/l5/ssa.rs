@@ -214,7 +214,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 preds[to.0 as usize].push(index);
             }
         }
-        let idom = Flow::dominators(&self.blocks, &preds).map_err(|_| CompileError::InvalidIrFound("a block that is not reached"))?;
+        let idom = Flow::dominators(&Flow::order(&self.blocks).map_err(|_| CompileError::InvalidIrFound("a block that is not reached"))?, &preds);
         let meetings = self.meetings(mc, &preds, &idom)?;
         let mut passed = 0;
         for (params, from) in meetings.params.iter().zip(&preds) {
