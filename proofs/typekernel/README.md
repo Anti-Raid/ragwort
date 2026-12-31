@@ -26,6 +26,7 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Modules` | Definitions, and both results for whole modules |
 | `Untyped` | An untyped language, and that all its programs are accepted |
 | `NumberExamples` | Examples with numbers |
+| `LocalState` | `set!` on local variables, translated to total code |
 | `CheckedConstructors` | Constructors that check each field, which untyped code may use |
 | `Safety` | What enters `Any` |
 | `Attacks` | Attacks that the rules refuse |
@@ -94,6 +95,9 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
 - **Arithmetic has the types that its table says** (`NumOp.eval_gives`), for integers of any size, ratios, floats and complex numbers. `Int + Int` gives an
   `Int` or an overflow error, or a `BigInt` and never an error (`NumOp.exact_small`). Typed code computes the same numbers as untyped code
   (`NumOp.number_exact`, `NumOp.number_float`, `NumOp.fixed_exact`). `(* 0 1.5)` is an exact 0, so its type is `Number` (`zero_stays_exact`).
+- **`set!` on local variables can be translated away**, so a total function may use it. For a small language with two `Int` variables, `if` and nested loops,
+  the version with `set!` and the total one always end in the same way, also with the same overflow errors (`LocalState.same_outcome`). The rules accept
+  the translation as total (`LocalState.pure_accepted`).
 - Untyped code may build values of a `struct:` with a constructor that checks each field (`checkedConstructor_ok`, `constructors_never_wrong`). A wrong
   field is an ordinary error. The fields can be basic types, other structs, `Any`, and each of these or `#nil`. A field with a function
   accepts any function, and each call checks the result (`toTyped_ok`, `toStored_ok`, `handlers_never_wrong`).
@@ -149,6 +153,8 @@ rely on it**. Not stated here at all:
 - That an operation of the runtime gives a result of the type in its signature.
 - That the Rust code for numbers gives the results of `Numbers`. On 2026-12-31, 180,000 random cases of all kinds of numbers gave the same, to the
   last bit.
+- The translation of `set!` for more than the small language of `LocalState`: any number of variables of any type, `match`, and loops over a list. The
+  elaborator also uses functions for the code after an `if`, where `LocalState` repeats that code in both branches.
 - That an `Int` at run time has 63 bits. The rule `lit` takes any number, while `+` in the machine raises an error for a result that is too large. The
   Rust kernel has to refuse a larger literal in code that runs.
 

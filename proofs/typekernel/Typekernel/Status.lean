@@ -11,6 +11,7 @@ import Typekernel.Machine
 import Typekernel.Examples
 import Typekernel.Functions
 import Typekernel.Limits
+import Typekernel.LocalState
 import Typekernel.NumberExamples
 import Typekernel.Live.Declared
 import Typekernel.Safety
@@ -58,7 +59,8 @@ def proven : List Name :=
    ``Core.checkedConstructor_ok, ``Core.constructors_never_wrong, ``Core.shapeExports_never_wrong,
    ``Core.toTyped_ok, ``Core.toStored_ok, ``Core.handlers_never_wrong,
    ``NumOp.eval_gives, ``NumOp.eval_total, ``NumOp.exact_small, ``NumOp.number_exact, ``NumOp.number_float, ``NumOp.fixed_exact,
-   ``Num.add_assoc, ``Num.mul_comm, ``Num.mul_assoc, ``Num.mul_add, ``Num.div_mul, ``Core.addBig_accepted, ``Core.zero_stays_exact]
+   ``Num.add_assoc, ``Num.mul_comm, ``Num.mul_assoc, ``Num.mul_add, ``Num.div_mul, ``Core.addBig_accepted, ``Core.zero_stays_exact,
+   ``Core.LocalState.same_outcome, ``Core.LocalState.pure_accepted, ``Core.LocalState.imperative_accepted]
 
 /-- Promises without a proof. Nothing may rely on them. -/
 def missing : List Name := []

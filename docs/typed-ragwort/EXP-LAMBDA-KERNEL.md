@@ -502,6 +502,7 @@ The kernel knows few things. Most of the language is defined with them, and the 
 | `(Table k v)` | A struct of functions that share a private box, `exact`. Untyped code can call them but cannot reach the box | `Containers` |
 | `case-lambda`, `case->` | A struct with one function for each number of arguments. The elaborator picks the field | `Functions` |
 | Optional arguments | A second clause that has the default | `Functions` |
+| `set!` on local variables in total code | New variables, and loops as total functions | `LocalState` |
 | Rest arguments | One parameter that takes a list | `Functions` |
 | `(values a b)`, `let-values` | A struct that is not AnySafe, and reading its fields | `Functions` |
 | `E:V` | `{x : E | (E:V? x)}`, where the test is a `match` | `Variants` |
@@ -586,7 +587,15 @@ is not.
 2. **Unification solves only cases with one answer** (a variable applied to different variables). Others wait until more is known. If one is left at the end, it is an error that asks for a type.
 3. **`match` on an indexed enum** solves the equations of the indices. An arm that cannot happen is left out, and the elaborator gives the kernel the proof.
 4. **Facts for inequalities** come from the tests around the code. The search is linear arithmetic with a limit, and gives a checkable proof.
-5. **Messages never show kernel terms** unless asked. When two types differ, the message shows the first place where they differ, with the unfolded and the written form.
+5. **`set!` in total code** (user, 2026-12-31). A `set!` cannot be total by itself: a proof of `x = 1` would be wrong after `(set! x 2)`. But a function that assigns only its own
+   local variables gives the same result for the same arguments. So the elaborator translates it before the kernel sees it: each `set!` makes a new variable, and a loop
+   becomes a total function that takes the variables as arguments. No kernel rule is needed. `LocalState.lean` proves for a small language that both versions
+   always end in the same way.
+   - Allowed: local variables in straight code, `if`, `match`, and loops that have to end: over a list, or with something that gets smaller.
+   - Refused: a variable that a stored or returned `lambda` uses, a module variable, a box, a mutable field. The message names the variable and the reason.
+   - The compiler compiles the translated version, so that the kernel and the compiler see the same program. The variables need no boxes.
+   - The kernel cannot notice a translation that is well typed but wrong. Tests run both versions.
+6. **Messages never show kernel terms** unless asked. When two types differ, the message shows the first place where they differ, with the unfolded and the written form.
 
 ## 8. Speed and limits
 
@@ -714,6 +723,8 @@ A proof of everything is a research project. S2 has to come before S1, because n
     everything, and some equalities it does not find.
 
 13. Constructors for untyped code (section 10, Gate A). **Proven on 2026-12-31**: no untyped code goes wrong with constructors that check each field. No new rule was needed.
+
+14. `set!` on local variables in total code (section 7). **Proven on 2026-12-31** for a small language with two variables, `if` and nested loops.
 
 **What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `(S? x)` gives the type with all parameters `Any`, if each one is covariant or exact. No test can tell what the parameters were.
 

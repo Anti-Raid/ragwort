@@ -16,6 +16,7 @@ import Typekernel.Attacks
 import Typekernel.Examples
 import Typekernel.CheckedConstructors
 import Typekernel.NumberExamples
+import Typekernel.LocalState
 import Typekernel.Containers
 import Typekernel.Cleanup
 import Typekernel.Functions
