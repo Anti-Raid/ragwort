@@ -107,14 +107,8 @@ impl Kernel {
 
     /// Returns whether a term may use the variables in scope as often as `uses` says.
     pub fn allowed(&self, context: Context, uses: &Uses) -> bool {
-        let mut index = 0;
-        while let Some(entry) = self.store.entry(context, index) {
-            if !entry.count.allows(uses.of(index)) {
-                return false;
-            }
-            index += 1;
-        }
-        true
+        // Any variable may stay unused, so the ones after the last use do not matter.
+        uses.counts().iter().zip(self.store.entries(context)).all(|(used, entry)| entry.count.allows(*used))
     }
 
     /// Adds a parameter without a value, and returns the context below it.

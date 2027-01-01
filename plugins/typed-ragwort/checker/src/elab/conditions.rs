@@ -36,6 +36,9 @@ enum Part<'a> {
     Same,
 }
 
+/// The arguments of a call, with their counts.
+type Arguments = Vec<(Count, TermId)>;
+
 impl Definitions {
     pub(super) fn conditional(&mut self, scope: &Scope, test: Code<'_>, then: Next<'_>, other: Next<'_>, hint: Option<TermId>) -> Elab<Typed> {
         let places = self.places(test);
@@ -327,6 +330,9 @@ impl Definitions {
             if value.mode == Mode::Total && is_bool {
                 let fact = self.fact(&inside, term, outcome)?;
                 inside.facts.extend(fact);
+                if !outcome {
+                    self.rule_out(&mut inside, term)?;
+                }
             }
             let span = match &next {
                 Next::Code(code) => code.span(),
@@ -341,8 +347,8 @@ impl Definitions {
         Ok(Typed { term: self.add(Term::The(result, term))?, ty: result, mode })
     }
 
-    /// Returns what a test says about a variable if it turns out as `outcome`. `inside` is the scope of the branch, whose innermost variable is the proof.
-    fn fact(&mut self, inside: &Scope, test: TermId, outcome: bool) -> Elab<Option<Fact>> {
+    /// Returns the procedure and the arguments of a test, which is below the proof that is the innermost variable of `inside`.
+    pub(super) fn tested_call(&mut self, inside: &Scope, test: TermId) -> Elab<Option<(TermId, Arguments)>> {
         let mut test = self.kernel.store.shift(test, 1)?;
         // A variable that holds the result of a test tells the same.
         while let Term::Var(index) = self.kernel.store.get(test) {
@@ -352,13 +358,19 @@ impl Definitions {
             }
         }
         let Term::App(Mode::Total, function, arguments) = self.kernel.store.get(test) else { return Ok(None) };
-        let proof = self.kernel.store.var(0)?;
         let mut list = Vec::new();
         let mut rest = arguments;
         while let Term::Arg(count, argument, next) = self.kernel.store.get(rest) {
             list.push((count, argument));
             rest = next;
         }
+        Ok(Some((function, list)))
+    }
+
+    /// Returns what a test says about a variable if it turns out as `outcome`. `inside` is the scope of the branch, whose innermost variable is the proof.
+    pub(super) fn fact(&mut self, inside: &Scope, test: TermId, outcome: bool) -> Elab<Option<Fact>> {
+        let Some((function, mut list)) = self.tested_call(inside, test)? else { return Ok(None) };
+        let proof = self.kernel.store.var(0)?;
         let Some(&(_, value)) = list.last() else { return Ok(None) };
         let narrowed = match self.kernel.store.get(function) {
             Term::Prim(Prim::Is(base)) if outcome => {
@@ -411,7 +423,7 @@ impl Definitions {
     }
 
     /// Returns the variable that a tested value is, possibly as a value of another type.
-    fn tested_level(&self, scope: &Scope, value: TermId) -> Option<u32> {
+    pub(super) fn tested_level(&self, scope: &Scope, value: TermId) -> Option<u32> {
         let mut value = value;
         loop {
             match self.kernel.store.get(value) {
@@ -420,7 +432,7 @@ impl Definitions {
                     let level = scope.depth - 1 - index;
                     let is_fixed = self.kernel.store.entry(scope.context, index).is_some_and(|entry| !entry.late);
                     return if is_fixed && level >= self.scope.depth {
-                        Some(level)
+                        Some(self.original(scope, level))
                     } else {
                         None
                     };
@@ -430,9 +442,28 @@ impl Definitions {
         }
     }
 
+    /// Returns the variable that the one at `level` is another name for, or `level` itself. A `match` gives its value a name first, and tests that one.
+    fn original(&self, scope: &Scope, level: u32) -> u32 {
+        let mut level = level;
+        while let Some(value) = self.kernel.store.entry(scope.context, scope.depth - 1 - level).and_then(|entry| entry.value)
+            && let Term::Var(index) = self.kernel.store.get(value)
+            // The value is outside of the scope of its variable.
+            && level > index + self.scope.depth
+        {
+            level -= 1 + index;
+        }
+        level
+    }
+
+    /// Returns what the tests around the code say about a variable.
+    pub(super) fn known_fact(&self, scope: &Scope, level: u32) -> Option<Fact> {
+        let level = self.original(scope, level);
+        scope.facts.iter().rev().find(|fact| fact.level == level).copied()
+    }
+
     /// Returns the value of a variable as one of the narrowest type that is known here.
     pub(super) fn read(&mut self, scope: &Scope, level: u32) -> Elab<Typed> {
-        let Some(fact) = scope.facts.iter().rev().find(|fact| fact.level == level).copied() else {
+        let Some(fact) = self.known_fact(scope, level) else {
             return self.variable(scope, level);
         };
         let by = scope.depth - fact.depth;

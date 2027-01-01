@@ -1,16 +1,19 @@
 //! The command `ragwort-optimizer`.
+#![forbid(unsafe_code)]
 
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ragwort_optimizer::{Compiled, Session};
+use ragwort_optimizer::{Cache, Compiled, Session};
 
 const USAGE: &str = "\
-usage: ragwort-optimizer check [--runtime file] [name=path ...] main.rg
+usage: ragwort-optimizer check [--runtime file] [--no-cache] [name=path ...] main.rg
 
 Checks the types of main.rg. Give each module that it requires as name=path, in the order in which they require each other. Those are checked too, and then run, since their macros
-can be needed.";
+can be needed.
+
+The compiled runtime is kept in your cache folder, so later starts are faster. --no-cache compiles it again and keeps nothing.";
 
 /// The runtime file of this repository.
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
@@ -18,6 +21,8 @@ const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragw
 /// What the command line asks for.
 struct Command {
     runtime: String,
+    /// Whether the compiled runtime is kept in a file.
+    cache: bool,
     /// The names and paths of the modules. The last one is the module to check.
     modules: Vec<(String, String)>,
 }
@@ -28,13 +33,15 @@ impl Command {
         if arguments.next().as_deref() != Some("check") {
             return Err(USAGE.to_string());
         }
-        let (mut runtime, mut modules, mut main) = (RUNTIME.to_string(), Vec::new(), None);
+        let (mut runtime, mut cache, mut modules, mut main) = (RUNTIME.to_string(), true, Vec::new(), None);
         while let Some(argument) = arguments.next() {
             if main.is_some() {
                 return Err(format!("unexpected `{argument}` after the module to check"));
             }
             if argument == "--runtime" {
                 runtime = arguments.next().ok_or("`--runtime` needs a file")?;
+            } else if argument == "--no-cache" {
+                cache = false;
             } else if argument.starts_with("--") {
                 return Err(format!("unknown option `{argument}`\n\n{USAGE}"));
             } else if let Some((name, path)) = argument.split_once('=') {
@@ -46,13 +53,17 @@ impl Command {
         let path = main.ok_or(USAGE)?;
         let name = Path::new(&path).file_stem().map(|stem| stem.to_string_lossy().into_owned()).ok_or_else(|| format!("`{path}` is no file"))?;
         modules.push((name, path));
-        Ok(Self { runtime, modules })
+        Ok(Self { runtime, cache, modules })
     }
 
     /// Runs the command, and returns whether all modules are right.
     fn run(&self) -> Result<bool, String> {
         let asset = std::fs::read(&self.runtime).map_err(|error| format!("cannot read {}: {error}", self.runtime))?;
-        let compiled = Compiled::new(&asset).map_err(|error| error.to_string())?;
+        let compiled = match Cache::of_user().filter(|_| self.cache) {
+            Some(cache) => Compiled::cached(&asset, &cache),
+            None => Compiled::new(&asset),
+        };
+        let compiled = compiled.map_err(|error| error.to_string())?;
         let mut session = Session::start(&compiled).map_err(|error| error.to_string())?;
         let last = self.modules.len() - 1;
         for (index, (name, path)) in self.modules.iter().enumerate() {

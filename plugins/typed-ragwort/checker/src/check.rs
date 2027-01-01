@@ -278,7 +278,7 @@ impl<'m> Checker<'m> {
                         self.name_type(name, ty, *span);
                     }
                 }
-                TypeDecl::Enum { name, symbols, variants, span, .. } => {
+                TypeDecl::Enum { name, symbols, variants, imported, span, .. } => {
                     self.at = *span;
                     let id = EnumId(self.types.enums.len() as u32);
                     let kind = if *symbols {
@@ -297,11 +297,16 @@ impl<'m> Checker<'m> {
                     self.types.enums.push(EnumInfo { name: name.clone(), kind, variants: infos });
                     let ty = self.types.intern(TyKind::Enum(id))?;
                     self.names.declare(ty);
-                    self.name_type(name, ty, *span);
+                    if !imported {
+                        self.name_type(name, ty, *span);
+                    }
                     if !symbols {
                         for (index, variant) in variants.iter().enumerate() {
                             let ty = self.types.intern(TyKind::EnumVariant(id, VariantId(index as u32)))?;
-                            self.name_type(&format!("{name}:{}", variant.name), ty, variant.span);
+                            self.names.declare(ty);
+                            if !imported {
+                                self.name_type(&format!("{name}:{}", variant.name), ty, variant.span);
+                            }
                         }
                     }
                 }
@@ -1439,6 +1444,10 @@ impl<'m> Checker<'m> {
                 }
                 Pattern::Symbol(name) => self.symbol_variant(ty, name, arm.span)?,
                 Pattern::Variant(name, vars) => self.table_variant(ty, name, vars, arm.span)?,
+                Pattern::Test(_) => {
+                    self.problem(arm.span, "not supported yet: a jump table".to_string());
+                    continue;
+                }
             };
             if let Some(target) = target {
                 let kind = self.types.kind(target).clone();

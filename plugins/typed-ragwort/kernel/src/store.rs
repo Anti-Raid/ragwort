@@ -276,17 +276,20 @@ impl Store {
 
     /// Returns the variable `index`.
     pub fn entry(&self, context: Context, index: u32) -> Option<Entry> {
+        self.entries(context).nth(index as usize)
+    }
+
+    /// Returns the variables in scope, from the innermost one on.
+    pub fn entries(&self, context: Context) -> impl Iterator<Item = Entry> {
         let mut context = context;
-        let mut left = index;
-        while context != Context::EMPTY {
-            let (entry, outside) = self.contexts[context.0 as usize - 1];
-            if left == 0 {
-                return Some(entry);
+        std::iter::from_fn(move || {
+            if context == Context::EMPTY {
+                return None;
             }
-            left -= 1;
+            let (entry, outside) = self.contexts[context.0 as usize - 1];
             context = outside;
-        }
-        None
+            Some(entry)
+        })
     }
 
     /// Returns the type of the variable `index` in terms of all variables in scope.

@@ -32,15 +32,18 @@ needed. `main.rg` does not run.
 | Output | Meaning |
 | --- | --- |
 | `main.rg: ok` | The kernel confirmed the types. |
-| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as vectors. The next lines say what. |
+| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as optional parameters. The next lines say what. |
 | `main.rg: ok, no typed code` | Nothing is typed here, and nothing breaks the types of other modules. |
 | `main.rg:3:31: ...` | A mistake, or something that the checker cannot read yet. |
 
 The exit code is 0 if all is right, 1 if not, and 2 if a file is missing or the runtime failed.
 
+The first run compiles the runtime to machine code and keeps it in your cache folder, `~/Library/Caches/ragwort-optimizer` on a Mac and `~/.cache/ragwort-optimizer` on Linux. Later runs start in under
+0.1 s. The file is only used for exactly this runtime, and only if nobody else can write it. `--no-cache` turns this off, and you can delete the file at any time.
+
 ## What is missing
 
 - Types make no code faster yet.
-- `scheme/typed` does not have `enum:`, `declare`, `inst`, `assert-type`, type variables or the types of `make-effect` yet.
+- `scheme/typed` does not have `enum:` with `#:symbols`, `declare`, `inst`, `assert-type`, type variables or the types of `make-effect` yet.
 - A module that uses functions of a host cannot run here, so no module that requires it can be checked.
 - If the kernel cannot confirm a module, other modules see only the types that are written in it.

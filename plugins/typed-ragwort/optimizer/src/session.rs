@@ -1,4 +1,5 @@
 //! A runtime with the modules that were read so far. See [`Session`].
+#![forbid(unsafe_code)]
 
 use std::collections::HashSet;
 use std::fmt;
@@ -6,15 +7,16 @@ use std::fmt;
 use ragwort::host::base::Kind;
 use ragwort::host::expanded::{Module as ExpandedModule, TypeDeclaration};
 use ragwort::host::modules::{MODULES, SCHEME};
-use ragwort::host::{Expanded, Fault, Host, HostFunctions, Loaded, Root, RunResult, Runtime};
-use ragwort_typechk::elaborate::{Elaborated, Global};
+use ragwort::host::{CompilerOptions, Expanded, Fault, Host, HostFunctions, Loaded, Root, RunResult, Runtime, Tier};
+use ragwort_typechk::elab::{Confirmed, Definitions};
 use ragwort_typechk::term::{GlobalId, Item, TypeExpr};
 use ragwort_typechk::{Config, Library, Problem, Problems};
 use ragwort_wasm_engine::Engine;
 use ragwort_wasm_wasmtime::Wasmtime;
 
+use crate::cache::Cache;
 use crate::known::{Known, KnownType};
-use crate::translate::{Translated, Translator};
+use crate::translate::{Reader, Translated, Translator};
 
 /// Why a session cannot go on. A mistake in a module is no such error: see [`Verdict::Wrong`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +116,13 @@ impl Compiled {
         let module = engine.load(asset).map_err(|error| SessionError(error.to_string()))?;
         Ok(Self { engine, module })
     }
+
+    /// The same, but only compiles `asset` if `cache` does not have it.
+    pub fn cached(asset: &[u8], cache: &Cache) -> Result<Self, SessionError> {
+        let engine = Wasmtime::new().map_err(|error| SessionError(error.to_string()))?;
+        let module = cache.load(&engine, asset).map_err(|error| SessionError(error.to_string()))?;
+        Ok(Self { engine, module })
+    }
 }
 
 /// Reads modules in the order in which they require each other.
@@ -124,6 +133,8 @@ pub struct Session {
     /// The table in which `require` finds modules.
     libraries: Root,
     library: Library,
+    /// What the definition files say about the libraries.
+    definitions: Definitions,
     known: Known,
     /// The modules that were added.
     modules: HashSet<String>,
@@ -143,10 +154,13 @@ impl Session {
     pub fn start(compiled: &Compiled) -> Result<Self, SessionError> {
         let mut runtime = Runtime::start(&compiled.engine, &compiled.module, Self::HEAP, &HostFunctions::new()).map_err(|error| SessionError(error.to_string()))?;
         let mut host = runtime.host()?;
+        // Little of this code runs, mostly macros. Bytecode of the libraries loads many times faster than machine code.
+        host.set_compiler_options(&CompilerOptions { tier: Tier::Bytecode, ..CompilerOptions::DEFAULT })?;
         let table = host.push_table()?;
         let libraries = host.root_slot(table)?;
         let library = Library::load().map_err(|problem| SessionError(format!("the types of the libraries: {problem}")))?;
-        let mut session = Self { runtime, libraries, library, known: Known::default(), modules: HashSet::new(), types: Vec::new() };
+        let definitions = Definitions::standard().map_err(|problem| SessionError(format!("the definitions of the libraries: {problem}")))?;
+        let mut session = Self { runtime, libraries, library, definitions, known: Known::default(), modules: HashSet::new(), types: Vec::new() };
         for &(name, source) in MODULES.iter().chain([&SCHEME]) {
             if let Err(problem) = session.load(name, name, source, &[])? {
                 return Err(SessionError(format!("the library `{name}` does not load: {problem}")));
@@ -270,10 +284,10 @@ impl Session {
     // Types
 
     fn judge(&mut self, expanded: &ExpandedModule, file: &str, source: &str) -> Result<Verdict, SessionError> {
-        let (library, known) = (&self.library, &mut self.known);
+        let (library, definitions, known) = (&self.library, &self.definitions, &mut self.known);
         // The scope ends with the thread, whose stack has room for code that is nested as deeply as the checker allows.
         let judged = std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(Self::STACK).spawn_scoped(scope, || Judge { library, known }.judge(expanded, file));
+            let thread = std::thread::Builder::new().stack_size(Self::STACK).spawn_scoped(scope, || Judge { library, definitions, known }.judge(expanded, file));
             thread.map(|thread| thread.join())
         });
         match judged {
@@ -323,27 +337,31 @@ impl Judged {
 /// Checks one module.
 struct Judge<'s> {
     library: &'s Library,
+    definitions: &'s Definitions,
     known: &'s mut Known,
 }
 
 impl Judge<'_> {
     fn judge(self, expanded: &ExpandedModule, file: &str) -> Judged {
-        let translated = match Translator::translate(expanded, file, self.library.builtins(), self.known) {
+        // The translation for the older checker adds the structs of the module again.
+        let mut before = self.known.clone();
+        let translated = match Translator::translate(Reader::Kernel, expanded, file, self.library.builtins(), self.known) {
             Ok(translated) => translated,
             Err(problems) => return Judged::Wrong(problems),
         };
-        let judged = match self.library.elaborate(&translated.module) {
-            Ok(done) => {
-                self.keep(expanded, &translated, Some(&done));
-                return if translated.typed || !done.items.is_empty() {
+        let judged = match self.library.confirm(&translated.module, self.definitions) {
+            Ok(confirmed) => {
+                let is_typed = translated.typed || confirmed.items > 0;
+                self.keep(expanded, &translated, Some(&confirmed));
+                return if is_typed {
                     Judged::Confirmed
                 } else {
                     Judged::Untyped
                 };
             }
-            Err(Problems(problems)) if problems.iter().any(Problem::is_unsupported) => match self.library.check(&translated.module, Config::default()) {
-                Ok(_) => Judged::Unconfirmed(problems.into_iter().filter(Problem::is_unsupported).collect()),
-                Err(Problems(problems)) => Judged::Wrong(problems),
+            Err(Problems(problems)) if problems.iter().any(Problem::is_unsupported) => match self.check_old(expanded, file, &mut before) {
+                Ok(()) => Judged::Unconfirmed(problems.into_iter().filter(Problem::is_unsupported).collect()),
+                Err(problems) => Judged::Wrong(problems),
             },
             Err(Problems(problems)) => Judged::Wrong(problems),
         };
@@ -351,14 +369,23 @@ impl Judge<'_> {
         judged
     }
 
-    /// Keeps the types of the module's variables for the modules that import them. Without `done`, only the types that are written are known.
-    fn keep(self, expanded: &ExpandedModule, translated: &Translated, done: Option<&Elaborated>) {
+    /// Lets the older checker judge a module. It knows more of the language, and nothing checks its work.
+    fn check_old(&self, expanded: &ExpandedModule, file: &str, known: &mut Known) -> Result<(), Vec<Problem>> {
+        let translated = Translator::translate(Reader::Old, expanded, file, self.library.builtins(), known)?;
+        match self.library.check(&translated.module, Config::default()) {
+            Ok(_) => Ok(()),
+            Err(Problems(problems)) => Err(problems),
+        }
+    }
+
+    /// Keeps the types of the module's variables for the modules that import them. Without `confirmed`, only the types that are written are known.
+    fn keep(self, expanded: &ExpandedModule, translated: &Translated, confirmed: Option<&Confirmed>) {
         let numbers = (0..).zip(translated.numbers.iter().copied()).collect();
         for item in &translated.module.items {
             let Item::Define { global: GlobalId(slot), ty, .. } = item else { continue };
-            let ty: Option<TypeExpr> = match done.map(|done| (done, done.globals[*slot as usize])) {
-                Some((done, Global::Variable(ty))) => done.written(ty),
-                _ => ty.clone(),
+            let ty: Option<TypeExpr> = match confirmed {
+                Some(confirmed) => confirmed.written.get(*slot as usize).cloned().flatten(),
+                None => ty.clone(),
             };
             self.known.set_variable(&expanded.name, *slot, ty.and_then(|ty| Known::renumbered(&ty, &numbers)));
         }

@@ -29,14 +29,10 @@ impl TypeExpr {
     pub fn read(form: &SExpr) -> Result<Self, Problem> {
         let span = form.span;
         if let Some(name) = form.symbol() {
-            let kind = match name.strip_suffix('?') {
-                Some(inner) if !inner.is_empty() => {
-                    let inner = TypeExpr { kind: TypeExprKind::Named(inner.to_string()), span };
-                    TypeExprKind::Nullable(Box::new(inner))
-                }
-                _ => TypeExprKind::Named(name.to_string()),
+            return match name.strip_suffix('?') {
+                Some(inner) if !inner.is_empty() => Err(Self::short_nullable(inner, span)),
+                _ => Ok(Self { kind: TypeExprKind::Named(name.to_string()), span }),
             };
-            return Ok(Self { kind, span });
         }
         let Some((head, args)) = form.call() else {
             return Err(form.problem("expected a type"));
@@ -81,6 +77,11 @@ impl TypeExpr {
             (name, args) => TypeExprKind::Apply(name.to_string(), Self::read_all(args)?),
         };
         Ok(Self { kind, span })
+    }
+
+    /// Returns the error for `T?`, which could also be the name of the test for `T`.
+    pub fn short_nullable(name: &str, span: Span) -> Problem {
+        Problem { message: format!("unknown type `{name}?`: write `(Nullable {name})`"), span }
     }
 
     fn read_all(forms: &[SExpr]) -> Result<Vec<Self>, Problem> {

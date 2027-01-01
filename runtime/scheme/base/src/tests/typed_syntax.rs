@@ -22,6 +22,10 @@ fn typed_code_runs_as_if_it_had_no_types() {
         ("(define: (f . xs) -> (List Int) xs) (f 1 2)", "(1 2)"),
         ("(struct: P ([x Int] [y P? #:mutable])) (define: (f [p P]) -> Int (set! p.y p) p.y.y.x) (list (f (P 3 #nil)) (P? (P 1 2)) (P? 1))", "(3 #t #f)"),
         ("(struct: Empty ()) (Empty? (Empty))", "#t"),
+        ("(enum: T (Leaf [n Int]) (Node [l T] [r T]) None) (define: (sum [t T]) -> Int (match t [(T:Leaf n) n] [(T:Node l r) (+ (sum l) (sum r))] [T:None 0]))
+          (list (sum (T:Node (T:Leaf 1) (T:Node (T:Leaf 2) T:None))) (T? T:None) (T:Leaf? T:None))", "(3 #t #f)"),
+        // What comes after a keyword is an option, and no variant.
+        ("(define (meta x) {'name x}) (enum: E (A [x Int]) B #:meta (meta 5)) (table-ref (table-meta (E:A 1)) 'name)", "5"),
         ("(define: (f [n Int]) -> Int (let loop (([i Int] 0) (sum 0)) (if (< i n) (loop (+ i 1) (+ sum i)) sum))) (f 5)", "10"),
         ("(define: (f [n Int]) -> Int (let (([a Int] n) (b 2)) (let* (([c Int] (+ a b)) (d c)) (letrec (([g (-> (Int) Int)] (lambda ([x Int]) -> Int (+ x d)))) (g 1))))) (f 5)", "8"),
         ("(define: (f [n Int]) -> Int (define: (g [k Int]) -> Int (+ k n)) (define: [m Int] 3) (g m)) (f 5)", "8"),

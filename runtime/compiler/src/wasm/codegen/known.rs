@@ -26,6 +26,9 @@ use super::flow::Flow;
 /// The units of compile work that each sweep pays for each instruction.
 const SWEEP_WORK: u64 = 16;
 
+/// The most calls that a call of a native function can lead to, with the call itself. Native code cannot pause, so this limits how long a program runs past its fuel.
+const NATIVE_CALLS: u32 = 64;
+
 /// What the closures of a function capture at one upvalue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fact {
@@ -77,6 +80,8 @@ pub(super) struct Code {
     pub entry: u32,
     /// The native variant.
     pub native: Option<u32>,
+    /// The most calls that a call of the native variant can lead to, with the call itself.
+    pub calls: u32,
 }
 
 /// The procedure that an earlier form stores in a module variable: the clauses that a call can run, in order.
@@ -101,8 +106,12 @@ pub(super) struct Known {
     /// call. A closure of the function runs the first one that fits a call.
     clauses: Vec<Vec<u32>>,
     takes: Vec<Takes>,
-    /// Whether each function is native: its code makes no continuation call, so it runs to its return or raise.
+    /// Whether each function is native: its code makes no continuation call, so it runs to its return or raise. [`Known::decide`] sets it.
     native: Vec<bool>,
+    /// Whether nothing but its calls and its flow can keep each function from being native.
+    candidates: Vec<bool>,
+    /// For each native function, the most calls that a call of it can lead to, with the call itself.
+    calls: Vec<u32>,
     /// For each function, the variable that each value was read from, if an earlier form defines it as a procedure.
     read: Vec<HashMap<u32, u32>>,
     /// The procedures in those variables.
@@ -183,24 +192,93 @@ impl Known {
             }
         }
         let values = functions.iter().enumerate().map(|(index, function)| values_of(function, owners[index], &upvalues[index], &own)).collect();
-        let native = functions
+        let candidates = functions
             .iter()
             .enumerate()
             .map(|(index, function)| index + 1 != count && !takes[index].listed() && may_be_native(function))
             .collect();
-        Ok(Known { values, clauses, takes, native, read, earlier, stored })
+        Ok(Known { values, clauses, takes, native: vec![false; count], candidates, calls: vec![0; count], read, earlier, stored })
     }
 
-    /// Keeps function `index` native only if `flow`, its flow, is one region with no loop: then its work is bounded.
-    pub(super) fn confirm(&mut self, index: usize, flow: &Flow) {
-        if self.native[index] && !flow.is_single() {
-            self.native[index] = false;
+    /// Decides which functions of `program` are native, callees before their callers, and returns the flows that it needed for that. A function is native if it
+    /// calls only native functions, at most [`NATIVE_CALLS`] in all, and its flow is one region with no loop. A function in a cycle of calls is not, as one of its
+    /// callees is still undecided.
+    pub(super) fn decide(&mut self, mc: &Mutation<'_>, program: &Program<'_, '_>) -> Result<Vec<Option<Flow>>, CompileError> {
+        let mut flows: Vec<Option<Flow>> = program.functions.iter().map(|_| None).collect();
+        for index in self.callees_first(mc, program)? {
+            let function = &program.functions[index];
+            let Some(calls) = self.calls_of(index, function) else { continue };
+            let flow = Flow::of(mc, function, |inst| self.native_call(index, inst).is_some())?;
+            self.native[index] = flow.is_single();
+            self.calls[index] = calls;
+            flows[index] = Some(flow);
         }
+        Ok(flows)
     }
 
-    /// Returns whether function `index` may be native, before [`Known::confirm`] checks its flow.
-    pub(super) fn may_be_native(&self, index: usize) -> bool {
+    /// Returns the candidates, each after the candidates that it calls, except in a cycle. Charges compile work for each instruction.
+    fn callees_first(&self, mc: &Mutation<'_>, program: &Program<'_, '_>) -> Result<Vec<usize>, CompileError> {
+        let mut callees: Vec<Vec<usize>> = vec![Vec::new(); self.candidates.len()];
+        for (index, function) in program.functions.iter().enumerate().filter(|(index, _)| self.candidates[*index]) {
+            for block in function.blocks.iter() {
+                mc.spend_work(block.insts.len() as u64 + 1)?;
+            }
+            for (f, count) in calls_in(function) {
+                if let Some((Callee::Own(callee), _)) = self.direct(index, f, count)
+                    && self.candidates[callee as usize]
+                {
+                    callees[index].push(callee as usize);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        let mut seen = vec![false; callees.len()];
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for start in (0..callees.len()).filter(|&index| self.candidates[index]) {
+            if seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            open.push((start, 0));
+            while let Some((index, next)) = open.pop() {
+                let Some(&callee) = callees[index].get(next) else {
+                    order.push(index);
+                    continue;
+                };
+                open.push((index, next + 1));
+                if !seen[callee] {
+                    seen[callee] = true;
+                    open.push((callee, 0));
+                }
+            }
+        }
+        Ok(order)
+    }
+
+    /// Returns the most calls that a call of `function`, which is function `index`, can lead to, with the call itself. `None` if it makes a call that is not native,
+    /// or more than [`NATIVE_CALLS`].
+    fn calls_of(&self, index: usize, function: &Function<'_, '_>) -> Option<u32> {
+        let mut calls = 1;
+        for (f, count) in calls_in(function) {
+            calls += match self.native_callee(index, f, count)? {
+                (Callee::Own(callee), _) => self.calls[callee as usize],
+                (Callee::Earlier(code), _) => code.calls,
+            };
+            if calls > NATIVE_CALLS {
+                return None;
+            }
+        }
+        Some(calls)
+    }
+
+    /// Returns whether function `index` is native.
+    pub(super) fn is_native(&self, index: usize) -> bool {
         self.native[index]
+    }
+
+    /// Returns the most calls that a call of native function `index` can lead to, with the call itself.
+    pub(super) fn native_calls(&self, index: usize) -> u32 {
+        self.calls[index]
     }
 
     /// Returns the function whose closure `value` of function `index` is, if that is known.
@@ -243,7 +321,12 @@ impl Known {
     /// its positional parameters.
     pub(super) fn native_call(&self, index: usize, inst: &Inst<'_, '_>) -> Option<(Callee, usize)> {
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return None };
-        let (callee, positional) = self.direct(index, *f, args.len())?;
+        self.native_callee(index, *f, args.len())
+    }
+
+    /// Returns what [`Known::direct`] does, if that function is native.
+    pub(super) fn native_callee(&self, index: usize, f: Val, count: usize) -> Option<(Callee, usize)> {
+        let (callee, positional) = self.direct(index, f, count)?;
         let native = match callee {
             Callee::Own(function) => self.native[function as usize],
             Callee::Earlier(code) => code.native.is_some(),
@@ -354,15 +437,31 @@ fn values_of(function: &Function<'_, '_>, owner: Option<u32>, upvalues: &[Fact],
     values
 }
 
-/// Returns whether `function`'s code makes no continuation call: no call, guard, or request but `raise`, and its blocks
-/// end only in jumps, branches, switches, returns and raises.
+/// Returns the procedure and the number of arguments of each call in `function`.
+fn calls_in(function: &Function<'_, '_>) -> Vec<(Val, usize)> {
+    let mut calls = Vec::new();
+    for block in function.blocks.iter() {
+        for inst in block.insts.iter() {
+            if let Inst::Call { f, args, .. } | Inst::Take { f, args, .. } = inst {
+                calls.push((*f, args.len()));
+            }
+        }
+        if let End::TailCall { f, args } = &block.end {
+            calls.push((*f, args.len()));
+        }
+    }
+    calls
+}
+
+/// Returns whether `function`'s code makes no continuation call if its calls are native: it has no guard and no request but `raise`, and its blocks
+/// end only in jumps, branches, switches, calls, returns and raises.
 fn may_be_native(function: &Function<'_, '_>) -> bool {
     if !function.guards.is_empty() {
         return false;
     }
     function.blocks.iter().all(|block| {
         let insts = block.insts.iter().all(|inst| {
-            !inst.is_call()
+            (!inst.is_call() || matches!(inst, Inst::Call { .. } | Inst::Take { .. }))
                 && !matches!(inst, Inst::Caught { .. })
                 && !matches!(inst, Inst::Prim { prim: Prim::Request(request), .. } if *request != Request::Raise)
         });
@@ -374,6 +473,7 @@ fn may_be_native(function: &Function<'_, '_>) -> bool {
                 | End::Return(_)
                 | End::ReturnAll(_)
                 | End::ReturnValues { .. }
+                | End::TailCall { .. }
                 | End::TailPrim { prim: Prim::Request(Request::Raise), .. }
         );
         insts && end

@@ -65,7 +65,7 @@ Ragwort itself gives no key a meaning, except that it writes `macro`. The reader
 | --- | --- |
 | `(doc "text")` | `#^"text"` |
 | `(type T)` | `define:`, `the`, `[name Type]`, and `-> Type` on the body of a procedure. The variable of a procedure has `(-> (T ...) R)` if all of its types are written. `T?` is `(? T)` |
-| `(fields (...))` | `struct:`, on the type's name: `(name T)` or `(name T #:mutable)` for each field |
+| `(fields (...))` | `struct:`, on the type's name, and `enum:`, on the name of each variant: `(name T)` or `(name T #:mutable)` for each field |
 | `(typed)` | `define:`, on the variable, and `typed-lambda`. The code in it is typed code |
 | `(macro name)` | an expression that the macro `name` made. Only in the data |
 

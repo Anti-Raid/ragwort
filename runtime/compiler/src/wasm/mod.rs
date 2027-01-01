@@ -446,7 +446,7 @@ impl Convention {
     }
 
     /// Sets [`RECORD_TAIL`] on the top record: a call in tail position is about to replace the running frame, so a traceback
-    /// shows a gap above that record. A native function makes no call, so it never does this.
+    /// shows a gap above that record. A native function has no record above it, and notes the gap only if its callee raises.
     pub fn mark_tail(&self, code: &mut InstructionSink<'_>) {
         if self.native {
             return;
@@ -1063,7 +1063,7 @@ impl Convention {
     /// which returns `#<void>` into the record.
     ///
     /// A native function cannot pause: it takes what is left, down to `0`, so its caller's next charge pauses. Its work
-    /// is bounded, as it has no loop and makes no call.
+    /// is bounded, as it has no loop and the calls below it are limited.
     ///
     /// `lazy` has the locals of the live flonums whose word may be missing, each with its `f64` local. See [`ragwort_wasm_inline::FastPaths::settle_flonum`].
     /// `shared` is the module's [`Convention::pause_helper`] for this many live values, which writes the record and pauses.

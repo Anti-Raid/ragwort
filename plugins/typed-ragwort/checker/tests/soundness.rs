@@ -6,7 +6,7 @@ use common::{accepts, rejects};
 
 #[test]
 fn an_absent_key_gives_nil() {
-    rejects(&[("(define: (f [t (Table Symbol Int)]) -> Int (table-ref t 'missing))", "expected `Int`, got `Int?`")]);
+    rejects(&[("(define: (f [t (Table Symbol Int)]) -> Int (table-ref t 'missing))", "expected `Int`, got `(Nullable Int)`")]);
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn integers_can_be_floats_and_exact_numbers_can_be_ratios() {
         ("(define: (f [x Float]) -> Float (sqrt x))", "expected `Float`, got `Number`"),
         ("(define: (f [x Float]) -> Float (* 0 x))", "expected `Float`, got `Number`"),
         // Arithmetic on large integers can give a small one, so a test for a small one says something.
-        ("(define: (f [x Int?]) -> Int (if (int? x) (string-length x) 0))", "expected `String`, got `Int`"),
+        ("(define: (f [x (Nullable Int)]) -> Int (if (int? x) (string-length x) 0))", "expected `String`, got `Int`"),
         // The sum of no numbers is an exact 0.
         ("(define: (f [xs (List Float)]) -> Float (apply + xs))", "expected `Float`, got `Any`"),
     ]);
@@ -263,7 +263,7 @@ fn library_procedures_do_not_open_typed_tables_and_vectors() {
         ("(define: (f [x (FrozenTable Symbol Int)]) -> Void (table-set! x 'a 1))", "`table-set!` expected a table, got `(FrozenTable Symbol Int)`"),
         ("(define: (f [t (Table Any Any)]) -> (Table Symbol Any) t)", "expected `(Table Symbol Any)`, got `(Table Any Any)`"),
         ("(define: (f [c (Coro Int)]) -> Int (co/resume c))", "expected `Int`, got `Any`"),
-        ("(struct: N ([next N?] [v (Vector Int)])) (define: (f [n N]) -> Any n)", "expected `Any`, got `N`"),
+        ("(struct: N ([next (Nullable N)] [v (Vector Int)])) (define: (f [n N]) -> Any n)", "expected `Any`, got `N`"),
     ]);
 }
 
@@ -301,10 +301,10 @@ fn a_test_tells_no_more_than_it_checked() {
         ("(define: (f [x Any]) -> Int (if (or (int? x) (string? x)) x 0))", "expected `Int`, got `Any`"),
         ("(define: (f [x Any]) -> Int (if (and (int? x) #f) 0 x))", "expected `Int`, got `Any`"),
         ("(define: (f [x Any]) -> Int (if (not (and (int? x) (string? \"a\"))) 0 (string-length x)))", "expected `String`, got `Int`"),
-        ("(define: (f [x Int?] [y Int?]) -> Int (if (and (nil? x) (nil? y)) 0 x))", "expected `Int`, got `Int?`"),
+        ("(define: (f [x (Nullable Int)] [y (Nullable Int)]) -> Int (if (and (nil? x) (nil? y)) 0 x))", "expected `Int`, got `(Nullable Int)`"),
         ("(define: (f [x Any]) -> Int (let ((ok (int? x)) (x \"s\")) (if ok x 0)))", "expected `Int`, got `String`"),
         ("(define: (f [x Any]) -> Int (match x (_ x)))", "expected `Int`, got `Any`"),
-        ("(define: (f [a] [x a?]) -> a (if (nil? x) x x))", "expected `a`, got `a?`"),
+        ("(define: (f [a] [x (Nullable a)]) -> a (if (nil? x) x x))", "expected `a`, got `(Nullable a)`"),
     ]);
 }
 

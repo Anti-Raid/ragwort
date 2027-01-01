@@ -78,7 +78,7 @@ This page lists:
 | Export | Signature | Description |
 | --- | --- | --- |
 | `gcc_add_sites` | `(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32` | Registers a compiled form's table slot range, program-vector root slot (making it weak), sites vector item index, and hint-cells address (`0` if none). |
-| `gcc_raise_site` | `(program: u64, item: u32) -> i32` | Supplies site entry `item` from `program` for the immediately following raise. |
+| `gcc_raise_site` | `(program: u64, item: u32) -> i32` | Supplies site entry `item` from `program` for the immediately following raise, or a tail-call gap if `program` is `#f`. |
 | `gcc_debug` | `(kind: u32, count: u32, site: u64) -> u64` | Executes `debug-info` / `debug-traceback` on the top `count` stack slots (popping them); may return `VALUES`. |
 | `gcc_error_who` | `(err: u64) -> u64` | Reads the blamed procedure/operation name of error object `err`, or `#f` (`error-object-who`). |
 | `gcc_error_traceback` | `(err: u64) -> u64` | Reads the `(name file line)` call trace list of error object `err` (`error-object-traceback`). |

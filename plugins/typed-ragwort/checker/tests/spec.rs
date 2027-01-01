@@ -151,7 +151,7 @@ fn sealed_shaped_tables_immutable_vs_mutable_anysafe() {
 fn recursive_structs_terminate_in_coinductive_anysafe() {
     assert_ok(
         r#"
-        (struct: Node ([val Int] [next Node?]))
+        (struct: Node ([val Int] [next (Nullable Node)]))
         (define: (take-any [x Any]) -> Any x)
         (define: (ok [n Node]) -> Any (take-any n))
         "#,
@@ -159,7 +159,7 @@ fn recursive_structs_terminate_in_coinductive_anysafe() {
 
     assert_err_contains(
         r#"
-        (struct: MutNode ([val Int #:mutable] [next MutNode?]))
+        (struct: MutNode ([val Int #:mutable] [next (Nullable MutNode)]))
         (define: (take-any [x Any]) -> Any x)
         (define: (bad [n MutNode]) -> Any (take-any n))
         "#,
@@ -219,22 +219,22 @@ fn enums_exhaustive_match_and_symbol_enums() {
 fn explicit_nil_narrowing_and_no_bare_truthiness_narrowing() {
     assert_ok(
         r#"
-        (define: (or-zero [x Int?]) -> Int
+        (define: (or-zero [x (Nullable Int)]) -> Int
           (if (nil? x)
               0
               x))
         "#,
     );
 
-    // Bare `(if x ...)` MUST NOT narrow `Int?` to `Int` (Hole 6)
+    // Bare `(if x ...)` MUST NOT narrow `(Nullable Int)` to `Int` (Hole 6)
     assert_err_contains(
         r#"
-        (define: (bad [x Int?]) -> Int
+        (define: (bad [x (Nullable Int)]) -> Int
           (if x
               x
               0))
         "#,
-        "expected `Int`, got `Int?`",
+        "expected `Int`, got `(Nullable Int)`",
     );
 
     // Mutated local binding MUST NOT be narrowed

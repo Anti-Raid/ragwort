@@ -67,9 +67,9 @@ const VALUES: &[(&str, &str)] = &[
     ("(void)", "Void"),
     ("(cons 1 2)", "Pair"),
     ("(list 1)", "List"),
-    ("(vector 1)", ""),
-    ("(box 1)", ""),
-    ("{'a 1}", ""),
+    ("(vector 1)", "Vector"),
+    ("(box 1)", "Box"),
+    ("{'a 1}", "Table"),
     ("car", ""),
 ];
 
@@ -95,7 +95,7 @@ impl Files {
         for form in &files.forms {
             match form.call().expect("a definition") {
                 ("overload:", [name, alternatives @ ..]) => {
-                    for alternative in alternatives.iter().map_while(SExpr::symbol) {
+                    for alternative in alternatives.iter().filter_map(SExpr::symbol) {
                         files.library.insert(alternative.to_string(), Self::name(name));
                     }
                 }
@@ -148,7 +148,7 @@ impl Files {
     }
 
     fn is_type_vars(param: &SExpr) -> bool {
-        param.items().is_some_and(|items| items.iter().all(|item| item.symbol().is_some_and(|name| matches!(name, "a" | "b" | "c" | "d")))) 
+        param.items().is_some_and(|items| items.iter().all(|item| item.symbol().is_some_and(|name| matches!(name, "a" | "b" | "c" | "d" | "k" | "v")))) 
     }
 
     fn type_vars(header: &[SExpr]) -> Vec<String> {
@@ -235,6 +235,19 @@ impl Samples {
                 let (first, second) = (Self::of(first, chosen), Self::of(second, chosen));
                 format!("(let ((firsts {first}) (seconds {second})) (list (cons (car firsts) (car seconds)) (cons (cadr firsts) (cadr seconds)) (cons (car firsts) (caddr seconds))))")
             }
+            ("Nullable", [inner]) => format!("(cons #nil {})", Self::of(inner, chosen)),
+            ("Vector" | "FrozenVector" | "ReadVector", [item]) => format!("(let ((items {})) (list (list->vector items) (vector) (vector (car items))))", Self::of(item, chosen)),
+            ("Box" | "ReadBox", [item]) => format!("(map box {})", Self::of(item, chosen)),
+            ("Table" | "FrozenTable" | "ReadTable", [key, value]) => {
+                // Reading has to work for both kinds.
+                let first = "(table (car keys) (car values) (cadr keys) (cadr values))";
+                let tables = match ty.call() {
+                    Some(("Table", _)) => format!("(list {first} (make-table) (table (cadr keys) (car values)))"),
+                    _ => format!("(list (table-freeze! {first}) (make-table) (table (cadr keys) (car values)) (table-freeze! (make-table)))"),
+                };
+                let (keys, values) = (Self::of(key, chosen), Self::of(value, chosen));
+                format!("(let ((keys {keys}) (values {values})) {tables})")
+            }
             ("->" | "=>", [_, result]) => format!("(list (sample-procedure {}))", Self::of(result, chosen)),
             (other, _) => panic!("no samples of `{other}`"),
         }
@@ -252,12 +265,23 @@ impl Samples {
                 "Bool" => "boolean?",
                 "Void" => "void?",
                 "Null" => "null?",
+                "Any" => "(lambda (value) #t)",
                 other => panic!("no test for `{other}`"),
             }
             .to_string();
         }
         match ty.call().expect("a type") {
             ("List", [item]) => format!("(lambda (value) (and (list? value) (every {} value)))", Self::test(item, chosen)),
+            ("Pair", [first, second]) => format!("(lambda (value) (and (pair? value) ({} (car value)) ({} (cdr value))))", Self::test(first, chosen), Self::test(second, chosen)),
+            ("Nullable", [inner]) => format!("(lambda (value) (or (nil? value) ({} value)))", Self::test(inner, chosen)),
+            ("Vector", [item]) => format!("(lambda (value) (and (vector? value) (every {} (vector->list value))))", Self::test(item, chosen)),
+            ("Box", [item]) => format!("(lambda (value) (and (box? value) ({} (unbox value))))", Self::test(item, chosen)),
+            ("FrozenTable", [key, value]) => {
+                format!("(lambda (value) (and (table-frozen? value) (every {} (table-keys value)) (every {} (table-values value))))", Self::test(key, chosen), Self::test(value, chosen))
+            }
+            ("Table", [key, value]) => {
+                format!("(lambda (value) (and (table? value) (every {} (table-keys value)) (every {} (table-values value))))", Self::test(key, chosen), Self::test(value, chosen))
+            }
             (other, _) => panic!("no test for `{other}`"),
         }
     }
@@ -338,6 +362,21 @@ fn comparison(sources: &[String]) -> String {
                     );
                 }
             }
+            ("test:", [target, ty]) if target.call().is_some() => {
+                let (name, header) = target.call().expect("a name");
+                // This must not use the procedure that is compared, and it has to know each type that a file has here.
+                let head = ty.call().map_or_else(|| ty.symbol().expect("a type"), |(head, _)| head);
+                let expected = match head {
+                    "Null" => "(eq? value '())",
+                    "Pair" => "(if (eq? value '()) #f (not (eq? value #nil)))",
+                    "List" => "(not (eq? value #nil))",
+                    other => panic!("no way to tell what a `{other}` is among the samples"),
+                };
+                for chosen in Samples::choices(&Files::type_vars(header)) {
+                    let samples = Samples::of(&Files::params(header)[0].1, &chosen);
+                    checks += &format!("(for-each (lambda (value) (tests! '|{name}| {} value {expected})) {samples})\n", files.library_name(name));
+                }
+            }
             ("test:", [name, ty]) => {
                 let name = Files::name(name);
                 // The head of a type with parts says enough here.
@@ -380,8 +419,13 @@ fn comparison(sources: &[String]) -> String {
 
 /// Returns the check that a trusted procedure returns what its type says.
 fn returns(definitions: &mut Definitions, files: &Files, name: &str) -> String {
+    // A procedure with a rest parameter has a type for each number of arguments. Three show how it goes on, and more have too many combinations.
     let types = definitions.types_of(name);
-    let [ty] = types.as_slice() else { panic!("one type for `{name}`") };
+    assert!(!types.is_empty(), "no type for `{name}`");
+    types.iter().take(3).map(|ty| returns_type(files, name, ty)).collect()
+}
+
+fn returns_type(files: &Files, name: &str, ty: &str) -> String {
     let mut ty = SExpr::read_all(ty).expect("a type").remove(0);
     let mut vars = Vec::new();
     if let Some(("forall", [names, inner])) = ty.call() {
@@ -462,10 +506,19 @@ fn the_comparison_finds_mistakes_that_the_kernel_cannot_see() {
         ("(Cons (first p.first) (rest p.second))", "(rest p.second)", "pair-as-list"),
         // Trusted types that are wrong
         ("(test: int? Int)", "(test: int? Number)", "int?"),
+        ("(test: (list?/nullable [a] [xs (Nullable (List a))]) (List a))", "(test: (list?/nullable [a] [xs (Nullable (List a))]) (Pair a (List a)))", "list?/nullable"),
         ("(primitive: abs/number (-> (Number)", "(primitive: abs/number (=> (Number)", "abs/number"),
         ("(primitive: number->string (=> (Number) String))", "(primitive: number->string (=> (Number) Symbol))", "number->string"),
         ("(primitive-each: quotient [T Int Float Number] (-> (T T) T)", "(primitive-each: quotient [T Int Float Number] (=> (T T) T)", "quotient/int"),
         ("(primitive-each: min [T Int Float Number] (-> (T T) T)", "(primitive-each: min [T Int Float Number] (-> (T T) String)", "min/float"),
+        ("(primitive: table-ref/table (forall (k v) (-> ((ReadTable k v) k) (Nullable v))))", "(primitive: table-ref/table (forall (k v) (-> ((ReadTable k v) k) v)))", "table-ref/table"),
+        ("(primitive: table->list (forall (k v) (-> ((ReadTable k v)) (List (Pair k v)))))", "(primitive: table->list (forall (k v) (-> ((ReadTable k v)) (List (Pair v k)))))", "table->list"),
+        ("(primitive: table (forall (k v) (-> (#:rest k v) (Table k v))))", "(primitive: table (forall (k v) (-> (#:rest k v) (Table v k))))", "table"),
+        ("(primitive: vector (forall (a) (-> (#:rest a) (Vector a))))", "(primitive: vector (forall (a) (-> (#:rest a) (List a))))", "vector"),
+        ("(primitive: vector-ref (forall (a) (-> ((ReadVector a) Int) a)))", "(primitive: vector-ref (forall (a) (=> ((ReadVector a) Int) a)))", "vector-ref"),
+        ("(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (Table k v))))", "(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (FrozenTable k v))))", "table-copy"),
+        ("(primitive: unbox (forall (a) (-> ((ReadBox a)) a)))", "(primitive: unbox (forall (a) (-> ((ReadBox a)) (Box a))))", "unbox"),
+        ("(test: table?/any (Table Any Any))", "(test: table?/any (Box Any))", "table?/any"),
         // Types that would compute something else
         ("(kernel: -/int sub exact)", "(kernel: -/int add exact)", "-/int"),
         ("(kernel: </int less exact)", "(kernel: </int equal exact)", "</int"),

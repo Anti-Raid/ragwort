@@ -43,6 +43,7 @@ T ::= Prim
     | (Pair A B)                                  -- non-empty pair                          [covariant]
     | (FrozenVector T)                            -- immutable vector                        [covariant]
     | (FrozenTable K V)                           -- immutable hash table                    [covariant in V]
+    | (ReadVector T) | (ReadBox T) | (ReadTable K V)  -- read-only view, never AnySafe       [covariant]
     | (Vector T)                                  -- mutable vector                          [invariant]
     | (Box T)                                     -- mutable box                             [invariant]
     | (Table K V)                                 -- mutable hash table                      [invariant]
@@ -93,7 +94,7 @@ In Ragwort, a `struct:` is a **sealed, strict shaped `Table`** (`Tables::make_ty
 
 A value of type `T` may upcast to `Any` (`T <: Any`) — or be read from a plain untyped `(define ...)` — **if and only if** `AnySafe(T)` holds.
 
-`AnySafe` is evaluated **coinductively** using a `visiting: HashSet<TypeId>` set (returning `true` on back-edges) so recursive structs and enums (e.g. `(struct: Node ([val Int] [next Node?]))`) terminate in `O(|types|)`.
+`AnySafe` is evaluated **coinductively** using a `visiting: HashSet<TypeId>` set (returning `true` on back-edges) so recursive structs and enums (e.g. `(struct: Node ([val Int] [next (Nullable Node)]))`) terminate in `O(|types|)`.
 
 ```text
 AnySafe(Prim)                      = true

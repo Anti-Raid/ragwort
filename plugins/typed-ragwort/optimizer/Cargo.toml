@@ -9,13 +9,15 @@ publish = false
 ragwort = { path = "../../../host/rust/ragwort" }
 ragwort-typechk = { path = "../checker" }
 ragwort-wasm-engine = { path = "../../../host/rust/engine" }
-ragwort-wasm-wasmtime = { path = "../../../host/rust/wasmtime" }
+ragwort-wasm-wasmtime = { path = "../../../host/rust/wasmtime", features = ["precompile"] }
 
+# `src/cache.rs` has the one marked exception. Every other file forbids it.
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "forbid"
+undocumented_unsafe_blocks = "warn"
 ref_as_ptr = "forbid"
 borrow_as_ptr = "forbid"
 fn_to_numeric_cast_any = "forbid"

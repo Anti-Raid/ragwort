@@ -68,6 +68,11 @@ impl Uses {
         self.0.get(index as usize).copied().unwrap_or(Count::Erased)
     }
 
+    /// Returns the uses of each variable, from the innermost one to the last one that can be used.
+    pub fn counts(&self) -> &[Count] {
+        &self.0
+    }
+
     pub fn plus(&self, other: &Self) -> Self {
         let mut counts = Vec::new();
         for index in 0..self.0.len().max(other.0.len()) as u32 {

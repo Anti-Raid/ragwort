@@ -20,16 +20,19 @@
 (total: (null?/list [a] [xs (List a)]) -> Bool
   (match xs [Nil #t] [(Cons x rest) #f]))
 (total: (null?/pair [a b] [p (Pair a b)]) -> Bool #f)
+(test: (null?/nullable [a] [xs (Nullable (List a))]) Null)
 (test: null?/any Null)
-(overload: null? null?/pair null?/list null?/any)
+(overload: null? null?/pair null?/list null?/nullable null?/any)
 (total: (pair?/list [a] [xs (List a)]) -> Bool
   (match xs [Nil #f] [(Cons x rest) #t]))
 (total: (pair?/pair [a b] [p (Pair a b)]) -> Bool #t)
+(test: (pair?/nullable [a] [xs (Nullable (List a))]) (Pair a (List a)))
 (test: pair?/any (Pair Any Any))
-(overload: pair? pair?/pair pair?/list pair?/any)
+(overload: pair? pair?/pair pair?/list pair?/nullable pair?/any)
 (total: (list?/list [a] [xs (List a)]) -> Bool #t)
+(test: (list?/nullable [a] [xs (Nullable (List a))]) (List a))
 (test: list?/any (List Any))
-(overload: list? list?/list list?/any)
+(overload: list? list?/list list?/nullable list?/any)
 
 (narrow: (null?/list xs) #t (is-null [a] [xs (List a)] h) -> Null '())
 (narrow: (null?/list xs) #f (not-null [a] [xs (List a)] h) -> (Pair a (List a))

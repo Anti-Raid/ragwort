@@ -9,8 +9,8 @@ pub struct Header {
     pub name: String,
     pub type_vars: Vec<String>,
     pub params: Vec<(String, SExpr)>,
-    /// The name of the proof that the definition of a `narrow:` gets.
-    pub proof: Option<String>,
+    /// The names of the proofs that the definition gets after its parameters. Only a `narrow:` has one, and the definitions of an enum have several.
+    pub proofs: Vec<String>,
     pub result: SExpr,
     pub body: SExpr,
 }
@@ -39,14 +39,22 @@ pub struct Variant {
 pub enum ItemKind {
     Library(String),
     Enum { name: String, type_vars: Vec<String>, variants: Vec<Variant> },
+    /// A type whose values only trusted procedures make and use. For each parameter, whether they can write such a part.
+    /// `view` is set for a type whose values others can still change, so none may become an `Any`.
+    Opaque { name: String, params: Vec<(String, bool)>, view: bool },
+    /// A value of the parameter's type is one of the result type as it is. The body of the header means nothing.
+    Subtype(Header),
     DefineType { name: String, params: Vec<(String, SExpr)>, ty: SExpr },
     Total(Header),
     Define(Header),
     Narrow { test: SExpr, result: bool, header: Header },
     Coerce(Header),
-    Overload { name: String, alternatives: Vec<String>, fold: bool, chain: bool, otherwise: Option<String> },
+    /// From the position `any` on, the alternatives are for a first argument that is an `Any`.
+    Overload { name: String, alternatives: Vec<String>, any: Option<usize>, fold: bool, chain: bool, otherwise: Option<String> },
     Primitive { name: String, ty: SExpr },
     PrimitiveEach { name: String, variable: String, types: Vec<SExpr>, ty: SExpr, fold: bool, otherwise: Option<String> },
+    /// A test for values of one type. The result of the header is what a true answer says, and the body means nothing.
+    TestOf(Header),
     Test { name: String, ty: SExpr },
     Kernel { name: String, operation: Vec<String> },
     PrimitiveType { name: String, kernel_name: String, literal: Option<String> },
@@ -54,7 +62,8 @@ pub enum ItemKind {
     RuntimeForm { data: String, forms: Vec<(String, SExpr)>, join: Option<String> },
     /// A procedure that stands for an expression. It is checked in each place where it is used.
     Inline { name: String, params: Vec<String>, body: SExpr },
-    CommonType(SExpr),
+    /// With type variables, each value that needs a common type suggests what they are.
+    CommonType { vars: Vec<String>, ty: SExpr },
     Special { name: String, form: String },
     Hint { from: SExpr, to: SExpr, text: String },
     Refuse { name: String, text: String },
@@ -70,7 +79,7 @@ pub struct Item {
 impl ItemKind {
     /// Returns whether nothing checks that the form is right.
     pub fn is_trusted(&self) -> bool {
-        matches!(self, Self::Primitive { .. } | Self::PrimitiveEach { .. } | Self::Test { .. } | Self::Kernel { .. } | Self::PrimitiveType { .. } | Self::RuntimeForm { .. })
+        matches!(self, Self::Primitive { .. } | Self::Subtype(_) | Self::PrimitiveEach { .. } | Self::Test { .. } | Self::TestOf(_) | Self::Kernel { .. } | Self::PrimitiveType { .. } | Self::RuntimeForm { .. })
     }
 }
 
@@ -78,9 +87,13 @@ impl Item {
     pub fn read_all(source: &str) -> Result<Vec<Self>, Problem> {
         let mut items = Vec::new();
         for form in SExpr::read_all(source)? {
-            items.push(Self { kind: Self::read(&form)?, span: form.span });
+            items.push(Self::read_one(&form)?);
         }
         Ok(items)
+    }
+
+    pub fn read_one(form: &SExpr) -> Result<Self, Problem> {
+        Ok(Self { kind: Self::read(form)?, span: form.span })
     }
 
     fn read(form: &SExpr) -> Result<ItemKind, Problem> {
@@ -90,13 +103,22 @@ impl Item {
         let kind = match (head, rest) {
             ("library", [name]) => ItemKind::Library(name.name("a library")?),
             ("enum:", [target, variants @ ..]) if !variants.is_empty() => Self::read_enum(target, variants)?,
+            ("opaque:", [target]) => Self::read_opaque(target, false)?,
+            ("opaque:", [target, SExpr { kind: SExprKind::Keyword(keyword), .. }]) if keyword == "view" => Self::read_opaque(target, true)?,
+            ("subtype:", [target, result]) => {
+                let header = Header::read_target(target, result, result)?;
+                if header.params.len() != 1 || !header.proofs.is_empty() {
+                    return Err(target.problem("expected `(name [x Type])`"));
+                }
+                ItemKind::Subtype(header)
+            }
             ("define-type", [target, ty]) => Self::read_define_type(target, ty)?,
             ("total:", rest) => ItemKind::Total(Header::read(form, rest)?),
             ("define:", rest) => ItemKind::Define(Header::read(form, rest)?),
             ("coerce:", rest) => ItemKind::Coerce(Header::read(form, rest)?),
             ("narrow:", [test, SExpr { kind: SExprKind::Bool(result), .. }, rest @ ..]) => {
                 let header = Header::read(form, rest)?;
-                if header.proof.is_none() {
+                if header.proofs.is_empty() {
                     return Err(form.problem("the last parameter of a `narrow:` is the proof"));
                 }
                 ItemKind::Narrow { test: test.clone(), result: *result, header }
@@ -108,14 +130,18 @@ impl Item {
                     [rest @ .., SExpr { kind: SExprKind::Keyword(keyword), .. }] if keyword == "chain" => (rest, false, true),
                     _ => (rest, false, false),
                 };
-                let mut alternatives = Vec::with_capacity(rest.len());
+                let (mut alternatives, mut any) = (Vec::with_capacity(rest.len()), None);
                 for alternative in rest {
+                    if any.is_none() && matches!(&alternative.kind, SExprKind::Keyword(keyword) if keyword == "any") {
+                        any = Some(alternatives.len());
+                        continue;
+                    }
                     alternatives.push(alternative.name("a name")?);
                 }
                 if alternatives.is_empty() {
                     return Err(form.problem("an `overload:` needs an alternative"));
                 }
-                ItemKind::Overload { name: name.name("a name")?, alternatives, fold, chain, otherwise }
+                ItemKind::Overload { name: name.name("a name")?, alternatives, any, fold, chain, otherwise }
             }
             ("primitive:", [name, ty]) => ItemKind::Primitive { name: name.name("a name")?, ty: ty.clone() },
             ("primitive-each:", [name, types, ty, rest @ ..]) => {
@@ -129,7 +155,17 @@ impl Item {
                 };
                 ItemKind::PrimitiveEach { name: name.name("a name")?, variable: variable.name("a name")?, types: types.to_vec(), ty: ty.clone(), fold, otherwise }
             }
-            ("test:", [name, ty]) => ItemKind::Test { name: name.name("a name")?, ty: ty.clone() },
+            ("test:", [target, ty]) => match target.call() {
+                // `(name [a ...] [x From])`
+                Some(_) => {
+                    let header = Header::read_target(target, ty, ty)?;
+                    if header.params.len() != 1 || !header.proofs.is_empty() {
+                        return Err(target.problem("a `test:` has one parameter"));
+                    }
+                    ItemKind::TestOf(header)
+                }
+                None => ItemKind::Test { name: target.name("a name")?, ty: ty.clone() },
+            },
             ("kernel:", [name, rest @ ..]) if !rest.is_empty() => {
                 let mut operation = Vec::with_capacity(rest.len());
                 for word in rest {
@@ -169,7 +205,14 @@ impl Item {
                 }
                 ItemKind::Inline { name: name.to_string(), params: names, body: body.clone() }
             }
-            ("common-type:", [ty]) => ItemKind::CommonType(ty.clone()),
+            ("common-type:", [ty]) => ItemKind::CommonType { vars: Vec::new(), ty: ty.clone() },
+            ("common-type:", [vars, ty]) => {
+                let mut names = Vec::new();
+                for var in vars.list("`[a ...]`")? {
+                    names.push(var.name("a type variable")?);
+                }
+                ItemKind::CommonType { vars: names, ty: ty.clone() }
+            }
             ("special:", [name, special]) => ItemKind::Special { name: name.name("a name")?, form: special.name("a form of the language")? },
             ("hint:", [from, to, text]) => ItemKind::Hint { from: from.clone(), to: to.clone(), text: Self::text(text)? },
             ("refuse:", [name, text]) => ItemKind::Refuse { name: name.name("a name")?, text: Self::text(text)? },
@@ -216,6 +259,18 @@ impl Item {
         Ok(ItemKind::Enum { name, type_vars, variants })
     }
 
+    fn read_opaque(target: &SExpr, view: bool) -> Result<ItemKind, Problem> {
+        let (name, vars) = Self::target(target)?;
+        let mut params = Vec::with_capacity(vars.len());
+        for var in vars {
+            params.push(match var.items() {
+                Some([var, SExpr { kind: SExprKind::Keyword(keyword), .. }]) if keyword == "mutable" => (var.name("a type variable")?, true),
+                _ => (var.name("a type variable")?, false),
+            });
+        }
+        Ok(ItemKind::Opaque { name, params, view })
+    }
+
     fn read_define_type(target: &SExpr, ty: &SExpr) -> Result<ItemKind, Problem> {
         let (name, params) = Self::target(target)?;
         Ok(ItemKind::DefineType { name, params: Header::read_params(params)?, ty: ty.clone() })
@@ -227,8 +282,15 @@ impl Header {
         let [target, arrow, result, body] = parts else {
             return Err(form.problem("expected `(name [x Type] ...) -> Type body`"));
         };
-        let (Some((name, mut params)), Some("->")) = (target.call(), arrow.symbol()) else {
+        if target.call().is_none() || arrow.symbol() != Some("->") {
             return Err(form.problem("expected `(name [x Type] ...) -> Type body`"));
+        }
+        Self::read_target(target, result, body)
+    }
+
+    fn read_target(target: &SExpr, result: &SExpr, body: &SExpr) -> Result<Self, Problem> {
+        let Some((name, mut params)) = target.call() else {
+            return Err(target.problem("expected `(name [x Type] ...)`"));
         };
         let mut type_vars = Vec::new();
         if let Some((first, rest)) = params.split_first()
@@ -237,14 +299,14 @@ impl Header {
             type_vars = names;
             params = rest;
         }
-        let mut proof = None;
+        let mut proofs = Vec::new();
         if let Some((last, rest)) = params.split_last()
             && let Some(name) = last.symbol()
         {
-            proof = Some(name.to_string());
+            proofs.push(name.to_string());
             params = rest;
         }
-        Ok(Self { name: name.to_string(), type_vars, params: Self::read_params(params)?, proof, result: result.clone(), body: body.clone() })
+        Ok(Self { name: name.to_string(), type_vars, params: Self::read_params(params)?, proofs, result: result.clone(), body: body.clone() })
     }
 
     /// Returns the type variables of `[a b]`. The name of a type starts with a capital letter, so `[x Int]` is a parameter.

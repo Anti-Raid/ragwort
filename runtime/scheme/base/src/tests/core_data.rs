@@ -102,6 +102,8 @@ fn types_as_data() {
         ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "variables",
             "(a ((typed) (type #(B #t 2))) #f) (B-type () #f) (B ((fields ((b (? #(B #t 2))) (c (List A) #:mutable)))) #f) (B? () #f)"),
         ("(define: [a B] #nil) (struct: B ([b B?] [c (List A) #:mutable]))", "types", "(table B 2 1 3 #t ((b () #f) (c () #t)))"),
+        ("(enum: E (A [x Int] [e E]) B)", "variables",
+            "(E () #f) (E? () #f) (E:A-type () #f) (E:A ((fields ((x Int) (e #(E #t 0))))) #f) (E:A? () #f) (E:B-type () #f) (E:B ((fields ())) #f) (E:B? () #f)"),
         // A name that is a variable is no name of the type system.
         ("(define: (f [a Int]) (let ((Int 1)) (the Int a)))", "forms",
             "(define 0 (lambda @ (0 (((0 a ((type Int))))) #f (property @ (macro let) (let @ (((1 Int ()) (quote @ 1))) (property @ (macro the) (property @ (type #(Int #f #f)) (local @ 0))))))))"),

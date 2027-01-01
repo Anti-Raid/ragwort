@@ -93,12 +93,14 @@ pub fn add_sites(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32 
 
 /// Records item `item` of the program vector `program`, a site entry, as a place of the raise that compiled code makes next, outside those it gave before. A
 /// frame that has no record gives its place: the raising function, then each caller that called it natively. The raise
-/// takes them.
+/// takes them. If `program` is `#f`, the place is the gap of a tail call between native functions.
 pub fn raise_site(program: u64, item: u32) -> i32 {
     with_mutation_i32(|mc| {
-        let Some(site) = AnyVector::of(Value::from_bits(program)).and_then(|vector| vector.get(mc, item as usize)) else {
-            return Err(crate::ERR_TYPE);
-        };
+        let program = Value::from_bits(program);
+        let mut site = Value::FALSE;
+        if program != Value::FALSE {
+            site = AnyVector::of(program).and_then(|vector| vector.get(mc, item as usize)).ok_or(crate::ERR_TYPE)?;
+        }
         RAISE_SITES.with(|sites| {
             let mut sites = sites.borrow_mut();
             if sites.len() < TRACE {
@@ -431,7 +433,9 @@ impl Stacks {
         }
         for site in sites {
             let site = Value::from_bits(site);
-            if complete && AnyVector::of(site).is_some() {
+            if complete && site == Value::FALSE {
+                complete = trace.gap();
+            } else if complete && AnyVector::of(site).is_some() {
                 complete = trace.call(site, 0);
             }
         }

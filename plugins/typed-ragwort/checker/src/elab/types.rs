@@ -3,6 +3,7 @@
 use ragwort_typekernel::{Base, Count, Entry, Level, Mode, Term, TermId};
 
 use super::terms::Code;
+use crate::term::{SignatureExpr, TypeExpr, TypeExprKind};
 use super::{DataForm, Definitions, Elab, Scope, TypeName};
 use crate::sexpr::SExpr;
 use crate::term::Span;
@@ -229,6 +230,70 @@ impl Definitions {
             Term::Base(Base::Other(_)) => "_".to_string(),
             _ => self.kernel.store.show(term),
         }
+    }
+
+    /// Returns a type as a program writes it, or nothing if no program can. `names` are those of the type variables around it.
+    pub(super) fn written_back(&self, ty: TermId, names: &mut Vec<String>) -> Option<TypeExpr> {
+        let kind = match self.kernel.store.get(ty) {
+            Term::Base(_) => {
+                let (name, _) = self.types.iter().find(|(_, named)| matches!(named, TypeName::Base(base) if *base == ty))?;
+                TypeExprKind::Named(name.clone())
+            }
+            Term::Var(index) => TypeExprKind::Named(names.iter().rev().nth(index as usize).filter(|name| !name.is_empty())?.clone()),
+            // A nested one is the same type.
+            Term::Nullable(inner) if matches!(self.kernel.store.get(inner), Term::Nullable(_)) => return self.written_back(inner, names),
+            Term::Nullable(inner) => TypeExprKind::Nullable(Box::new(self.written_back(inner, names)?)),
+            Term::App(_, _, arguments) => {
+                let data = self.data_of(ty)?;
+                let mut written = Vec::new();
+                let mut rest = arguments;
+                while let Term::Arg(_, argument, next) = self.kernel.store.get(rest) {
+                    written.push(self.written_back(argument, names)?);
+                    rest = next;
+                }
+                let known = &self.data[data as usize];
+                match known.form {
+                    DataForm::Struct | DataForm::Enum | DataForm::Symbols => TypeExprKind::Struct(data.checked_sub(self.first_struct)?),
+                    DataForm::Record => TypeExprKind::Record(known.variants[0].fields.clone(), written),
+                    DataForm::Defined | DataForm::Opaque => TypeExprKind::Apply(known.name.clone(), written),
+                }
+            }
+            Term::Pi(Count::Erased, ..) => {
+                let outside = names.len();
+                let mut rest = ty;
+                while let Term::Pi(Count::Erased, _, next) = self.kernel.store.get(rest) {
+                    names.push(format!("t{}", names.len()));
+                    rest = next;
+                }
+                let vars = names[outside..].to_vec();
+                let inner = self.written_back(rest, names);
+                names.truncate(outside);
+                TypeExprKind::Forall(vars, Box::new(inner?))
+            }
+            Term::Pi(..) | Term::Ret(..) => TypeExprKind::Fn(self.signature_back(ty, names)?),
+            _ => return None,
+        };
+        Some(TypeExpr { kind, span: Span::default() })
+    }
+
+    /// Returns the type of a procedure, which other modules take for one that may raise an error or never end.
+    fn signature_back(&self, ty: TermId, names: &mut Vec<String>) -> Option<SignatureExpr> {
+        let outside = names.len();
+        let mut params = Vec::new();
+        let mut rest = ty;
+        while let Term::Pi(Count::Many, domain, next) = self.kernel.store.get(rest) {
+            params.push(self.written_back(domain, names));
+            // A program cannot mention the argument in a type, so this name has to stay unused.
+            names.push(String::new());
+            rest = next;
+        }
+        let ret = match self.kernel.store.get(rest) {
+            Term::Ret(_, result) => self.written_back(result, names),
+            _ => None,
+        };
+        names.truncate(outside);
+        let params: Option<Vec<TypeExpr>> = params.into_iter().collect();
+        Some(SignatureExpr { params: params?, optional: 0, rest: None, ret: Box::new(ret?) })
     }
 
     fn show_function(&self, names: &mut Vec<String>, ty: TermId) -> String {

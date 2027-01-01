@@ -432,10 +432,7 @@ impl Structs {
     pub fn show(&self, store: &Store, ty: Type) -> String {
         match Self::shape(store, ty) {
             Shape::Base(base) => Self::base_name(base).to_string(),
-            Shape::Nullable(inner) => match Self::shape(store, inner) {
-                Shape::Base(_) | Shape::Struct(_) => format!("{}?", self.show(store, inner)),
-                _ => format!("(Nullable {})", self.show(store, inner)),
-            },
+            Shape::Nullable(inner) => format!("(Nullable {})", self.show(store, inner)),
             Shape::Function(params, result) => {
                 let mut shown = Vec::with_capacity(params.len());
                 for param in params {

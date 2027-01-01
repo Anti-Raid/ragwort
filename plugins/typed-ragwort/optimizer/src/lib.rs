@@ -5,8 +5,10 @@
 //!
 //! A module can only be expanded once the modules that it requires were loaded and run, since their macros run during its expansion. So a [`Session`] takes the modules in that order.
 
+mod cache;
 mod known;
 mod session;
 mod translate;
 
+pub use cache::Cache;
 pub use session::{Compiled, Located, Report, Session, SessionError, Verdict};

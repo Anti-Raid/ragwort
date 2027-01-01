@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort_optimizer::{Compiled, Session, Verdict};
-use ragwort_typechk::{check_source, elaborate_source};
+use ragwort_typechk::{check_source, confirm_source};
 
 fn session() -> Session {
     static COMPILED: OnceLock<Compiled> = OnceLock::new();
@@ -75,7 +75,7 @@ fn the_programs_of_the_checker_get_the_same_verdict() {
     let (mut compared, mut skipped, mut different) = (0, Vec::new(), Vec::new());
     for program in sources.into_iter().flat_map(programs) {
         let report = session.check("main", "main.rg", &typed(&program)).expect("a report");
-        let there = match elaborate_source(&program) {
+        let there = match confirm_source(&program) {
             Ok(_) => "right",
             Err(problems) if problems.0.iter().any(|problem| problem.is_unsupported()) => match check_source(&program) {
                 Ok(_) => "right, unconfirmed",
@@ -118,14 +118,14 @@ fn reports(session: &mut Session, source: &str, parts: &[&str]) {
 const LIBRARY: &str = "(require scheme scheme/typed)
 (provide (all-defined-out))
 (struct: Inner ([n Int]))
-(struct: Point ([x Int] [y Int #:mutable] [in Inner?]))
+(struct: Point ([x Int] [y Int #:mutable] [in (Nullable Inner)]))
 (struct: Loose ([a Any]))
 (define: (scale [p Point] [by Int]) -> Point (Point (* p.x by) p.y p.in))
 (define: (inc [n Int]) -> Int (+ n 1))
 (define: (pass [n Any]) -> Any n)
 (define: start 0)
 (define: [limit Int] 10)
-(define: (sized [xs (Vector Int)]) -> Int (vector-length xs))
+(define: (sized [e (Effect Int Void)]) -> Int 1)
 (define (plain x) x)
 (define-syntax-rule (scaled p) (scale p 2))";
 
@@ -134,8 +134,8 @@ fn types_go_between_modules() {
     let mut session = session();
     let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
     assert!(matches!(report.verdict, Verdict::Unconfirmed(_)), "{report}");
-    let without_vectors = LIBRARY.replace("(define: (sized [xs (Vector Int)]) -> Int (vector-length xs))", "");
-    let report = session.add("lib2", "lib2.rg", &without_vectors).expect("a report");
+    let without_effects = LIBRARY.replace("(define: (sized [e (Effect Int Void)]) -> Int 1)", "");
+    let report = session.add("lib2", "lib2.rg", &without_effects).expect("a report");
     assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
     let head = "(require scheme scheme/typed lib2)";
     for source in [
@@ -164,11 +164,197 @@ fn types_go_between_modules() {
             assert!(report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
         }
     }
-    // No `Any` is a `Point`, which has a typed field that can change. The kernel's part of the checker does not know such tests yet.
-    reports(&mut session, &format!("{head} (define: (f [v Any]) -> Int (if (Point? v) v.x 0))"), &["main.rg: ok, but the kernel could not confirm it"]);
+    // No `Any` is a `Point`, which has a typed field that can change, so the first branch never runs.
+    let report = session.check("main", "main.rg", &format!("{head} (define: (f [v Any]) -> Int (if (Point? v) v.x 0))")).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
     // The module `lib` is only checked by the checker, whose types come from what is written.
-    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int (inc (sized (vector 1 2))))", &["main.rg: ok, but the kernel could not confirm it"]);
+    reports(&mut session, "(require scheme scheme/typed lib) (define: (f [e (Effect Int Void)]) -> Int (inc (sized e)))", &["main.rg: ok, but the kernel could not confirm it"]);
     reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int start)", &["the type of `start` is not known here: write it in the module `lib`"]);
+}
+
+/// Types that are not written, and types that only the kernel's checker knows, reach the modules that import them.
+#[test]
+fn generic_types_and_records_go_between_modules() {
+    let mut session = session();
+    let lib = typed(
+        "(provide (all-defined-out)) (struct: P ([x Int] [y Int]))
+         (define: first (forall (a) (-> (a a) a)) (lambda (x y) x))
+         (define: (x-of [r (Record [x Int])]) -> Int r.x)
+         (define: (maybe [n Int]) -> (Nullable (List Int)) (if (< n 0) #nil (list n)))
+         (define: origin (P 0 0))",
+    );
+    let report = session.add("lib", "lib.rg", &lib).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let head = "(require scheme scheme/typed lib)";
+    for source in [
+        "(define: (f) -> Int (+ (first 1 2) (string-length (first \"a\" \"b\"))))",
+        "(define: (f) -> Int (+ (x-of origin) (x-of (P 1 2))))",
+        "(define: (f) -> Int (let ([xs (maybe 1)]) (if (nil? xs) 0 (length xs))))",
+        "(define: (f [x (Nullable Int)]) -> Any (and (not (nil? x)) (or (< x 1) (+ x 1))))",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f) -> Int (first 1 \"a\"))", "expected `Int`"),
+        ("(define: (f) -> Int (length (maybe 1)))", "got `(Nullable (List Int))`"),
+        ("(define: (f) -> Any origin) (define (g) (x-of 1))", "untyped code cannot use `x-of`"),
+        ("(define: (f [r (Record [x Int])]) -> Any r)", "expected `Any`, got `(Record [x Int])`"),
+        ("(define: (f [x Int?]) -> Int 1)", "unknown type `Int?`: write `(Nullable Int)`"),
+        ("(define: (f [p P?]) -> Int 1)", "unknown type `P?`: write `(Nullable P)`"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+/// Programs with mutable containers, through the real expander.
+#[test]
+fn containers_go_between_modules() {
+    let mut session = session();
+    let lib = typed(
+        "(provide (all-defined-out))
+         (define: [names (Table Symbol Int)] {'a 1 'b 2})
+         (define: [open (Vector Any)] (vector 1 \"a\"))
+         (define: (sum [v (Vector Int)]) -> Int (let loop ((i 0) (s 0)) (if (< i (vector-length v)) (loop (+ i 1) (+ s (vector-ref v i))) s)))
+         (define: (count [t (Table Symbol Int)] [key Symbol]) -> Void (table-set! t key (+ 1 (table-ref t key 0))))
+         (define: (total [v (Vector Int)]) -> Int (let (([b (Box Int)] (box 0))) (vector-for-each (lambda ([x Int]) (set-box! b (+ x (unbox b)))) v) (unbox b)))",
+    );
+    let report = session.add("lib", "lib.rg", &lib).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let head = "(require scheme scheme/typed lib)";
+    for source in [
+        "(define: (f) -> Int (begin (count names 'c) (sum (vector 1 2 3 4 5 6 7 8 9 10))))",
+        "(define: (f) -> Int (let ((a names.a)) (if (nil? a) 0 a)))",
+        "(define: (f) -> (Table String Int) {\"a\" 1 \"b\" 2})",
+        "(define (f) (vector-set! open 0 'x)) (define: [x Int] 1)",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f) -> Int names.a)", "expected `Int`, got `(Nullable Int)`"),
+        ("(define: (f) -> Int (sum (vector 1 \"a\")))", "expected `(Vector Int)`, got `(Vector Any)`"),
+        ("(define (f) (table-set! names 'a \"x\"))", "untyped code cannot use `names`"),
+        ("(define: (f) -> Any names)", "expected `Any`, got `(Table Symbol Int)`"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+/// A `match` arrives as tests, or as a jump table if it names three variants or more.
+#[test]
+fn enums_go_between_modules() {
+    let mut session = session();
+    let lib = typed(
+        "(provide (all-defined-out))
+         (enum: Shape (Circle [r Int]) (Rect [w Int] [h Int]) Empty)
+         (enum: Tree (Leaf [n Int]) (Node [l Tree] [r Tree]))
+         (enum: Fun (Of [f (-> (Int) Int)]) Id)
+         (define: (area [s Shape]) -> Int (match s [(Shape:Circle r) (* 3 r r)] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))
+         (define: (sum [t Tree]) -> Int (match t [(Tree:Node l r) (+ (sum l) (sum r))] [(Tree:Leaf n) n]))
+         (define: (pick [n Int]) -> Shape (if (< n 0) Shape:Empty (Shape:Circle n)))",
+    );
+    let report = session.add("lib", "lib.rg", &lib).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let head = "(require scheme scheme/typed lib)";
+    for source in [
+        "(define: (f) -> Int (+ (area (Shape:Rect 1 2)) (area (pick 3)) (area Shape:Empty)))",
+        "(define: (f [s Shape]) -> Int (match s [(Shape:Rect w _) w] [(Shape:Circle r) r] [Shape:Empty 1]))",
+        "(define: (f [s Shape]) -> Int (match s [(Shape:Rect w _) w] [_ 1]))",
+        "(define: (f [s Shape]) -> Int (cond [(Shape:Rect? s) s.w] [(equal? s Shape:Empty) 0] [(Shape:Empty? s) 0] [else s.r]))",
+        "(define: (f [s Shape]) -> Int (if (Shape:Circle? s) s.r 0))",
+        "(define: (f [v Any]) -> Int (match v [(Shape:Rect w h) (+ w h)] [(Tree:Leaf n) n] [_ 0]))",
+        "(define: (f) -> Int (sum (Tree:Node (Tree:Leaf 1) (Tree:Leaf 2))))",
+        // An enum with the same name is another one.
+        "(enum: Own (A [s Shape]) B) (define: (f [o Own]) -> Int (match o [(Own:A s) (area s)] [Own:B 0]))",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    let report = session.check("main", "main.rg", &format!("{head} (define (f v) (list Shape:Empty (Shape? v) (Shape:Circle? v)))")).expect("a report");
+    assert_eq!(report.verdict, Verdict::Untyped, "{report}");
+    for (source, message) in [
+        ("(define: (f) -> Shape (Shape:Circle \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [s Shape]) -> Int (match s [(Shape:Circle r) r]))", "Shape:Rect"),
+        ("(define: (f [s Shape]) -> Int (match s [(Shape:Circle r) \"a\"] [_ 0]))", "expected `Int`, got `String`"),
+        ("(define: (f [s Shape]) -> Int (sum s))", "expected `Tree`, got `Shape`"),
+        ("(define (f v) (Shape:Circle v))", "untyped code cannot use `Shape:Circle`"),
+        ("(define (f) Shape:Circle-type)", "the type of `Shape:Circle` cannot be used as a value"),
+        ("(define: (f [x Fun]) -> Any x)", "expected `Any`, got `Fun`"),
+        ("(define: (f) -> Any (f)) (define (g v) (struct-copy Shape:Circle v (r \"a\")))", "the type of `Shape:Circle` cannot be used as a value"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+/// A `match` on a large enum is one step for the kernel, and only the tests that a module uses are defined.
+#[test]
+fn large_enums() {
+    let mut session = session();
+    let count = 300;
+    let arms = |changed: usize, arm: &str| {
+        let mut text = String::new();
+        for index in 0..count {
+            if index == changed {
+                text += arm;
+            } else {
+                text += &format!(" [(E:V{index} x) (+ x {index})]");
+            }
+        }
+        text
+    };
+    let mut head = "(require scheme scheme/typed) (struct: P ([x Int])) (enum: E".to_string();
+    for index in 0..count {
+        head += &format!(" (V{index} [x{index} Int])");
+    }
+    head += ")";
+    for source in [
+        format!("(define: (f [e E]) -> Int (match e {}))", arms(count, "")),
+        format!("(define: (f [e E]) -> Int (match e {}))", arms(250, " [(E:V250 _) e.x250]")),
+        format!("(define: (f [v Any]) -> Int (match v {} [_ 0]))", arms(count, "")),
+        "(define: (f [e E]) -> Int (cond [(E:V3? e) e.x3] [(E:V299? e) e.x299] [else 0]))".to_string(),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    }
+    for (source, message) in [
+        (format!("(define: (f [e E]) -> Int (match e {}))", arms(250, " [(E:V250 _) \"a\"]")), "expected `Int`, got `String`"),
+        (format!("(define: (f [e E]) -> Int (match e {}))", arms(250, " [(E:V250 _) e.x249]")), "has no field `x249`"),
+        (format!("(define: (f [v Any]) -> Int (match v {} [_ \"a\"]))", arms(count, "")), "expected `Int`, got `String`"),
+        (format!("(define: (f [p P]) -> Int (match p {} [_ p.y]))", arms(count, "")), "P"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{report}");
+    }
+}
+
+/// A procedure without parameters that is called once is read at the call, where more is known about the variables.
+#[test]
+fn procedures_that_are_called_once() {
+    let mut session = session();
+    let head = "(require scheme scheme/typed) (struct: P ([x Int]))";
+    for source in [
+        "(define: (f [v Any]) -> Int (match v [(P 1) 0] [(P x) x] [_ 2]))",
+        "(define: (f [v Any]) -> Int (let ((go (lambda () v.x))) (if (P? v) (go) 0)))",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for source in [
+        // The call is where nothing is known.
+        "(define: (f [v Any]) -> Int (let ((go (lambda () v.x))) (if (P? v) 0 (go))))",
+        // With two calls, or as a value, it is a procedure like any other.
+        "(define: (f [v Any]) -> Int (let ((go (lambda () v.x))) (if (P? v) (go) (go))))",
+        "(define: (f [v Any]) -> (-> () Int) (let ((go (lambda () \"a\"))) go))",
+        "(define: (f [v Any]) -> Int (let ((go (lambda () \"a\"))) (go)))",
+        "(define: (f [v Any]) -> Int (let ((go (lambda () 1))) (go 2)))",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_ne!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
 }
 
 /// Two modules can have a struct of the same name.
@@ -283,7 +469,7 @@ fn problems_have_their_places() {
     session.add("lib", "lib.rg", LIBRARY).expect("a report");
     for (source, report) in [
         ("(require scheme scheme/typed)\n\n(define: (f [n Int]) -> Int\n  (+ n \"é\" ))", "main.rg:4:8: `+` takes numbers"),
-        ("(require scheme scheme/typed)\n(define s \"éé\") (define: (f) -> Int \"a\")", "main.rg:2:37: type mismatch"),
+        ("(require scheme scheme/typed)\n(define s \"éé\") (define: (f) -> Int \"a\")", "main.rg:2:37: expected `Int`, got `String`"),
         // The macro is in another module, so the place is that of its use.
         ("(require scheme scheme/typed lib)\n(define: (f) -> Point\n   (scaled 5))", "main.rg:3:"),
         ("(require scheme)\n(define x", "main.rg:2:1: "),

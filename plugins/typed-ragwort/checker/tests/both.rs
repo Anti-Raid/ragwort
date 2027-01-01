@@ -55,14 +55,8 @@ fn verdict<T>(result: &Result<T, ragwort_typechk::Problems>) -> &'static str {
     }
 }
 
-/// Correct programs that the new elaborator refuses, and the old one does not support.
-const NOT_YET: &[&str] = &[
-    // No definition says what `pair?` tells about a list that can be `#nil`.
-    "(define: (f [x (Nullable (List Int))]) -> Int (if (pair? x) (car x) 0))",
-];
-
 /// Programs that are right, and for which the older checker wants a type that the new elaborator finds. The kernel has checked them.
-const FOUND: &[&str] = &["(let loop ((i 0))", "(let l ((i 0))", "(foldl (lambda (x [sum Int])"];
+const FOUND: &[&str] = &["(let loop ((i 0))", "(let l ((i 0))", "(foldl (lambda (x [sum Int])", "(table-set! m 'a (lambda ([x Int]) x)) 1)", "-> Any (table-freeze! t))"];
 
 /// The verdicts on the programs of one test file.
 #[derive(Default)]
@@ -94,7 +88,7 @@ impl Comparison {
             let fine = match (verdict(&checked), verdict(&old), verdict(&new)) {
                 (_, _, "internal error") => false,
                 ("right", "right", new) => new == "right",
-                ("right", _, "wrong") => NOT_YET.contains(&program.as_str()),
+                ("right", _, "wrong") => false,
                 ("wrong", _, "right") => FOUND.iter().any(|part| program.contains(part)),
                 _ => true,
             };
@@ -199,7 +193,7 @@ fn a_struct_is_a_record_with_some_of_its_fields() {
         ("(define: (f [r (Record [x Int])]) -> Void (table-set! r 'x 1))", "immutable"),
         // A pair has fields for the kernel, and is no table when the program runs.
         ("(define: (f [p (Pair Int Int)]) -> (Record [first Int]) p)", "expected `(Record [first Int])`"),
-        ("(define: (f [p (Pair Int Int)]) -> Int (table-ref p 'first))", "not supported yet"),
+        ("(define: (f [p (Pair Int Int)]) -> Int (table-ref p 'first))", "cannot read `(Pair Int Int)`"),
         // The struct would be taken for another type.
         ("(struct: P ([x Int])) (define: (f [r (Record [x Int])]) -> Int (match r ((P x) x)))", "`match` takes an enum"),
         ("(define: (f [r (Record [x Int])]) -> Int (match r (_ 1)))", "`match` takes an enum"),
@@ -243,6 +237,8 @@ fn narrowing_says_only_what_the_test_says() {
         "(define: (f [x Any]) -> Bool (or (not (int? x)) (< x 1)))",
         "(define: (f [x Any] [y Any]) -> Any (and (and (int? x) (int? y)) (+ x y)))",
         "(define: (f [x (Nullable Bool)] [y (Nullable Bool)]) -> (Nullable Bool) (and x (or y x)))",
+        "(define: (f [xs (Nullable (List Int))]) -> Int (cond ((null? xs) 0) ((pair? xs) (+ (car xs) 1)) (else 2)))",
+        "(define: (f [xs (Nullable (List Int))]) -> (List Int) (if (list? xs) xs '()))",
         // The variable still has its own type.
         "(struct: Q ([r (-> (Int) Int)])) (define: (f [v Any]) -> Any (if (Q? v) v 1))",
     ]);
@@ -286,5 +282,190 @@ fn what_not_means_is_in_its_definition() {
         "(define: (f [x Any] [y Any]) -> Int (if (not (and (int? x) (not (string? y)))) 0 x))",
         "(define: (f [x Any]) -> Int (if (not (not (int? x))) x 0))",
         "(define: (f [x Any] [y Any]) -> Int (if (not (or (not (int? x)) (not (int? y)))) (+ x y) 0))",
+    ]);
+}
+
+/// The value that is converted is a call, which may never end.
+#[test]
+fn results_of_calls_are_converted() {
+    assert_confirmed(&[
+        "(define: (g) -> (Pair Int Null) (g)) (define: (f) -> (List Int) (g))",
+        "(define: (g) -> (Pair Int (List Int)) (g)) (define: (f) -> (Nullable (List Any)) (g))",
+        "(struct: P ([x Int])) (define: (g) -> P (g)) (define: (f) -> (Record [x Number]) (g))",
+        "(enum: E (A [x Int]) B) (define: (g) -> E:A (g)) (define: (f) -> E (g))",
+    ]);
+}
+
+#[test]
+fn enums() {
+    let shapes = "(enum: E (A [x Int]) (B [s String]) C)";
+    let colors = "(enum: Color #:symbols red green)";
+    let with = |programs: &[&str], head: &str| programs.iter().map(|program| format!("{head} {program}")).collect::<Vec<_>>();
+    for program in with(
+        &[
+            "(define: (f [e E]) -> Int (match e ((E:B s) (string-length s)) ((E:A _) e.x) (E:C 0)))",
+            "(define: (f [e E]) -> Int (match e ((E:A x) x) (_ 0)))",
+            "(define: (f [e E]) -> Int (cond ((E:A? e) e.x) ((E:B? e) (string-length e.s)) (else 0)))",
+            // Two failed tests leave one variant.
+            "(define: (f [e E]) -> E:C (cond ((E:A? e) E:C) ((E:B? e) E:C) (else e)))",
+            "(define: (f [e E]) -> String (if (or (E:A? e) (E:C? e)) \"\" e.s))",
+            "(define: (f [e E]) -> Int (if (and (not (E:B? e)) (not (E:C? e))) e.x 0))",
+            "(define: (f [e E]) -> String (match e ((E:A _) \"\") (E:C \"\") (_ e.s)))",
+            "(define: (f) -> (List E) (list (E:A 1) E:C))",
+            "(define: (f [b Bool]) -> E (let ((e (if b (E:A 1) E:C))) e))",
+            "(define: (f [n Int]) -> E (let loop ((e E:C) (i 0)) (if (< i n) (loop (E:A i) (+ i 1)) e)))",
+            "(define: (f [v Any]) -> Int (match v ((E:A x) x) (_ (if (E? v) 1 2))))",
+            "(define: (f [e E:A]) -> Int e.x)",
+            "(define: (f [e E]) -> Any e)",
+            "(define: (f [es (List E)]) -> (List Any) (map E:C? es))",
+            "(define (u) (list E:C (E? 1) (E:A? E:C)))",
+        ],
+        shapes,
+    ) {
+        assert_confirmed(&[program.as_str()]);
+    }
+    for program in with(
+        &[
+            "(define: (f [c Color]) -> Int (match c ('green 1) ('red 2)))",
+            "(define: (f) -> (List Color) (cons 'red (list 'green)))",
+            "(define: (f [s Symbol]) -> Color (if (Color? s) s 'red))",
+            "(define: (f [c Color]) -> Symbol c)",
+            "(define: (f [v Any]) -> Color (if (Color? v) v 'green))",
+        ],
+        colors,
+    ) {
+        assert_confirmed(&[program.as_str()]);
+    }
+    for (head, program, message) in [
+        (shapes, "(define: (f [e E]) -> Int (match e ((E:A x) x)))", "missing `E:B`, `E:C`"),
+        (shapes, "(define: (f [e E]) -> Int (if (E:A? e) 0 (string-length e.s)))", "`E` has no field `s`"),
+        (shapes, "(define: (f [e E]) -> Int (match e ((E:A x y) x) (_ 0)))", "`E:A` has 1 fields, the pattern has 2"),
+        // Only the same variable counts, and only one that does not change.
+        (shapes, "(define: (f [e E] [o E]) -> String (cond ((E:A? e) \"\") ((E:C? o) \"\") (else e.s)))", "`E` has no field `s`"),
+        (shapes, "(define: (f [e E]) -> String (cond ((E:A? e) \"\") ((E:A? e) \"\") (else e.s)))", "`E` has no field `s`"),
+        (shapes, "(define: (f [e E]) -> String (if (E:A? e) \"\" (begin (set! e (E:A 1)) (if (E:C? e) \"\" e.s))))", "`E` has no field `s`"),
+        (shapes, "(define: (f) -> E (E:A \"a\"))", "expected `Int`, got `String`"),
+        (shapes, "(define: (f [e E]) -> E:A e)", "expected `E:A`, got `E`"),
+        (shapes, "(define (u v) (E:A v))", "untyped code cannot use `E:A`"),
+        (shapes, "(define: (f [e E]) -> (Record [x Int]) e)", "expected `(Record [x Int])`, got `E`"),
+        (shapes, "(struct: F ([y Int])) (define: (f [e E]) -> Int (match e ((F y) y) (_ 0)))", "`F` is not a variant of `E`"),
+        ("(enum: E (A [f (-> (Int) Int)]) B)", "(define: (f [e E]) -> Any e)", "expected `Any`, got `E`"),
+        (shapes, "(define: (f) -> Bool (E:C? E:C 1))", "`E:C?` takes"),
+        ("(enum: E A A)", "", "twice"),
+        (colors, "(define: (f [c Color]) -> Int (match c ('red 1)))", "missing `'green`"),
+        (colors, "(define: (f) -> Color 'blue)", "`'blue` is not a variant of `Color`"),
+        (colors, "(define: (f [s Symbol]) -> Color s)", "expected `Color`, got `Symbol`"),
+        (colors, "(define: (f [c Color]) -> Int (match c ('red 1) ('blue 2) (_ 3)))", "`'blue` is not a variant of `Color`"),
+    ] {
+        assert_refused(&[(format!("{head} {program}").as_str(), message)]);
+    }
+}
+
+/// A mutable container keeps its type exactly, and only one of `Any`s can go to untyped code.
+#[test]
+fn containers() {
+    for program in [
+        "(define: (f [v (Vector Int)]) -> Int (begin (vector-set! v 0 1) (+ (vector-ref v 0) (vector-length v))))",
+        "(define: [v (Vector Number)] (vector 1 2.5))",
+        "(define: (f) -> Any (vector 1 \"a\"))",
+        "(define: (f) -> (Vector Int) (vector 1 2 3 4 5 6 7 8 9 10 11 12))",
+        "(define: (f) -> (List Int) (list 1 2 3 4 5 6 7 8 9 10 11 12))",
+        "(define: (f [v (FrozenVector Int)]) -> (FrozenVector Number) v)",
+        "(define: (f [v (FrozenVector Int)]) -> Any v)",
+        "(define: (f [v Any]) -> Any (if (vector? v) (vector-ref v 0) 0))",
+        "(define: (f [v (Vector Int)]) -> (Vector String) (vector-map (lambda (x) \"a\") v))",
+        "(define: (put [a] [v (Vector a)] [x a]) -> Void (vector-set! v 0 x)) (define: (f [v (Vector Number)]) -> Void (put v 1))",
+        "(define: (f) -> Int (let (([b (Box (List Int))] (box '()))) (set-box! b '(1)) (length (unbox b))))",
+        "(define: (f) -> (Table Symbol Int) {'a 1 'b 2 'c 3 'd 4 'e 5})",
+        "(define: (f) -> Any {'a 1 'b \"x\"})",
+        "(define: (f [t (Table Symbol Int)]) -> Int (let ((x t.x)) (if (nil? x) (table-ref t 'y 0) x)))",
+        "(define: (f [t (Table Symbol Int)]) -> (Nullable Int) (let ((x t.x)) (begin (set! t.x 5) x)))",
+        "(define: (f [t (FrozenTable String Int)]) -> (Nullable Int) (table-ref t \"a\"))",
+        "(define: (f [t (Table Symbol Int)]) -> (List Int) (map (lambda (p) (cdr p)) (table->list t)))",
+        "(define: (f [t Any] [k Any]) -> Any (begin (table-set! t k 1) (table-ref t k)))",
+        "(define: (f [t Any]) -> Int (let ((x t.x)) 1))",
+        "(define: [f Any] (lambda (x) (vector x)))",
+        // After freezing, nobody can write a value of another type.
+        "(define: (f [t (Table Symbol Int)]) -> (FrozenTable Symbol Number) (table-freeze! t))",
+        "(define: (f [t (Table Symbol Int)]) -> Any (table-freeze! t))",
+        "(define: (f [t (FrozenTable Symbol Int)]) -> (Table Symbol Number) (table-copy t))",
+        // Code that only reads takes both kinds, also with wider parts.
+        "(define: (f [t (ReadTable Symbol Number)]) -> Number (table-ref t 'a 0)) (define: (g [t (Table Symbol Int)] [u (FrozenTable Symbol Int)]) -> Number (+ (f t) (f u)))",
+        "(define: (f [v (ReadVector Number)]) -> Number (vector-ref v 0)) (define: (g [v (Vector Int)]) -> Number (f v))",
+        "(define: (f [b (ReadBox Number)]) -> Number (unbox b)) (define: (g [b (Box Int)]) -> Number (f b))",
+        "(define: (f [t (Nullable (ReadTable Symbol Any))]) -> Any (if (nil? t) 0 t.a)) (define: (g [t (Table Symbol Int)]) -> Any (f t))",
+        "(struct: P ([v (Vector Any)])) (define: (f [p P]) -> Any p)",
+    ] {
+        assert_confirmed(&[program]);
+    }
+    for (program, message) in [
+        ("(define: (f [v (Vector Int)]) -> (Vector Number) v)", "expected `(Vector Number)`, got `(Vector Int)`"),
+        ("(define: (f [v (Vector Int)]) -> Any v)", "expected `Any`, got `(Vector Int)`"),
+        ("(define: (f [v (Vector Int)]) -> Void (vector-set! v 0 \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [v (FrozenVector Int)]) -> Void (vector-set! v 0 1))", "got `(FrozenVector Int)`"),
+        ("(define: (f [v (FrozenVector (-> (Int) Int))]) -> Any v)", "expected `Any`"),
+        ("(define: (f [b (Box Int)]) -> (Box Any) b)", "expected `(Box Any)`, got `(Box Int)`"),
+        ("(define: (f [v (Vector Int)]) -> Int (match v (_ 1)))", "`match` takes an enum"),
+        ("(define: (f [v (Vector Int)]) -> Int v.a)", "cannot read `(Vector Int)`"),
+        ("(define: (f [t (Table Symbol Int)]) -> Int (table-ref t 'x))", "expected `Int`, got `(Nullable Int)`"),
+        ("(define: (f [t (Table Symbol Int)]) -> Any t)", "expected `Any`, got `(Table Symbol Int)`"),
+        ("(define: (f [t (Table Any Any)]) -> (Table Symbol Any) t)", "expected `(Table Symbol Any)`, got `(Table Any Any)`"),
+        ("(define: (f) -> (Table Symbol Int) {'a 1 'b \"x\"})", "expected `(Table Symbol Int)`, got `(Table Any Any)`"),
+        ("(define: (f) -> (Table Symbol Int) {'a 1 2 2})", "expected `(Table Symbol Int)`, got `(Table Any Int)`"),
+        // What can still change stays out of untyped code, and cannot be written.
+        ("(define: (f [t (ReadTable Symbol Int)]) -> Any t)", "expected `Any`, got `(ReadTable Symbol Int)`"),
+        ("(define: (f [t (ReadTable Any Any)]) -> Any t)", "expected `Any`, got `(ReadTable Any Any)`"),
+        ("(define: (f [v (ReadVector Any)]) -> Any v)", "expected `Any`, got `(ReadVector Any)`"),
+        ("(define: (f [b (ReadBox Any)]) -> Any b)", "expected `Any`, got `(ReadBox Any)`"),
+        ("(define: (f [t (ReadTable Symbol Int)]) -> Void (table-set! t 'a 1))", "got `(ReadTable Symbol Int)`"),
+        ("(define: (f [t (ReadTable Symbol Int)]) -> (FrozenTable Symbol Int) t)", "expected `(FrozenTable Symbol Int)`, got `(ReadTable Symbol Int)`"),
+        ("(define: (f [t (ReadTable Symbol Int)]) -> (Table Symbol Int) t)", "expected `(Table Symbol Int)`"),
+        ("(define: (f [t (ReadTable Symbol Int)]) -> (ReadTable Symbol String) t)", "expected `(ReadTable Symbol String)`"),
+        ("(struct: P ([t (ReadTable Any Any)])) (define: (f [p P]) -> Any p)", "expected `Any`, got `P`"),
+        // A record can hide a field of another type, which any key could find.
+        ("(define: (f [r (Record [x Int])]) -> (ReadTable Symbol Int) r)", "expected `(ReadTable Symbol Int)`"),
+        ("(define: (f [r (Record [x Int])]) -> (FrozenTable Symbol Int) r)", "expected `(FrozenTable Symbol Int)`"),
+        // A table that cannot change would be written through an `Any`.
+        ("(define: (f [t (FrozenTable Symbol Int)]) -> Void (table-set! t 'a 1))", "got `(FrozenTable Symbol Int)`"),
+        ("(struct: P ([x Int])) (define: (f [p P]) -> (Table Any Any) p)", "expected `(Table Any Any)`, got `P`"),
+        ("(struct: P ([v (Vector Int)])) (define: (f [p P]) -> Any p)", "expected `Any`, got `P`"),
+        ("(define: [v (Vector Int)] (vector 1)) (define (f) (vector-set! v 0 \"a\"))", "untyped code cannot use `v`"),
+    ] {
+        assert_refused(&[(program, message)]);
+    }
+}
+
+/// Two containers that differ become one that can be read, with the narrowest parts that fit.
+#[test]
+fn branches_with_different_containers() {
+    let library = Library::load().expect("the library");
+    let definitions = Definitions::standard().expect("the definition files");
+    for (first, second, joined) in [
+        ("(Table Symbol Int)", "(FrozenTable Symbol Int)", "(ReadTable Symbol Int)"),
+        ("(FrozenTable Symbol Int)", "(Table Symbol Int)", "(ReadTable Symbol Int)"),
+        ("(Table Symbol Int)", "(Table Symbol Number)", "(ReadTable Symbol Number)"),
+        ("(Table Symbol Number)", "(Table Symbol Int)", "(ReadTable Symbol Number)"),
+        ("(Table Symbol Int)", "(FrozenTable Symbol String)", "(ReadTable Any Any)"),
+        ("(Vector Int)", "(FrozenVector Int)", "(ReadVector Int)"),
+        ("(Box Int)", "(Box Number)", "(ReadBox Number)"),
+        // Two frozen ones can still go to untyped code.
+        ("(FrozenTable Symbol Int)", "(FrozenTable Symbol String)", "(FrozenTable Any Any)"),
+        ("(FrozenVector Int)", "(FrozenVector Number)", "(FrozenVector Number)"),
+        ("(Table Symbol Int)", "(Table Symbol Int)", "(Table Symbol Int)"),
+    ] {
+        let program = format!("(define: (f [c Bool] [x {first}] [y {second}]) (if c x y))");
+        let module = library.read(&program).expect("a module");
+        let confirmed = library.confirm(&module, &definitions).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+        let ty = confirmed.types[0].clone().expect("a type");
+        assert!(ty.ends_with(&format!(" {joined})")), "{program}\n{ty}");
+    }
+    assert_confirmed(&[
+        "(define: (f [c Bool] [t (Table Symbol Int)] [u (FrozenTable Symbol Int)]) -> Int (let ((w (if c t u))) (table-ref w 'a 0)))",
+        "(define: (f [t (Table Symbol Int)] [u (FrozenTable Symbol Int)]) -> (List (ReadTable Symbol Int)) (list t u))",
+    ]);
+    assert_refused(&[
+        ("(define: (f [c Bool] [t (Table Symbol Int)] [u (FrozenTable Symbol Int)]) -> Void (let ((w (if c t u))) (table-set! w 'a 0)))", "got `(ReadTable Symbol Int)`"),
+        ("(define: (f [c Bool] [t (Table Symbol Int)] [u (FrozenTable Symbol Int)]) -> Any (let ((w (if c t u))) w))", "expected `Any`, got `(ReadTable Symbol Int)`"),
+        ("(define: (f [c Bool] [t (Table Symbol Int)] [v (Vector Int)]) (if c t v))", "expected `(Table Symbol Int)`, got `(Vector Int)`"),
     ]);
 }

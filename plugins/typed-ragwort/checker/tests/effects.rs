@@ -15,7 +15,7 @@ fn programs_with_effects() {
         // An early exit: the arm does not resume the body. The type of the whole is written, since body and arm differ.
         "(define: [Fail (Effect String Never)] (make-effect))
          (define: (half [n Int]) -> Int (if (even? n) (quotient n 2) (perform Fail \"odd\")))
-         (define: (try-half [n Int]) -> Int? (handle (half n) [(Fail message k) #nil]))",
+         (define: (try-half [n Int]) -> (Nullable Int) (handle (half n) [(Fail message k) #nil]))",
         // State.
         "(define: [Get (Effect Void Int)] (make-effect))
          (define: [Put (Effect Int Void)] (make-effect))

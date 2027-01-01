@@ -215,6 +215,48 @@ fn calls_of_top_level_procedures_find_what_the_variable_holds() {
     assert_eq!(lite::on_both(&assigned), "((2) (new))");
 }
 
+/// Small procedures that call each other, in each position and at each depth. A raise or a fault at the end shows the same calls in its trace on both tiers.
+#[test]
+fn small_procedures_that_call_each_other_agree_on_both_tiers() {
+    let ends = ["(list BIG)", "(raise (list 'bad BIG))", "(car BIG)", "(vector-ref (vector 1) BIG)", "(values x BIG)", "(list (error \"bad\" BIG))"];
+    let calls = ["(NEXT x)", "(let ((more (NEXT (+ x 1))))\n (list BIG more))", "(if (> BIG 5)\n (NEXT x)\n (cons BIG (NEXT 7)))"];
+    let mut programs = Vec::new();
+    for end in ends {
+        for first in calls {
+            for second in calls {
+                for third in calls {
+                    // Each chain is a module of its own: only procedures in the same Wasm module call each other natively.
+                    let mut text = format!(
+                        "(define (try thunk) (guard (e (#t (if (error-object? e) (if (eq? (error-object-kind e) 'value-count) 'count (list (error-object-kind e) (error-object-irritants e) (error-object-traceback e))) (list 'raised e))))
+                           (call-with-values thunk list)))\n(define (p0 x)\n {end})\n"
+                    );
+                    for (depth, call) in [first, second, third].into_iter().enumerate() {
+                        text.push_str(&format!("(define (p{} x)\n {})\n", depth + 1, call.replace("NEXT", &format!("p{depth}"))));
+                    }
+                    text.push_str("(define (run x)\n (list\n (p3 x)\n BIG))\n(list (try (lambda () (run 1))) (try (lambda () (run 7))) (try (lambda () (p3 1))) (try (lambda () (p3 7))))");
+                    programs.push(text.replace("BIG", BIG));
+                }
+            }
+        }
+    }
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    let written = lite::each_on_both(&programs).join("\n");
+    assert!(written.contains("(p0 \"main0\"") || written.contains("(...tail calls...)"), "{written}");
+}
+
+/// A native procedure leaves out an optional parameter of the one that it calls, and ends in a call of one that returns several values.
+#[test]
+fn native_procedures_fill_in_optional_parameters() {
+    let text = "(define (optional x (y 'none) (z (list 'default x))) (list BIG y z))
+        (define (one x) (optional BIG)) (define (two x) (list (optional x 2) BIG)) (define (several x) (values x BIG)) (define (passes x) (several BIG))
+        ; Only tail calls in two native procedures call `inner`.
+        (define (local y) (define (inner x (z 'none)) (list BIG z)) (define (last x) (let ((more BIG)) (inner (+ more BIG)))) (define (other x) (let ((more BIG)) (inner (- more 1))))
+          (list (last y) (last (+ y 1)) (other y) (other (+ y 1))))
+        (define (run x) (list (one x) (two x) (call-with-values (lambda () (passes x)) list) (local x)))
+        (run 1)".replace("BIG", BIG);
+    assert_eq!(lite::on_both(&text), "((3 none (default 2)) ((2 2 (default 1)) 2) (2 3) ((5 none) (7 none) (2 none) (3 none)))");
+}
+
 /// A continuation that goes back into the definition stores another closure of the same code. Its callers use the variables of the new one.
 #[test]
 fn a_definition_that_runs_again_gives_its_callers_the_new_closure() {

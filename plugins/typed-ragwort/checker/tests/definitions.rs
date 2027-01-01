@@ -156,7 +156,8 @@ fn mistakes_in_definitions_are_refused() {
         // A definition that calls itself may run forever, so types cannot know it.
         ("(define: (length [a]", "(total: (length [a]", "unbound variable `length`"),
     ];
-    let (list, others) = Definitions::FILES.split_last().expect("there are files");
+    let position = Definitions::FILES.iter().position(|(name, _)| *name == "list").expect("the file about lists");
+    let (list, others) = (Definitions::FILES[position], &Definitions::FILES[..position]);
     for (right, wrong, message) in mistakes {
         let mut definitions = Definitions::new();
         for (_, source) in others {
@@ -186,12 +187,15 @@ fn every_error_has_a_text_with_its_values() {
 #[test]
 fn the_trusted_definitions_of_lists_are_known() {
     let mut definitions = Definitions::new();
-    let mut before = 0;
-    for (_, source) in Definitions::FILES {
-        before = definitions.trusted().len();
+    let mut of_lists = Vec::new();
+    for (name, source) in Definitions::FILES {
+        let before = definitions.trusted().len();
         definitions.load(source).expect("the files are right");
+        if *name == "list" {
+            of_lists = definitions.trusted()[before..].to_vec();
+        }
     }
-    assert_eq!(definitions.trusted()[before..], ["runtime-form: List", "runtime-form: Pair", "test: null?/any", "test: pair?/any", "test: list?/any", "primitive: car/list", "primitive: cdr/list"]);
+    assert_eq!(of_lists, ["runtime-form: List", "runtime-form: Pair", "test: null?/nullable", "test: null?/any", "test: pair?/nullable", "test: pair?/any", "test: list?/nullable", "test: list?/any", "primitive: car/list", "primitive: cdr/list"]);
     assert_eq!(definitions.missing_join(), None);
     assert_eq!(definitions.library_of("map"), Some("scheme/list"));
     assert_eq!(definitions.types_of("car"), ["(forall (t0 t1) (=> ((Pair t0 t1)) t0))", "(forall (t0) (-> ((List t0)) t0))"]);

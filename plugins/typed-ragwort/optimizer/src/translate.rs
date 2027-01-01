@@ -2,8 +2,9 @@
 //!
 //! The macros of `scheme/typed` leave the types in properties, and those of ordinary forms leave no trace but the code that they expand to. So `and`, `or`, sequences and named `let`s are found by
 //! their shape. Any code of the same shape means the same, whichever macro made it.
+#![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ragwort::host::expanded::{
     Binder, Binding, Clause, Datum, DatumId, Expression, ExpressionId, Form, Library as Origin, LocalId, Meaning, Module as Expanded, Place, Property, TableTypeId, TypeDeclaration, TypeKind, VariableSlot,
@@ -12,10 +13,10 @@ use ragwort::host::modules::{MODULES, SCHEME};
 use ragwort_typechk::builtins::Builtins;
 use ragwort_typechk::sexpr::{SExpr, SExprKind, Shape};
 use ragwort_typechk::term::{
-    Arity, Binding as Bound, FieldDecl, GlobalId, Item, Lambda, Literal, Module, Param, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId,
+    Arity, Binding as Bound, FieldDecl, GlobalId, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId, VariantDecl,
 };
 
-use crate::known::{Known, KnownField, KnownStruct, Part};
+use crate::known::{Known, KnownField, KnownKind, KnownStruct, Part};
 
 type Read<T> = Result<T, Problem>;
 
@@ -28,7 +29,17 @@ pub struct Translated {
     pub typed: bool,
 }
 
+/// The checker that the terms are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The one that lets the kernel confirm a module.
+    Kernel,
+    /// The older one, which still judges what the other does not support. It has a form of its own for `and`.
+    Old,
+}
+
 pub struct Translator<'m> {
+    reader: Reader,
     expanded: &'m Expanded,
     /// The name of the module's own file.
     file: &'m str,
@@ -39,6 +50,10 @@ pub struct Translator<'m> {
     /// The variables of the checker for the local variables, and how often the code names each of them.
     locals: HashMap<LocalId, VarId>,
     uses: HashMap<LocalId, usize>,
+    /// The local variables that are called without arguments.
+    jumps: HashSet<LocalId>,
+    /// The bodies of the procedures that are read where they are called. See [`Translator::is_jump`].
+    bodies: HashMap<LocalId, ExpressionId>,
     /// The variables of the checker for imports.
     imports: HashMap<(String, u32), GlobalId>,
     /// The types that the module defines, by the variables that hold them. Another type can have the same name.
@@ -56,11 +71,17 @@ impl<'m> Translator<'m> {
     const MAX_PARTS: u32 = 1 << 20;
 
     /// Reads `expanded`, the module in `file`, for the checker. The structs of the module are added to `known`.
-    pub fn translate(expanded: &'m Expanded, file: &'m str, builtins: &'m Builtins, known: &'m mut Known) -> Result<Translated, Vec<Problem>> {
-        let mut uses = HashMap::new();
+    pub fn translate(reader: Reader, expanded: &'m Expanded, file: &'m str, builtins: &'m Builtins, known: &'m mut Known) -> Result<Translated, Vec<Problem>> {
+        let (mut uses, mut jumps) = (HashMap::new(), HashSet::new());
         for expression in expanded.expressions() {
-            if let Expression::Local(local) | Expression::SetLocal(local, _) = expression {
-                *uses.entry(*local).or_insert(0) += 1;
+            match expression {
+                Expression::Local(local) | Expression::SetLocal(local, _) => *uses.entry(*local).or_insert(0) += 1,
+                Expression::Call(procedure, arguments) if arguments.is_empty() => {
+                    if let Expression::Local(local) = expanded.expression(*procedure) {
+                        jumps.insert(*local);
+                    }
+                }
+                _ => {}
             }
         }
         let mut module = Module::default();
@@ -69,6 +90,7 @@ impl<'m> Translator<'m> {
             module.globals[global.0 as usize].assigned = variable.assigned;
         }
         let mut translator = Self {
+            reader,
             expanded,
             file,
             builtins,
@@ -77,6 +99,8 @@ impl<'m> Translator<'m> {
             numbers: Vec::new(),
             locals: HashMap::new(),
             uses,
+            jumps,
+            bodies: HashMap::new(),
             imports: HashMap::new(),
             own_types: HashMap::new(),
             typed: false,
@@ -145,44 +169,73 @@ impl<'m> Translator<'m> {
     fn declare_types(&mut self) {
         let expanded = self.expanded;
         let mut own = Vec::new();
-        for declared in &expanded.types {
-            let fields = expanded.variables.get(declared.slot.0 as usize).and_then(|variable| Self::property(&variable.properties, "fields"));
-            match fields {
-                Some(Property { datum: Some(fields), .. }) if declared.kind == TypeKind::Table => {
-                    self.typed = true;
-                    // The checks for the type as a value need its constant. Without a constructor, the name itself is the type.
-                    if !declared.constructor || !self.own_types.contains_key(&declared.type_slot) {
-                        self.problems.push(Self::missing(Span::default(), &format!("the options of `{}`", declared.name)));
-                        continue;
-                    }
-                    let made = KnownStruct {
-                        module: expanded.name.clone(),
-                        name: declared.name.clone(),
-                        maker: declared.slot.0,
-                        type_slot: declared.type_slot.0,
-                        test: declared.test.0,
-                        fields: Vec::new(),
-                    };
-                    let number = self.known.add_struct(made);
-                    self.numbers.push(number);
-                    self.module.types.push(TypeDecl::Struct {
-                        name: declared.name.clone(),
-                        fields: Vec::new(),
-                        maker: GlobalId(declared.slot.0),
-                        predicate: GlobalId(declared.test.0),
-                        imported: false,
-                        span: Span::default(),
-                    });
-                    own.push((declared, *fields));
-                }
-                _ => {
-                    for slot in [declared.slot, declared.type_slot, declared.test] {
+        let mut rest = expanded.types.as_slice();
+        while let Some((declared, others)) = rest.split_first() {
+            let count = if declared.kind == TypeKind::Enum {
+                others.iter().take_while(|other| other.kind == TypeKind::Variant).count()
+            } else {
+                0
+            };
+            let (variants, others) = others.split_at(count);
+            rest = others;
+            let named = if declared.kind == TypeKind::Enum {
+                variants
+            } else {
+                std::slice::from_ref(declared)
+            };
+            let mut fields = Vec::with_capacity(named.len());
+            for part in named {
+                fields.extend(self.written_fields(part));
+            }
+            // Without types on all of them, it is untyped code.
+            if fields.len() < named.len() {
+                for part in std::iter::once(declared).chain(variants) {
+                    for slot in [part.slot, part.type_slot, part.test] {
                         self.untyped_variable(GlobalId(slot.0), Span::default());
                     }
                 }
+                continue;
+            }
+            self.typed = true;
+            // The checks for the type as a value need its constant. Without a constructor, the name itself is the type.
+            if named.iter().any(|part| !part.constructor || !self.own_types.contains_key(&part.type_slot)) {
+                self.problems.push(Self::missing(Span::default(), &format!("the options of `{}`", declared.name)));
+                continue;
+            }
+            if declared.kind == TypeKind::Enum {
+                self.declare_known(declared, KnownKind::Enum(count as u32));
+                // Its variable holds the type, which has no tables of its own.
+                self.untyped_variable(GlobalId(declared.slot.0), Span::default());
+                own.push((declared, None));
+                let mut decls = Vec::with_capacity(count);
+                for (position, (variant, fields)) in (1..).zip(variants.iter().zip(fields)) {
+                    self.declare_known(variant, KnownKind::Variant(position));
+                    own.push((variant, Some(fields)));
+                    decls.push(VariantDecl {
+                        name: Self::variant_name(&declared.name, &variant.name).to_string(),
+                        fields: Vec::new(),
+                        maker: Some(GlobalId(variant.slot.0)),
+                        predicate: Some(GlobalId(variant.test.0)),
+                        span: Span::default(),
+                    });
+                }
+                let predicate = GlobalId(declared.test.0);
+                self.module.types.push(TypeDecl::Enum { name: declared.name.clone(), symbols: false, variants: decls, predicate, imported: false, span: Span::default() });
+            } else {
+                self.declare_known(declared, KnownKind::Struct);
+                own.push((declared, fields.pop()));
+                self.module.types.push(TypeDecl::Struct {
+                    name: declared.name.clone(),
+                    fields: Vec::new(),
+                    maker: GlobalId(declared.slot.0),
+                    predicate: GlobalId(declared.test.0),
+                    imported: false,
+                    span: Span::default(),
+                });
             }
         }
         for (position, (declared, fields)) in own.into_iter().enumerate() {
+            let Some(fields) = fields else { continue };
             match self.fields(declared, fields) {
                 Ok(read) => {
                     let numbers = self.local_to_known();
@@ -193,11 +246,57 @@ impl<'m> Translator<'m> {
                         }
                     }
                     self.known.set_fields(self.numbers[position], known);
-                    if let Some(TypeDecl::Struct { fields, .. }) = self.module.types.get_mut(position) {
-                        *fields = read;
-                    }
+                    self.set_fields(position, read);
                 }
                 Err(problem) => self.problems.push(problem),
+            }
+        }
+    }
+
+    /// Returns the property with the types of the fields, if the type has one.
+    fn written_fields(&self, declared: &TypeDeclaration) -> Option<DatumId> {
+        let variable = self.expanded.variables.get(declared.slot.0 as usize)?;
+        Self::property(&variable.properties, "fields")?.datum
+    }
+
+    fn declare_known(&mut self, declared: &TypeDeclaration, kind: KnownKind) {
+        let made = KnownStruct {
+            module: self.expanded.name.clone(),
+            name: declared.name.clone(),
+            maker: declared.slot.0,
+            type_slot: declared.type_slot.0,
+            test: declared.test.0,
+            fields: Vec::new(),
+            kind,
+        };
+        let number = self.known.add_struct(made);
+        self.numbers.push(number);
+    }
+
+    /// Returns `Circle` for the variant `Shape:Circle`.
+    fn variant_name<'n>(whole: &str, variant: &'n str) -> &'n str {
+        variant.strip_prefix(whole).and_then(|rest| rest.strip_prefix(':')).unwrap_or(variant)
+    }
+
+    /// Sets the fields of the struct or variant at this position, where the variants of an enum count as structs after it.
+    fn set_fields(&mut self, position: usize, read: Vec<FieldDecl>) {
+        let mut at = 0;
+        for decl in &mut self.module.types {
+            match decl {
+                TypeDecl::Struct { fields, .. } => {
+                    if at == position {
+                        *fields = read;
+                        return;
+                    }
+                    at += 1;
+                }
+                TypeDecl::Enum { variants, .. } => {
+                    if let Some(variant) = position.checked_sub(at + 1).and_then(|index| variants.get_mut(index)) {
+                        variant.fields = read;
+                        return;
+                    }
+                    at += 1 + variants.len();
+                }
             }
         }
     }
@@ -269,7 +368,6 @@ impl<'m> Translator<'m> {
         self.spend(span, depth)?;
         let expanded = self.expanded;
         let kind = match expanded.datum(id) {
-            // `T?` is `(? T)` in the properties, so a name that still ends in `?` is that name.
             Datum::Symbol(name) => SExprKind::Symbol(name.clone()),
             Datum::Keyword(name) => SExprKind::Keyword(name.clone()),
             Datum::Null => SExprKind::List(Shape::Round, Vec::new(), None),
@@ -278,10 +376,11 @@ impl<'m> Translator<'m> {
                 for item in items {
                     read.push(self.type_form(*item, span, structs, depth + 1)?);
                 }
-                if let Some(first) = read.first_mut()
-                    && first.symbol() == Some("?")
+                // The macros write `T?` as `(? T)`.
+                if let ([mark, _], [_, ty]) = (read.as_slice(), items.as_slice())
+                    && mark.symbol() == Some("?")
                 {
-                    first.kind = SExprKind::Symbol("Nullable".to_string());
+                    return Err(TypeExpr::short_nullable(self.name_of(*ty).unwrap_or("T"), span));
                 }
                 SExprKind::List(Shape::Round, read, None)
             }
@@ -293,7 +392,7 @@ impl<'m> Translator<'m> {
                     Meaning::Other => None,
                 };
                 match found {
-                    Some((number, Part::Maker)) => {
+                    Some((number, Part::Maker | Part::Enum)) => {
                         let local = self.local_struct(number, span)?;
                         structs.push(local);
                         SExprKind::Symbol(Self::placeholder(structs.len() - 1))
@@ -374,26 +473,57 @@ impl<'m> Translator<'m> {
                 let Some(ty) = Known::renumbered(&field.ty, &numbers) else { return Err(Problem { message: "internal error, please report it: an unknown struct".to_string(), span }) };
                 read.push(FieldDecl { name: field.name.clone(), ty, mutable: field.mutable, span });
             }
-            if let Some(TypeDecl::Struct { fields, .. }) = self.module.types.get_mut(position) {
-                *fields = read;
-            }
+            self.set_fields(position, read);
         }
-        Ok(first as u32)
+        match self.numbers.iter().position(|known| *known == number) {
+            Some(position) => Ok(position as u32),
+            None => Err(Problem { message: "internal error, please report it: an unknown struct".to_string(), span }),
+        }
     }
 
+    /// Adds a struct of another module, or an enum with its variants.
     fn import_struct(&mut self, number: u32, span: Span) {
+        // A variant comes with its whole enum.
+        let number = match self.known.get(number).kind {
+            KnownKind::Variant(position) => number - position,
+            _ => number,
+        };
         let made = self.known.get(number).clone();
-        let is_taken = self.module.types.iter().any(|decl| matches!(decl, TypeDecl::Struct { name, .. } if *name == made.name));
+        let is_taken = self.module.types.iter().any(|decl| matches!(decl, TypeDecl::Struct { name, .. } | TypeDecl::Enum { name, .. } if *name == made.name));
         let name = if is_taken {
             format!("{} of {}", made.name, made.module)
         } else {
             made.name.clone()
         };
-        let (maker, predicate) = (self.module.global(&name), self.module.global(&format!("{name}?")));
-        self.imports.insert((made.module.clone(), made.maker), maker);
-        self.imports.insert((made.module.clone(), made.test), predicate);
+        let decl = match made.kind {
+            KnownKind::Enum(count) => {
+                let predicate = self.import_part(number, made.test, &format!("{name}?"));
+                let mut variants = Vec::with_capacity(count as usize);
+                for variant in number + 1..=number + count {
+                    let part = self.known.get(variant).clone();
+                    let maker = self.import_part(variant, part.maker, &part.name);
+                    let test = self.module.global(&format!("{}?", part.name));
+                    self.imports.insert((part.module.clone(), part.test), test);
+                    variants.push(VariantDecl { name: Self::variant_name(&made.name, &part.name).to_string(), fields: Vec::new(), maker: Some(maker), predicate: Some(test), span });
+                }
+                TypeDecl::Enum { name, symbols: false, variants, predicate, imported: true, span }
+            }
+            _ => {
+                let maker = self.import_part(number, made.maker, &name);
+                let predicate = self.module.global(&format!("{name}?"));
+                self.imports.insert((made.module.clone(), made.test), predicate);
+                TypeDecl::Struct { name, fields: Vec::new(), maker, predicate, imported: true, span }
+            }
+        };
+        self.module.types.push(decl);
+    }
+
+    /// Adds the variable `slot` of a struct of another module, and the number of the struct.
+    fn import_part(&mut self, number: u32, slot: u32, name: &str) -> GlobalId {
+        let global = self.module.global(name);
+        self.imports.insert((self.known.get(number).module.clone(), slot), global);
         self.numbers.push(number);
-        self.module.types.push(TypeDecl::Struct { name, fields: Vec::new(), maker, predicate, imported: true, span });
+        global
     }
 
     // Variables
@@ -428,7 +558,7 @@ impl<'m> Translator<'m> {
         if let Some((number, part)) = self.known.part(module, slot) {
             if part == Part::Type {
                 self.refuse_type(number, span)?;
-            } else {
+            } else if part != Part::Enum {
                 self.local_struct(number, span)?;
                 if let Some(global) = self.imports.get(&key) {
                     return Ok(*global);
@@ -647,6 +777,11 @@ impl<'m> Translator<'m> {
                 if let Some(found) = self.loop_term(*procedure, arguments, span)? {
                     return Ok(found);
                 }
+                if let Expression::Local(local) = expanded.expression(*procedure)
+                    && let Some(body) = self.bodies.get(local).copied()
+                {
+                    return self.term(body, span);
+                }
                 let procedure = self.term(*procedure, span)?;
                 Term::Call(procedure, self.terms(arguments, span)?)
             }
@@ -683,7 +818,7 @@ impl<'m> Translator<'m> {
                     None => return Ok(value),
                 }
             }
-            Expression::Switch { .. } => return Err(Self::missing(span, "a jump table")),
+            Expression::Switch { index, arms, other } => return self.switch(*index, arms, *other, span),
             Expression::Loop { .. } | Expression::Block(..) | Expression::Break(..) | Expression::Continue(..) => return Err(Self::missing(span, "`rg/loop` and `rg/block`")),
         };
         Ok(self.module.add(term, span))
@@ -740,10 +875,14 @@ impl<'m> Translator<'m> {
             terms.push(self.term(body, span)?);
             return Ok(self.module.add(Term::Sequence(terms), span));
         }
-        if let [binding] = bindings
-            && let Some(term) = self.and_or(binding, body, span)?
-        {
-            return Ok(term);
+        if let [binding] = bindings {
+            if let Some(called) = self.jump_body(binding) {
+                self.bodies.insert(binding.binder.local, called);
+                return self.term(body, span);
+            }
+            if let Some(term) = self.and_or(binding, body, span)? {
+                return Ok(term);
+            }
         }
         let mut values = Vec::with_capacity(bindings.len());
         for binding in bindings {
@@ -757,6 +896,19 @@ impl<'m> Translator<'m> {
         Ok(self.module.add(Term::Let(bound, body), span))
     }
 
+    /// Returns the body of a procedure without parameters that one place calls and nothing else uses. `match` makes one for each arm, and calls it after the test for the
+    /// arm. Read at the call, the body can use what the test says. The program does the same, since making a procedure has no effect.
+    fn jump_body(&self, binding: &'m Binding) -> Option<ExpressionId> {
+        let local = binding.binder.local;
+        if self.uses(local) != 1 || !self.jumps.contains(&local) || Self::property(&binding.binder.properties, "type").is_some() {
+            return None;
+        }
+        match self.expanded.expression(self.bare(binding.value)) {
+            Expression::Lambda(clause) if clause.parameters.is_empty() && clause.rest.is_none() => Some(clause.body),
+            _ => None,
+        }
+    }
+
     /// Reads `(let ((t a)) (if t b t))` as `(and a b)` and `(let ((t a)) (if t t b))` as `(or a b)`, if nothing else reads `t`. The checker then learns from the test `a`.
     fn and_or(&mut self, binding: &'m Binding, body: ExpressionId, span: Span) -> Read<Option<TermId>> {
         let local = binding.binder.local;
@@ -764,21 +916,26 @@ impl<'m> Translator<'m> {
         if !self.is_local(test, local) || self.uses(local) != 2 || Self::property(&binding.binder.properties, "type").is_some() {
             return Ok(None);
         }
-        if self.is_local(other, local) {
+        let is_and = self.is_local(other, local);
+        if is_and && self.reader == Reader::Old {
             let test = self.term(binding.value, span)?;
             let then = self.term(then, span)?;
             let other = self.module.add(Term::WasFalse(test), span);
             return Ok(Some(self.module.add(Term::If { test, then, other }, span)));
         }
-        if !self.is_local(then, local) {
+        if !is_and && !self.is_local(then, local) {
             return Ok(None);
         }
         let value = self.term(binding.value, span)?;
         let var = self.bind(&binding.binder);
         self.module.vars[var.0 as usize].hidden = true;
         let test = self.module.add(Term::Local(var), span);
-        let then = self.module.add(Term::Local(var), span);
-        let other = self.term(other, span)?;
+        let kept = self.module.add(Term::Local(var), span);
+        let (then, other) = if is_and {
+            (self.term(then, span)?, kept)
+        } else {
+            (kept, self.term(other, span)?)
+        };
         let body = self.module.add(Term::If { test, then, other }, span);
         Ok(Some(self.module.add(Term::Let(vec![Bound { var, ty: None, value }], body), span)))
     }
@@ -878,6 +1035,78 @@ impl<'m> Translator<'m> {
         }
     }
 
+    /// Reads the jump table of a `match` on an enum, which has an arm for each variant, as a `match`. The older checker gets a test for one variant after the other.
+    fn switch(&mut self, index: ExpressionId, arms: &'m [ExpressionId], other: ExpressionId, span: Span) -> Read<TermId> {
+        let expanded = self.expanded;
+        let missing = Self::missing(span, "a jump table");
+        let Expression::Primitive { library: Origin::Intrinsic, name, arguments, spread: false } = expanded.expression(self.bare(index)) else { return Err(missing) };
+        let ("variant-index", &[value, ty]) = (name.as_str(), arguments.as_slice()) else { return Err(missing) };
+        let (Expression::Local(local), Expression::Quote(datum)) = (expanded.expression(self.bare(value)), expanded.expression(self.bare(ty))) else { return Err(missing) };
+        let Datum::TableType(whole) = *expanded.datum(*datum) else { return Err(missing) };
+        let mut result = self.term(other, span)?;
+        if self.reader == Reader::Kernel {
+            let value = self.local(*local, span)?;
+            let value = self.module.add(Term::Local(value), span);
+            let mut read = Vec::with_capacity(arms.len() + 1);
+            for (position, arm) in arms.iter().enumerate() {
+                let test = self.variant_test(whole, position, span)?;
+                read.push(MatchArm { pattern: Pattern::Test(test), body: self.term(*arm, span)?, span: self.span(*arm, span) });
+            }
+            read.push(MatchArm { pattern: Pattern::Wildcard, body: result, span });
+            return Ok(self.module.add(Term::Match { value, arms: read }, span));
+        }
+        for (position, arm) in arms.iter().enumerate().rev() {
+            let test = self.variant_test(whole, position, span)?;
+            let test = self.module.add(Term::Global(test), span);
+            let value = self.local(*local, span)?;
+            let value = self.module.add(Term::Local(value), span);
+            let test = self.module.add(Term::Call(test, vec![value]), span);
+            let then = self.term(*arm, span)?;
+            result = self.module.add(Term::If { test, then, other: result }, span);
+        }
+        Ok(result)
+    }
+
+    /// Returns the variable with the test for the variant at `position` of the enum `whole`.
+    fn variant_test(&mut self, whole: TableTypeId, position: usize, span: Span) -> Read<GlobalId> {
+        let own = self.expanded.types.iter().position(|declared| self.own_types.get(&declared.type_slot) == Some(&whole));
+        if let Some(at) = own {
+            match self.expanded.types.get(at + 1 + position) {
+                Some(variant) if variant.kind == TypeKind::Variant => Ok(GlobalId(variant.test.0)),
+                _ => Err(Self::missing(span, "a jump table")),
+            }
+        } else {
+            // The types of a module have their numbers in order, and the variants follow their enum.
+            let variant = TableTypeId(whole.0 + 1 + position as u32);
+            let (Some(made), Some(known)) = (self.known.table_type(whole).cloned(), self.known.table_type(variant).cloned()) else { return Err(Self::missing(span, "a jump table")) };
+            if made.module != known.module {
+                return Err(Self::missing(span, "a jump table"));
+            }
+            self.import(&known.module, known.test, &known.test_name, span)
+        }
+    }
+
+    /// Returns the variable with the one table of a variant without fields, if the type `id` is one. The expander puts the table itself into the code.
+    fn unit_variant(&mut self, id: TableTypeId, span: Span) -> Read<Option<GlobalId>> {
+        let own = self.expanded.types.iter().find(|declared| self.own_types.get(&declared.type_slot) == Some(&id));
+        if let Some(declared) = own {
+            let is_typed = self.known.part(&self.expanded.name, declared.slot.0).is_some();
+            return Ok(if is_typed && declared.kind == TypeKind::Variant {
+                Some(GlobalId(declared.slot.0))
+            } else {
+                None
+            });
+        }
+        let Some(made) = self.known.table_type(id).cloned() else { return Ok(None) };
+        let Some((number, _)) = self.known.part(&made.module, made.type_slot) else { return Ok(None) };
+        let known = self.known.get(number).clone();
+        if matches!(known.kind, KnownKind::Variant(_)) {
+            Ok(Some(self.import(&known.module, known.maker, &known.name, span)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Returns the test for the type `id`, which `match` has as a constant.
     fn type_test(&mut self, id: TableTypeId, span: Span) -> Read<TermId> {
         let own = self.expanded.types.iter().find(|declared| self.own_types.get(&declared.type_slot) == Some(&id));
@@ -915,6 +1144,13 @@ impl<'m> Translator<'m> {
             Datum::TableType(_) => {
                 self.check_constant(id, span)?;
                 return Err(Self::missing(span, "the type of a table as a value"));
+            }
+            Datum::Table(ty) => {
+                let maker = self.unit_variant(*ty, span)?;
+                return Ok(match maker {
+                    Some(maker) => self.module.add(Term::Global(maker), span),
+                    None => self.module.add(Term::Literal(Literal::Data), span),
+                });
             }
             Datum::Other(_) => Literal::Data,
             Datum::List(items, tail) => {

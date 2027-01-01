@@ -126,11 +126,11 @@ Only **sealed shaped-table enums** and **`#:symbols` enums** are allowed in type
     [(Shape:Rect w h) (* w h)]
     [Shape:Empty      0.0]))             ;; omitting Empty is a compile-time error!
 
-;; Nullable T? requires explicit `(nil? x)` (bare `(if x ...)` does NOT narrow T?):
-(define: (or-zero [x Int?]) -> Int
+;; A (Nullable T) requires explicit `(nil? x)` (bare `(if x ...)` does NOT narrow (Nullable T)):
+(define: (or-zero [x (Nullable Int)]) -> Int
   (if (nil? x)
       0
-      x))                                ;; x narrowed from Int? -> Int here!
+      x))                                ;; x narrowed from (Nullable Int) -> Int here!
 ```
 
 ---

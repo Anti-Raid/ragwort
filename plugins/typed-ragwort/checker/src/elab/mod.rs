@@ -6,6 +6,7 @@
 //! This is next to the older `elaborate`, which stays until this one can do the same. So far it only checks the definition files themselves.
 
 mod conditions;
+mod enums;
 mod holes;
 mod items;
 mod library;
@@ -17,7 +18,7 @@ mod terms;
 mod types;
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ragwort_typekernel::{Base, Context, Count, Ctor, Data, Entry, Kernel, Limits, Mode, NumOp, NumRow, Place, Prim, Refusal, Term, TermId};
 
@@ -25,6 +26,7 @@ use crate::sexpr::{SExpr, SExprKind};
 use crate::term::{Problem, Span, VarId};
 use holes::Hole;
 use items::{Header, Item, ItemKind, Variant};
+use library::Params;
 pub use program::Confirmed;
 use program::Global;
 use terms::Code;
@@ -73,6 +75,8 @@ struct Scope {
     locals: Vec<Local>,
     /// What the tests around the code say. Later facts are narrower.
     facts: Vec<Fact>,
+    /// The variants that tests ruled out.
+    excluded: Vec<Excluded>,
     context: Context,
     depth: u32,
 }
@@ -84,6 +88,26 @@ struct Fact {
     value: Typed,
     /// The number of variables in scope of the value.
     depth: u32,
+}
+
+/// The variable `level` is not of this variant of an enum.
+#[derive(Clone, Copy, Debug)]
+struct Excluded {
+    level: u32,
+    variant: u32,
+    /// The tested value, for which the innermost of `depth` variables is the proof.
+    value: TermId,
+    depth: u32,
+}
+
+/// What the definitions of an enum say about one of its variants.
+#[derive(Clone, Copy, Debug)]
+struct VariantTest {
+    variant: u32,
+    /// The level of the test for a value of the enum, if the module uses it.
+    test: Option<u32>,
+    /// The level of the definition that gives the value as this variant, if each other one is ruled out. It needs the tests for all others.
+    last: Option<u32>,
 }
 
 /// The levels of the definitions of a `coerce:` form.
@@ -108,8 +132,8 @@ enum Name {
     /// A primitive of the kernel, or a test.
     Constant(TermId),
     Constructor { data: u32, ctor: u32 },
-    Overload(Rc<Overload>),
-    Inline(Rc<Inline>),
+    Overload(Arc<Overload>),
+    Inline(Arc<Inline>),
     Refused(String),
 }
 
@@ -119,35 +143,66 @@ struct Inline {
     body: SExpr,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Overload {
     alternatives: Vec<String>,
     fold: bool,
     /// Whether more arguments are compared in pairs, as in `(< a b c)`.
     chain: bool,
+    /// Where the alternatives start that are only for a first argument that is an `Any`. Other values that could become an `Any` do not get them.
+    any: Option<usize>,
     otherwise: Option<String>,
 }
 
 /// The names of a data type, which the kernel does not know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NativeForm {
     Null,
     Pair,
+    /// The only part itself.
+    Part,
+    /// This symbol.
+    Symbol(String),
 }
 
-/// Where a data type comes from. At run time, only structs and records are tables.
+impl VariantNames {
+    /// Returns the symbol that the variant is, if its enum has `#:symbols`.
+    fn symbol(&self) -> Option<&str> {
+        match &self.native {
+            Some(NativeForm::Symbol(name)) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// Where a data type comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DataForm {
     /// A definition file.
     Defined,
+    /// A `struct:`, or a variant of an `enum:`.
     Struct,
+    Enum,
+    /// An `enum:` with `#:symbols`.
+    Symbols,
+    /// The kernel's constructor only says how the type behaves. It has a field for each parameter, and no program makes or reads one.
+    Opaque,
     Record,
+}
+
+impl DataForm {
+    /// Returns whether the kernel's fields are those of a table when the program runs.
+    fn is_table(self) -> bool {
+        matches!(self, Self::Struct | Self::Record)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct DataNames {
     name: String,
     form: DataForm,
+    /// The enum of a variant.
+    owner: Option<u32>,
     params: usize,
     variants: Vec<VariantNames>,
     /// Whether untyped code can use the values.
@@ -185,8 +240,11 @@ pub struct Definitions {
     /// The number of kernel types that have only a number.
     others: u32,
     common: Vec<TermId>,
+    /// The same with type variables, which are the innermost variables of the type, and their number.
+    common_shapes: Vec<(usize, TermId)>,
     coercions: Vec<Coercion>,
     narrows: Vec<Narrow>,
+    variant_tests: Vec<VariantTest>,
     hints: Vec<(u32, u32, String)>,
     specials: HashMap<String, String>,
     /// What a definition such as `not` gives for a true argument and for a false one, if it only tests its argument.
@@ -209,11 +267,16 @@ pub struct Definitions {
     conversions: u32,
     /// The names of the library procedures in the module, by their numbers.
     builtin_names: Vec<String>,
-    /// The structs of the module.
+    /// The structs of the module by their names. A name of an imported one means nothing here.
     structs: HashMap<String, u32>,
+    /// The number of the first struct. The others follow in the order of the module.
+    first_struct: u32,
+    /// The number of definitions before the variables of the module.
+    libraries_depth: u32,
+    /// The procedures with a rest parameter, by their names, with their types. See [`Definitions::define_calls`].
+    variadic: HashMap<String, SExpr>,
     /// The data types of the records, by the sorted names of their fields.
     records: HashMap<Vec<String>, u32>,
-    struct_names: Vec<crate::term::TypeDecl>,
 }
 
 impl Definitions {
@@ -222,6 +285,8 @@ impl Definitions {
         ("core", include_str!("../../../definitions/core.rg")),
         ("number", include_str!("../../../definitions/number.rg")),
         ("list", include_str!("../../../definitions/list.rg")),
+        ("vector", include_str!("../../../definitions/vector.rg")),
+        ("table", include_str!("../../../definitions/table.rg")),
     ];
 
     /// The errors of the language, each with the values that its text can use.
@@ -255,6 +320,7 @@ impl Definitions {
         ("undefined", &["name"]),
         ("duplicate-field", &["name"]),
         ("duplicate-type", &["name"]),
+        ("duplicate-variant", &["name", "type"]),
         ("untyped-only", &["name"]),
     ];
 
@@ -267,7 +333,7 @@ impl Definitions {
     pub fn new() -> Self {
         Self {
             kernel: Kernel::new(Self::LIMITS),
-            scope: Scope { locals: Vec::new(), facts: Vec::new(), context: Context::EMPTY, depth: 0 },
+            scope: Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), context: Context::EMPTY, depth: 0 },
             names: HashMap::new(),
             types: HashMap::new(),
             data: Vec::new(),
@@ -275,8 +341,10 @@ impl Definitions {
             literals: HashMap::new(),
             others: 0,
             common: Vec::new(),
+            common_shapes: Vec::new(),
             coercions: Vec::new(),
             narrows: Vec::new(),
+            variant_tests: Vec::new(),
             hints: Vec::new(),
             specials: HashMap::new(),
             answers: HashMap::new(),
@@ -292,8 +360,10 @@ impl Definitions {
             conversions: Self::MAX_CONVERSIONS,
             builtin_names: Vec::new(),
             structs: HashMap::new(),
+            variadic: HashMap::new(),
             records: HashMap::new(),
-            struct_names: Vec::new(),
+            first_struct: 0,
+            libraries_depth: 0,
         }
     }
 
@@ -361,11 +431,19 @@ impl Definitions {
     // Problems
 
     fn problem(&self, key: &str, values: &[(&str, String)], span: Span) -> Problem {
-        let message = match self.texts.get(key) {
+        let mut message = match self.texts.get(key) {
             Some(text) => Self::filled(text, values),
             // Only a file before the texts can come here.
             None => format!("{key}: {values:?}"),
         };
+        // The tests of enums have names here that no program has.
+        if message.contains("Variant:") || message.contains("Enum:") {
+            for data in self.first_struct..self.data.len() as u32 {
+                if let Some(name) = self.enum_test(data) {
+                    message = message.replace(&name, &format!("{}?", self.data[data as usize].name));
+                }
+            }
+        }
         Problem { message, span }
     }
 
@@ -500,15 +578,22 @@ impl Definitions {
             }
             ItemKind::PrimitiveType { name, kernel_name, literal } => self.primitive_type(name, kernel_name, literal.as_deref(), span)?,
             ItemKind::Enum { name, type_vars, variants } => self.declare_enum(name, type_vars, variants, span)?,
+            ItemKind::Opaque { name, params, view } => self.declare_opaque(name, params, *view, span)?,
+            ItemKind::Subtype(header) => {
+                let ty = self.header_type(header, Mode::Total, &[])?;
+                let context = self.kernel.assume(scope.context, Count::Many, ty)?;
+                let total = self.bind_variable(&header.name, context, span)?;
+                self.coercions.push(Coercion { total, program: None });
+            }
             ItemKind::DefineType { name, params, ty } => self.define_type(name, params, ty, span)?,
             ItemKind::Total(header) => {
-                self.define_total(header, None, span)?;
+                self.define_total(header, &[], span)?;
                 if let Some(answers) = header.answers() {
                     self.answers.insert(header.name.clone(), answers);
                 }
             }
             ItemKind::Coerce(header) => {
-                let total = self.define_total(header, None, span)?;
+                let total = self.define_total(header, &[], span)?;
                 let program = if header.params.len() > 1 {
                     let arrow = SExpr { kind: SExprKind::Symbol("->".to_string()), span };
                     let mut header = header.clone();
@@ -526,12 +611,13 @@ impl Definitions {
                 let Some((name, [_])) = test.call() else {
                     return Err(test.problem("expected `(test x)`").into());
                 };
-                let level = self.define_total(header, Some((test, *result)), span)?;
+                let level = self.define_total(header, &[(test.clone(), *result)], span)?;
                 self.narrows.push(Narrow { test: name.to_string(), result: *result, level });
             }
             ItemKind::Define(header) => {
                 self.define_program(header, span)?;
             }
+            ItemKind::Primitive { name, ty } if Params::has_sections(ty) => self.signature(name, ty, span)?,
             ItemKind::Primitive { name, ty } => {
                 let ty = self.ty(&scope, ty)?;
                 let context = self.kernel.assume(scope.context, Count::Many, ty)?;
@@ -547,7 +633,7 @@ impl Definitions {
                     self.bind_variable(&alternative, context, span)?;
                     alternatives.push(alternative);
                 }
-                self.bind(name, Name::Overload(Rc::new(Overload { alternatives, fold: *fold, chain: false, otherwise: otherwise.clone() })), span)?;
+                self.bind(name, Name::Overload(Arc::new(Overload { alternatives, fold: *fold, chain: false, any: None, otherwise: otherwise.clone() })), span)?;
             }
             ItemKind::Test { name, ty } => {
                 let ty = self.ty(&scope, ty)?;
@@ -560,19 +646,20 @@ impl Definitions {
                     _ => self.opaque_test(name, ty, span)?,
                 }
             }
+            ItemKind::TestOf(header) => self.test_of(header, span)?,
             ItemKind::Kernel { name, operation } => {
                 let operation = Self::operation(operation).ok_or_else(|| Problem { message: "the kernel has no such operation".to_string(), span })?;
                 let operation = self.add(Term::Prim(operation))?;
                 self.bind(name, Name::Constant(operation), span)?;
             }
-            ItemKind::Overload { name, alternatives, fold, chain, otherwise } => {
+            ItemKind::Overload { name, alternatives, any, fold, chain, otherwise } => {
                 for alternative in alternatives {
                     if !matches!(self.names.get(alternative), Some(Name::Variable(_) | Name::Constant(_))) {
                         return Err(self.problem("unbound", &[("name", alternative.clone())], span).into());
                     }
                 }
-                let overload = Overload { alternatives: alternatives.clone(), fold: *fold, chain: *chain, otherwise: otherwise.clone() };
-                self.bind(name, Name::Overload(Rc::new(overload)), span)?;
+                let overload = Overload { alternatives: alternatives.clone(), fold: *fold, chain: *chain, any: *any, otherwise: otherwise.clone() };
+                self.bind(name, Name::Overload(Arc::new(overload)), span)?;
             }
             ItemKind::RuntimeForm { data, forms, join } => {
                 self.runtime_form(data, forms, span)?;
@@ -581,11 +668,20 @@ impl Definitions {
                 }
             }
             ItemKind::Inline { name, params, body } => {
-                self.bind(name, Name::Inline(Rc::new(Inline { params: params.clone(), body: body.clone() })), span)?;
+                self.bind(name, Name::Inline(Arc::new(Inline { params: params.clone(), body: body.clone() })), span)?;
             }
-            ItemKind::CommonType(ty) => {
-                let ty = self.ty(&scope, ty)?;
-                self.common.push(ty);
+            ItemKind::CommonType { vars, ty } => {
+                let sort = self.sort()?;
+                let mut inside = scope;
+                for var in vars {
+                    inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
+                }
+                let ty = self.ty(&inside, ty)?;
+                if vars.is_empty() {
+                    self.common.push(ty);
+                } else {
+                    self.common_shapes.push((vars.len(), ty));
+                }
             }
             ItemKind::Special { name, form } => {
                 self.specials.insert(name.clone(), form.clone());
@@ -604,23 +700,55 @@ impl Definitions {
         Ok(())
     }
 
-    /// Adds a test whose answer types cannot compute, since the runtime sees values of several kernel types as the same. If it is true, the value has the type `ty`.
+    /// Adds a test for an `Any` whose answer types cannot compute, since the runtime sees values of several kernel types as the same.
     fn opaque_test(&mut self, name: &str, ty: TermId, span: Span) -> Elab<()> {
         let any = self.add(Term::Base(Base::Any))?;
-        let bool_type = self.add(Term::Base(Base::Bool))?;
-        let test = self.kernel.store.function_type(&[(Count::Many, any)], Mode::Total, bool_type)?;
-        let context = self.kernel.assume(self.scope.context, Count::Many, test)?;
-        let level = self.bind_variable(name, context, span)?;
-        let value = self.kernel.store.var(0)?;
-        let test = self.kernel.store.var(self.scope.depth - level)?;
-        let answer = self.kernel.store.call(test, &[value])?;
-        let statement = self.kernel.store.gives(answer, true)?;
-        // An `Any` does not say what the parts of the value are, so this is a program if there are any.
+        // An `Any` does not say what the parts of the value are, so using it as the type is a program if there are any.
         let mode = match self.kernel.store.get(ty) {
             Term::Base(_) => Mode::Total,
             _ => Mode::Prog,
         };
-        let narrow = self.kernel.store.function_type(&[(Count::Many, any), (Count::Erased, statement)], mode, ty)?;
+        let ty = self.kernel.store.shift(ty, 2)?;
+        self.assumed_test(name, &[], any, mode, ty, span)
+    }
+
+    /// Adds a test for a value of the type in the header. If it is true, the value has the other type.
+    fn test_of(&mut self, header: &Header, span: Span) -> Elab<()> {
+        let sort = self.sort()?;
+        let mut inside = self.scope.clone();
+        for var in &header.type_vars {
+            inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
+        }
+        let domain = self.ty(&inside, &header.params[0].1)?;
+        let result = self.ty(&inside, &header.result)?;
+        let result = self.kernel.store.shift(result, 2)?;
+        self.assumed_test(&header.name, &vec![(Count::Erased, sort); header.type_vars.len()], domain, Mode::Total, result, span)
+    }
+
+    /// Adds the test `name` and what a true answer says. `domain` is below the type variables, and `result` also below the value and the proof.
+    fn assumed_test(&mut self, name: &str, type_vars: &[(Count, TermId)], domain: TermId, mode: Mode, result: TermId, span: Span) -> Elab<()> {
+        let bool_type = self.add(Term::Base(Base::Bool))?;
+        let mut params = type_vars.to_vec();
+        params.push((Count::Many, domain));
+        let test = self.kernel.store.function_type(&params, Mode::Total, bool_type)?;
+        let context = self.kernel.assume(self.scope.context, Count::Many, test)?;
+        let level = self.bind_variable(name, context, span)?;
+        let below = type_vars.len() as u32;
+        let mut arguments = Vec::with_capacity(params.len());
+        for (index, (count, _)) in (0..).zip(&params) {
+            arguments.push((*count, self.kernel.store.var(below - index)?));
+        }
+        let arguments = self.argument_list(&arguments)?;
+        let function = self.kernel.store.var(self.scope.depth - level + below)?;
+        let answer = self.add(Term::App(Mode::Total, function, arguments))?;
+        let statement = self.kernel.store.gives(answer, true)?;
+        params.push((Count::Erased, statement));
+        // The types were made before the variable of the test.
+        for (index, (_, param)) in (0..).zip(&mut params).take(type_vars.len() + 1) {
+            *param = self.kernel.store.shift_from(*param, index, 1)?;
+        }
+        let result = self.kernel.store.shift_from(result, below + 2, 1)?;
+        let narrow = self.kernel.store.function_type(&params, mode, result)?;
         let context = self.kernel.assume(self.scope.context, Count::Many, narrow)?;
         let level = self.bind_variable(&format!("{name} gives"), context, span)?;
         self.narrows.push(Narrow { test: name.to_string(), result: true, level });
@@ -633,6 +761,7 @@ impl Definitions {
             ItemKind::Primitive { name, .. } => format!("primitive: {name}"),
             ItemKind::PrimitiveEach { name, .. } => format!("primitive-each: {name}"),
             ItemKind::Test { name, .. } => format!("test: {name}"),
+            ItemKind::TestOf(header) => format!("test: {}", header.name),
             ItemKind::Kernel { name, .. } => format!("kernel: {name}"),
             ItemKind::PrimitiveType { name, .. } => format!("primitive-type: {name}"),
             ItemKind::RuntimeForm { data, .. } => format!("runtime-form: {data}"),
@@ -743,7 +872,7 @@ impl Definitions {
         for variant in variants {
             names.push(VariantNames { name: variant.name.clone(), native: None, fields: variant.fields.iter().map(|(name, _)| name.clone()).collect(), mutable: vec![false; variant.fields.len()] });
         }
-        self.data.push(DataNames { name: name.to_string(), form: DataForm::Defined, params: type_vars.len(), variants: names, safe: false });
+        self.data.push(DataNames { name: name.to_string(), form: DataForm::Defined, owner: None, params: type_vars.len(), variants: names, safe: false });
         let sort = self.sort()?;
         let mut kind = self.add(Term::Ret(Mode::Total, sort))?;
         for _ in type_vars {
@@ -752,7 +881,7 @@ impl Definitions {
         let mut ctors = Vec::with_capacity(variants.len());
         for variant in variants {
             // A type in a declaration cannot mention definitions, so this scope has none.
-            let mut inside = Scope { locals: Vec::new(), facts: Vec::new(), context: Context::EMPTY, depth: 0 };
+            let mut inside = Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), context: Context::EMPTY, depth: 0 };
             for var in type_vars {
                 inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
             }
@@ -778,18 +907,64 @@ impl Definitions {
             }
             ctors.push(Ctor { ty, cells: vec![false; type_vars.len() + variant.fields.len()] });
         }
-        self.declare_data(kind, ctors, type_vars.len())?;
+        self.declare_data(kind, ctors, &vec![false; type_vars.len()], true)?;
         for (index, variant) in variants.iter().enumerate() {
             self.bind(&variant.name, Name::Constructor { data: number, ctor: index as u32 }, span)?;
         }
         Ok(())
     }
 
-    /// Declares a data type with the most useful flags that the kernel accepts.
-    fn declare_data(&mut self, kind: TermId, ctors: Vec<Ctor>, params: usize) -> Elab<()> {
+    /// Declares a type like `Vector` as a data type with one field for each parameter. With a field that can change, a `(Vector Int)` is no `(Vector Number)`, and only a
+    /// `(Vector Any)` can go to untyped code.
+    fn declare_opaque(&mut self, name: &str, params: &[(String, bool)], view: bool, span: Span) -> Elab<()> {
+        let number = self.kernel.next_data();
+        self.bind_type(name, TypeName::Data(number), span)?;
+        let mutable: Vec<bool> = params.iter().map(|(_, mutable)| *mutable).collect();
+        let variant = VariantNames { name: name.to_string(), native: None, fields: params.iter().map(|(name, _)| name.clone()).collect(), mutable: mutable.clone() };
+        self.data.push(DataNames { name: name.to_string(), form: DataForm::Opaque, owner: None, params: params.len(), variants: vec![variant], safe: false });
+        let sort = self.sort()?;
+        let count = params.len() as u32;
+        let mut kind = self.add(Term::Ret(Mode::Total, sort))?;
+        // Below all parameters and fields, each parameter is `2 * count - 1 - level` variables away.
+        let mut arguments = Vec::with_capacity(params.len());
+        for level in 0..count {
+            arguments.push((Count::Erased, self.kernel.store.var(2 * count - 1 - level)?));
+        }
+        let arguments = self.argument_list(&arguments)?;
+        let data = self.add(Term::Data(number))?;
+        let made = self.add(Term::App(Mode::Total, data, arguments))?;
+        let mode = if mutable.contains(&true) {
+            Mode::Prog
+        } else {
+            Mode::Total
+        };
+        let mut ty = self.add(Term::Ret(mode, made))?;
+        // The parameter of each field is as far away from it as there are parameters.
+        let part = self.kernel.store.var(count.saturating_sub(1))?;
+        for _ in params {
+            ty = self.add(Term::Pi(Count::Many, part, ty))?;
+        }
+        for _ in params {
+            ty = self.add(Term::Pi(Count::Erased, sort, ty))?;
+            kind = self.add(Term::Pi(Count::Erased, sort, kind))?;
+        }
+        let mut cells = vec![false; params.len()];
+        cells.extend(&mutable);
+        self.declare_data(kind, vec![Ctor { ty, cells }], &mutable, !view)
+    }
+
+    /// Declares a data type with the most useful flags that the kernel accepts. `exact` has the parameters that a field which can change uses, and without `open` the values
+    /// stay out of untyped code.
+    fn declare_data(&mut self, kind: TermId, ctors: Vec<Ctor>, exact: &[bool], open: bool) -> Elab<()> {
+        let params = exact.len();
         let mut refusal = None;
         for (positive, covariant, safe) in [(true, true, true), (true, true, false), (true, false, true), (true, false, false), (false, false, true), (false, false, false)] {
-            let data = Data { ty: kind, ctors: ctors.clone(), positive: vec![positive; params], safe, exact: Vec::new(), covariant: vec![covariant; params] };
+            if safe && !open {
+                continue;
+            }
+            // Each other parameter can get wider on its own.
+            let covariant = exact.iter().map(|exact| covariant && !exact).collect();
+            let data = Data { ty: kind, ctors: ctors.clone(), positive: vec![positive; params], safe, exact: exact.to_vec(), covariant };
             match self.kernel.declare(vec![data]) {
                 Ok(number) => {
                     self.data[number as usize].safe = safe;
@@ -831,7 +1006,7 @@ impl Definitions {
     }
 
     /// Returns the type of a definition. `test` is what a `narrow:` knows.
-    fn header_type(&mut self, header: &Header, mode: Mode, test: Option<(&SExpr, bool)>) -> Elab<TermId> {
+    fn header_type(&mut self, header: &Header, mode: Mode, tests: &[(SExpr, bool)]) -> Elab<TermId> {
         let sort = self.sort()?;
         let mut inside = self.scope.clone();
         let mut domains = Vec::new();
@@ -844,11 +1019,11 @@ impl Definitions {
             domains.push((Count::Many, ty));
             inside = self.extend(&inside, name, Entry::plain(Count::Many, ty))?;
         }
-        if let Some((test, result)) = test {
+        for (test, result) in tests {
             let bool_type = self.add(Term::Base(Base::Bool))?;
             let value = self.check(&inside, Code::Form(test), bool_type)?;
             let value = self.finished(value.term, inside.depth, test.span)?;
-            let statement = self.kernel.store.gives(value, result)?;
+            let statement = self.kernel.store.gives(value, *result)?;
             domains.push((Count::Erased, statement));
             inside = self.extend(&inside, "", Entry::plain(Count::Erased, statement))?;
         }
@@ -862,13 +1037,13 @@ impl Definitions {
     }
 
     fn header_names(header: &Header) -> Vec<String> {
-        header.type_vars.iter().chain(header.params.iter().map(|(name, _)| name)).chain(&header.proof).cloned().collect()
+        header.type_vars.iter().chain(header.params.iter().map(|(name, _)| name)).chain(&header.proofs).cloned().collect()
     }
 
-    /// Adds a definition whose value types can know, and returns its level.
-    fn define_total(&mut self, header: &Header, test: Option<(&SExpr, bool)>, span: Span) -> Elab<u32> {
+    /// Adds a definition whose value types can know, and returns its level. It gets a proof for each of `tests`, which says how the test turned out.
+    fn define_total(&mut self, header: &Header, tests: &[(SExpr, bool)], span: Span) -> Elab<u32> {
         let scope = self.scope.clone();
-        let ty = self.header_type(header, Mode::Total, test)?;
+        let ty = self.header_type(header, Mode::Total, tests)?;
         let function = self.function(&scope, &Self::header_names(header), Code::Form(&header.body), ty, true)?;
         let term = self.finished(function, scope.depth, span)?;
         let value = self.add(Term::The(ty, term))?;
@@ -888,7 +1063,7 @@ impl Definitions {
     /// Adds a definition that may run forever, and that types know nothing about.
     fn define_program(&mut self, header: &Header, span: Span) -> Elab<u32> {
         let scope = self.scope.clone();
-        let ty = self.header_type(header, Mode::Prog, None)?;
+        let ty = self.header_type(header, Mode::Prog, &[])?;
         // The definition is a `letrec` of itself.
         let inside = self.extend(&scope, &header.name, Entry::late(ty))?;
         let inner_type = self.kernel.store.shift(ty, 1)?;

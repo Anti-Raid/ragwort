@@ -58,7 +58,7 @@ impl Definitions {
         let flags = vec![true; names.len()];
         self.kernel.declare(vec![Data { ty: kind, ctors: vec![ctor], positive: flags.clone(), safe: false, exact: Vec::new(), covariant: flags }])?;
         let variant = VariantNames { name: String::new(), native: None, fields: names.clone(), mutable: vec![false; names.len()] };
-        self.data.push(DataNames { name: "Record".to_string(), form: DataForm::Record, params: names.len(), variants: vec![variant], safe: false });
+        self.data.push(DataNames { name: "Record".to_string(), form: DataForm::Record, owner: None, params: names.len(), variants: vec![variant], safe: false });
         self.records.insert(names, data);
         Ok(data)
     }
@@ -98,7 +98,7 @@ impl Definitions {
         let exposed = self.exposed(scope, wanted)?;
         let Some(record) = self.is_record(exposed) else { return Ok(None) };
         let source = self.exposed(scope, value.ty)?;
-        let Some(data) = self.data_of(source).filter(|data| self.data[*data as usize].form != DataForm::Defined) else { return Ok(None) };
+        let Some(data) = self.data_of(source).filter(|data| self.data[*data as usize].form.is_table()) else { return Ok(None) };
         let names = self.data[record as usize].variants[0].fields.clone();
         if self.hidden_by(data, &names).is_some() {
             return Ok(None);
@@ -132,7 +132,7 @@ impl Definitions {
     /// Says why a struct is no such record, if it is because of one field.
     pub(super) fn record_hint(&self, found: TermId, wanted: TermId, span: Span) -> Option<String> {
         let record = self.is_record(wanted)?;
-        let data = self.data_of(found).filter(|data| self.data[*data as usize].form != DataForm::Defined)?;
+        let data = self.data_of(found).filter(|data| self.data[*data as usize].form.is_table())?;
         let (name, exists) = self.hidden_by(data, &self.data[record as usize].variants[0].fields)?;
         let values = [("name", name), ("type", self.data[data as usize].name.clone())];
         let key = if exists {

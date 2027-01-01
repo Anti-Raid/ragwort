@@ -179,6 +179,7 @@ impl Writer<'_> {
                 self.put(format_args!(")"));
             }
             Datum::TableType(id) => self.put(format_args!("#<table-type:{}>", self.0.table_type(*id))),
+            Datum::Table(_) => self.put(format_args!("#<table>")),
             Datum::Other(kind) => self.put(format_args!("#<{}>", kind.name())),
         }
     }
@@ -412,6 +413,35 @@ fn shared_and_cyclic_constants() {
     }
     let twice = "(define v (vector 1 2)) (module (list v (list v v) (vector v) v))";
     assert!(expander.read_value(&format!("{quoted} {twice}")).is_ok());
+}
+
+/// The table of a variant without fields is a constant, which says its type.
+#[test]
+fn the_table_of_a_variant_has_its_type() {
+    let mut expander = Expander::new();
+    let source = "(require scheme) (enum shape (circle r) empty none) (define a shape:empty) (define b (list shape:none shape:empty-type))";
+    let (mut host, data) = expander.expand(source);
+    let module = Module::read(&mut host, &data, &[]).expect("a module");
+    let (mut tables, mut types) = (Vec::new(), Vec::new());
+    for form in &module.forms {
+        let Form::Define(_, value) = form else { continue };
+        let mut todo = vec![*value];
+        while let Some(id) = todo.pop() {
+            let expression = module.expression(id);
+            if let Expression::Quote(datum) = expression {
+                match module.datum(*datum) {
+                    Datum::Table(ty) => tables.push(*ty),
+                    Datum::TableType(ty) => types.push(*ty),
+                    _ => {}
+                }
+            }
+            todo.extend(expression.parts());
+        }
+    }
+    let mut names: Vec<&str> = tables.iter().map(|ty| module.table_type(*ty)).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["shape:empty", "shape:none"]);
+    assert!(types.iter().all(|ty| tables.contains(ty)) && types.len() == 1, "{types:?} {tables:?}");
 }
 
 /// The names in a property say what they refer to.

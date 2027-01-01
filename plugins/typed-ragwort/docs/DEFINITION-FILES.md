@@ -1,6 +1,6 @@
 # Definition files
 
-Plan and format, agreed on in parts on 2027-01-01. **Steps 1 to 6 of section 8 are done.** The files are in `definitions/`, and `checker/src/elab` reads them and checks modules with them. `ragwort-optimizer` does not use them yet. The rules of the kernel are in [EXP-LAMBDA-KERNEL.md](EXP-LAMBDA-KERNEL.md), and the language is in [SPEC.md](SPEC.md).
+Plan and format, agreed on in parts on 2027-01-01. **Steps 1 to 7 of section 8 are done, and the enums, vectors, boxes and tables of step 9.** The files are in `definitions/`, and `checker/src/elab` reads them and checks modules with them, also for `ragwort-optimizer`. The rules of the kernel are in [EXP-LAMBDA-KERNEL.md](EXP-LAMBDA-KERNEL.md), and the language is in [SPEC.md](SPEC.md).
 
 ## 1. What they are for
 
@@ -15,7 +15,7 @@ The reason is how much one new type costs without them. Lists needed no change i
 | Kernel (Rust, as it is) | Checks that program | Yes. Its rules are proven in Lean |
 | `same_program` | Checks that the kernel program is still the one in the source | Yes |
 
-The old elaborator (`checker/src/elaborate`) and the old checker (`check.rs`) stay for comparison until the new one can do what they can. Nothing is deleted without asking the user.
+`ragwort-optimizer` uses the new elaborator. The old checker (`check.rs`, with `old_front.rs`) still judges modules with parts that the new one does not support, which are then reported as not confirmed. The old elaborator (`checker/src/elaborate`) is only there for comparison. Nothing is deleted without asking the user.
 
 ## 2. An example
 
@@ -69,6 +69,7 @@ An item sees only the items before it, except for the types of one group that me
 | Form | Meaning |
 |---|---|
 | `(enum: (D a ...) C (C [field T] ...) ...)`, `(struct: ...)`, `(define-type ...)` | Types, as in a program |
+| `(opaque: (D [a #:mutable] b ...) #:view)` | A type such as `Vector`, whose values only trusted procedures make and use. With `#:mutable`, they can write parts of the type `a`: then `a` has to match exactly, and only with `Any` can a value go to untyped code. Any other parameter can get wider. With `#:view`, no value ever becomes an `Any` |
 | `(total: header -> T body)` | A definition that always ends. Types can compute with it. If the body is `(if x #t #f)` or `(if x #f #t)` with the only parameter, as for `not`, a test as its argument still narrows |
 | `(define: header -> T body)` | Gives a library procedure its type, by a definition with the same behavior. The runtime keeps its own version |
 | `(narrow: (test x) result header -> T body)` | In the branch where the test gave `result`, `x` is the value of this definition. The last parameter is the proof of that. `(down x)` as the body is `x` as a narrower type that the kernel knows from the test itself |
@@ -78,9 +79,10 @@ An item sees only the items before it, except for the types of one group that me
 
 | Form | What has to be true |
 |---|---|
-| `(primitive: name T)` | The operation of the runtime gives a value of its type, raises an error or never returns. If its result is `Any`, the value hides nothing that untyped code could break |
+| `(subtype: (name [a ...] [x From]) T)` | A value of the type `From` is one of the type `T` as it is, and every procedure for a `T` works with it. This is a conversion that does nothing when the program runs |
+| `(primitive: name T)` | The operation of the runtime gives a value of its type, raises an error or never returns. `T` can have `#:opt` and `#:rest` parameters, and with `#:rest k v` the rest arguments take turns. If its result is `Any`, the value hides nothing that untyped code could break |
 | `(primitive-each: name [T A B ...] type #:else "text")` | The same, for each of the types `A B ...` in place of `T` |
-| `(test: name T)` | The test takes any value, and is true only for values of the type `T`. For `Null` and types with parts, types do not know the answer: the runtime sees the same value in several kernel types |
+| `(test: name T)`, `(test: (name [a ...] [x From]) T)` | The test takes any value, or one of the type `From`, and is true only for values of the type `T`. For `Null` and types with parts, types do not know the answer: the runtime sees the same value in several kernel types |
 | `(runtime-form: D [C value] ... #:join name)` | These native values are the constructors. Quoted data and rest arguments use this. `#:join` names the procedure that joins two of them, for long constants |
 | `(kernel: name operation ...)`, `(primitive-type: Name kernel-name #:literal kind)` | The name stands for this operation or type of the kernel |
 
@@ -90,9 +92,9 @@ Two more things are trusted: a library procedure behaves as the type of its `def
 
 | Form | Meaning |
 |---|---|
-| `(overload: name alternative ... #:fold #:chain #:else "text")` | The alternatives are types of the one procedure `name`. The first one that fits the arguments and the expected type is taken. With `#:fold`, more arguments are taken two at a time, from the left. With `#:chain`, neighbors are compared, as in `(< a b c)` |
+| `(overload: name alternative ... #:any name ... #:fold #:chain #:else "text")` | The alternatives are types of the one procedure `name`. Those after `#:any` are only for a first argument that is an `Any`, and the others only for any other one. The first one that fits the arguments and the expected type is taken. With `#:fold`, more arguments are taken two at a time, from the left. With `#:chain`, neighbors are compared, as in `(< a b c)` |
 | `(inline: (name x ...) body)` | A call is this expression, which is checked with the types of the call, as `(cadr x)` is `(car (cdr x))` |
-| `(common-type: T)` | A type to try where two types have to become one, such as `Number` for an `Int` and a `Float` |
+| `(common-type: T)`, `(common-type: [a ...] T)` | A type to try where two types have to become one, such as `Number` for an `Int` and a `Float`. With type variables, each of the values suggests what they are: a `(Table Symbol Int)` and a `(FrozenTable Symbol Int)` become a `(ReadTable Symbol Int)` |
 | `(special: name form)` | The language itself handles calls of this procedure: `field`, `set-field`, or `unsupported` |
 | `(hint: (S a ...) (T b ...) "text")` | A help for a mismatch between these types |
 | `(refuse: name "text")` | This name cannot be used in typed code |
@@ -105,7 +107,7 @@ generic type makes it. The kernel has a rule for that, `subNested` in Lean.
 The name is not `Optional`, since nothing is wrapped: an enum `(Option a)` could be added as a definition. Two things are open for `T?`:
 
 - The test for a struct `Point` is called `Point?` too, so a reader that turns each `T?` into `(Nullable T)` would break `(Point? x)`. It has to know where a type stands, which a context-free reader does not.
-- The old checker, `scheme/typed` and the test programs use `T?`. They need the long form, or `T?` has to be back, before `ragwort-optimizer` uses the new elaborator.
+- The macros of `scheme/typed` still write `T?` as `(? T)`. The checker refuses that and names the long form. All programs here use the long form (user, 2027-01-01: "rename them to Nullable T").
 
 ## 4. Errors
 
@@ -154,6 +156,41 @@ pair as a list. Those rely on `same_program` and on tests.
 
 Limits: a procedure that returns its record has forgotten the other fields. Reading a field looks it up by name. `table-length` and `table-keys` see the hidden fields. Frozen plain tables as records, and a test that turns a record back into a struct, are not worked out.
 
+### Vectors, boxes and tables
+
+They are three `opaque:` types in `definitions/`. For the kernel, each is a data type with a field for each parameter. No program makes or reads that field: it only gives the type its behavior.
+
+| | Who can write | Wider parts | Goes to untyped code |
+|---|---|---|---|
+| `(Table K V)`, `(Vector T)`, `(Box T)` | everyone who has it | no | only with `Any` in place of each parameter |
+| `(FrozenTable K V)`, `(FrozenVector T)` | nobody | yes | if its parts can |
+| `(ReadTable K V)`, `(ReadVector T)`, `(ReadBox T)` | others, through another type | yes | never |
+
+The first two kinds are subtypes of the third, so a procedure that only reads takes both. `table-freeze!` gives a `FrozenTable`: it is the same table, and code that still has it as a `Table` gets an error when it writes.
+
+Two things would be unsound:
+
+- A `ReadTable` as an `Any`. It can be a `(Table Symbol Int)` that is still in use, and untyped code could write a string to it. That is why these types have `#:view`.
+- A `Record` or a `struct:` as a `ReadTable`. A record can have a field that its type does not show, so looking up a key could give a value of another type.
+
+`same_program` takes a read of a field in the source literally. Only the kernel knows that a value is a struct, and a strict table without the key raises an error.
+
+### Enums
+
+`checker/src/elab/enums.rs` needs nothing new from the kernel. For `(enum: Shape (Circle [r Int]) Empty)`:
+
+- Each variant, such as `Shape:Circle`, is a struct. `Shape` is a data type with one constructor for each variant, whose only part is the variant. At run time that constructor does not exist.
+- The conversion to `Shape`, the tests and what they say about a variable are forms of a definition file, which `define_enum` writes for each enum. The kernel checks them as it does for a library. Only the tests on an `Any` are trusted.
+- A failed test rules out its variant. If one variant is left, the value is that one, by a definition that gets a proof from each failed test. This goes up to 64 variants, since the checks grow fast with their number.
+- The definitions for the test of a variant are only made if the module uses the test. Each has a case for every variant, and most modules test few.
+- With `#:symbols`, a constructor has no parts and stands for its symbol. A quoted symbol becomes one where the enum is expected.
+
+`same_program` compares a `match` variant by variant: for each one, it follows the tests of the source that this variant passes.
+
+The jump table of a large `match` arrives at the checker as a `match` whose patterns are tests (`Pattern::Test`). A module with 400 variants and a `match` on all of them takes about 0.15 s in a release build, and an empty one 0.07 s.
+
+The translator of `ragwort-optimizer` reads a procedure without parameters that is called in one place at that call. `match` makes one for each arm before it tests anything, so its body could not use what the test says.
+
 ### What `same_program` trusts
 
 It uses nothing that the elaborator found out, and refuses every difference that it does not know. It trusts:
@@ -172,9 +209,9 @@ It uses nothing that the elaborator found out, and refuses every difference that
 | 4 | Calls: generic ones of any rank, parameter types that depend on arguments, overloads, conversions | **Done:** `checker/tests/both.rs`, together with step 5 |
 | 5 | `if`, narrowing, loops, `struct:`, `Record` | **Done:** `checker/tests/both.rs` runs all test programs through both elaborators. No program gets a worse verdict, and `a_record_never_becomes_an_any` and `a_record_has_no_field_that_can_change` test the rules of section 7 |
 | 6 | `same_program` for the new elaborator | **Done:** `checker/src/elab/same_program.rs`. It writes both programs without types (`plain.rs`) and compares them. Its test makes about 16,000 wrong versions of 21 programs, and each is noticed |
-| 7 | All test programs through both, then `ragwort-optimizer` uses the new one | No program gets a worse verdict. `translate.rs` then has to keep `(and a b)` as `(let ((t a)) (if t b t))`, as `front.rs` does. `old_front.rs` and `Term::WasFalse` go with the old checkers |
+| 7 | All test programs through both, then `ragwort-optimizer` uses the new one | **Done:** no program gets a worse verdict, with the checker's own front and with the real expander (`optimizer/tests/check.rs`). The translator has a `Reader::Old` for the old checker, which goes with it |
 | 8 | Dependent types in programs: `total:`, and proofs from tests | Needs the number of a local variable in types, see below |
-| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible |
+| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes and tables:** `containers` and `enums` in `checker/tests/both.rs` and `enums_go_between_modules` in `optimizer/tests/check.rs` |
 
 One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the data of an expanded module names `n`, but does not say which variable of that name it is (`core_data.rs`, `docs/EXPANDED-MODULES.md`, `ragwort::host::expanded`).
 
@@ -188,6 +225,9 @@ One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the 
 - `'()` is a `Null`, which becomes a list where one is needed. `(cons 1 '())` without an expected type is a list.
 - A call is tried again with the expected type and the common types if its arguments alone give no fitting type. Retries and conversions of parts have a limit for each definition.
 - Loading all files and `builtins.rgt` takes 17 ms in a release build. One session needs this once.
+- *Open:* a constant such as `#(1 2)`. The data of an expanded module has its items, and the checker does not read them yet.
+- *Open:* a `(List (Vector Int))` is no `(List (ReadVector Int))`. A conversion works on the value itself, not inside of a list or another container, as for records.
+- *Open:* `#:symbols` works in the checker only. The `enum` of the runtime has no such form, so `enum:` of `scheme/typed` refuses it.
 - *Open:* a struct inside of a list, a procedure or a `Nullable` does not become a record.
 - *Open:* a field of a record with the name of a struct. The reader of expanded modules takes it for the struct.
 - *Open:* an unnamed type variable is shown as `_` in errors.

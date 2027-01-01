@@ -1,5 +1,7 @@
 //! Programs: each form of the language becomes a term of the kernel.
 
+use std::collections::HashSet;
+
 use ragwort_typekernel::{Base, Count, Entry, Level, Lit, Mode, Place, Term, TermId};
 
 use super::conditions::Next;
@@ -39,6 +41,8 @@ enum Start {
     Result(TermId),
     /// The first type variable.
     Variable(TermId),
+    /// All type variables, as for a table with keys and values of several types.
+    Every(TermId),
 }
 
 /// A branch of an `if` or an arm of a `match`.
@@ -58,6 +62,8 @@ struct Arm {
 pub(super) struct ArmSource<'a> {
     /// The variant, or nothing for an arm that takes all others.
     pub(super) name: Option<String>,
+    /// The variant by its number, for a pattern that reads no fields.
+    pub(super) tested: Option<u32>,
     /// The names of the fields, and their variables in a module.
     pub(super) fields: Vec<(String, Option<term::VarId>)>,
     pub(super) body: Code<'a>,
@@ -280,6 +286,7 @@ impl Definitions {
         {
             match (name, rest) {
                 ("quote", [datum]) if datum.items().is_some_and(<[SExpr]>::is_empty) => return self.null(),
+                ("quote", [datum]) if let Some(name) = datum.symbol() => return self.literal(scope, &term::Literal::Symbol(name.to_string()), span),
                 ("quote", _) => return Err(self.unsupported("this constant", span)),
                 ("lambda", [params, body]) => return self.lambda(scope, params, Code::Form(body), hint, span),
                 ("let", [bindings, body]) => return self.bindings(scope, bindings.list("the bindings")?, body, hint),
@@ -377,8 +384,19 @@ impl Definitions {
         }
         let before = self.holes.clone();
         let mut failure: Option<Failure> = None;
+        let mut alternatives = overload.alternatives.as_slice();
+        if let Some(any) = overload.any {
+            let (typed, untyped) = alternatives.split_at(any);
+            alternatives = typed;
+            if let Some(Argument::Ready(first, ..)) = arguments.first() {
+                let ty = self.exposed(scope, first.ty)?;
+                if self.is_any(ty) {
+                    alternatives = untyped;
+                }
+            }
+        }
         for wanted in [hint, None] {
-            for alternative in &overload.alternatives {
+            for alternative in alternatives {
                 let function = self.named(scope, alternative, span)?;
                 match self.apply(scope, name, function, arguments, wanted, span) {
                     Ok(value) => match wanted {
@@ -401,8 +419,7 @@ impl Definitions {
             }
         }
         if let Some(text) = &overload.otherwise {
-            let message = self.otherwise(scope, text, overload, arguments)?;
-            return Err(Problem { message, span }.into());
+            return Err(self.otherwise(scope, text, overload, arguments, span)?.into());
         }
         match failure {
             Some(failure) => Err(failure),
@@ -464,15 +481,17 @@ impl Definitions {
     }
 
     /// Fills in the `#:else` text of an overload: `{1}` is the type of the first argument, and `{bad}` that of the first one that fits no alternative.
-    fn otherwise(&mut self, scope: &Scope, text: &str, overload: &Overload, arguments: &[Argument<'_>]) -> Elab<String> {
+    fn otherwise(&mut self, scope: &Scope, text: &str, overload: &Overload, arguments: &[Argument<'_>], span: Span) -> Elab<Problem> {
         let mut values = Vec::new();
         let mut bad = None;
+        let mut place = span;
         for (index, argument) in arguments.iter().enumerate() {
-            let Argument::Ready(value, ..) = argument else { continue };
+            let Argument::Ready(value, own, _) = argument else { continue };
             let ty = self.resolve(value.ty, scope.depth)?;
             let shown = self.show(scope, ty);
             if bad.is_none() && !self.fits_somewhere(scope, overload, *value, index)? {
                 bad = Some(shown.clone());
+                place = *own;
             }
             values.push(((index + 1).to_string(), shown));
         }
@@ -481,7 +500,8 @@ impl Definitions {
             message = message.replace(&format!("{{{key}}}"), value);
         }
         let first = values.first().map(|(_, shown)| shown.clone());
-        Ok(message.replace("{bad}", &bad.or(first).unwrap_or_else(|| "nothing".to_string())))
+        let message = message.replace("{bad}", &bad.or(first).unwrap_or_else(|| "nothing".to_string()));
+        Ok(Problem { message, span: place })
     }
 
     fn fits_somewhere(&mut self, scope: &Scope, overload: &Overload, value: Typed, index: usize) -> Elab<bool> {
@@ -546,8 +566,24 @@ impl Definitions {
         let mut starts = Vec::new();
         starts.extend(self.below(hint, scope, 0)?.map(Start::Result));
         if arguments.iter().all(|argument| matches!(argument, Argument::Ready(..))) {
+            for index in 0..self.common_shapes.len() {
+                for argument in arguments {
+                    if let Argument::Ready(value, ..) = argument
+                        && let Some(ty) = self.shaped(scope, *value, index)?
+                        && !starts.iter().any(|start| matches!(start, Start::Variable(known) if *known == ty))
+                    {
+                        starts.push(Start::Variable(ty));
+                    }
+                }
+            }
             starts.extend(self.common.iter().map(|ty| Start::Variable(*ty)));
-            starts.push(Start::Variable(self.add(Term::Base(Base::Any))?));
+            let any = self.add(Term::Base(Base::Any))?;
+            starts.push(Start::Variable(any));
+            if let Term::Pi(_, _, rest) = self.kernel.store.get(ty)
+                && matches!(self.kernel.store.get(rest), Term::Pi(Count::Erased, ..))
+            {
+                starts.push(Start::Every(any));
+            }
         }
         for start in starts {
             if self.retries == 0 {
@@ -586,7 +622,7 @@ impl Definitions {
         let mut mode = function.mode;
         let mut next = 0;
         let mut variable = None;
-        if let Some(Start::Variable(ty)) = start {
+        if let Some(Start::Variable(ty) | Start::Every(ty)) = start {
             variable = Some(ty);
         }
         let result_hint = match start {
@@ -607,8 +643,11 @@ impl Definitions {
                     let hole = self.hole(scope)?;
                     if !self.is_sort(scope, domain)? {
                         proofs.push((list.len(), domain));
-                    } else if let Some(ty) = variable.take() {
+                    } else if let Some(ty) = variable {
                         self.unify(scope.context, scope.depth, hole, ty)?;
+                        if !matches!(start, Some(Start::Every(_))) {
+                            variable = None;
+                        }
                     }
                     list.push((Count::Erased, hole));
                     ty = self.kernel.store.inst(rest, hole)?;
@@ -879,6 +918,52 @@ impl Definitions {
 
     // Branches
 
+    /// Returns the types to try if no branch has one that fits all of them.
+    fn common_types(&mut self, scope: &Scope, branches: &[Branch]) -> Elab<Vec<TermId>> {
+        let (mut types, mut known) = (Vec::new(), HashSet::new());
+        for index in 0..self.common_shapes.len() {
+            for branch in branches {
+                if let Some(ty) = self.shaped(&branch.scope, branch.value, index)?
+                    && let Some(ty) = self.lowered(ty, branch.scope.depth - scope.depth)?
+                    && known.insert(ty)
+                {
+                    types.push(ty);
+                }
+            }
+        }
+        types.extend(self.common.iter().copied());
+        types.push(self.add(Term::Base(Base::Any))?);
+        Ok(types)
+    }
+
+    /// Returns a type without the `count` innermost variables, or nothing if it mentions one.
+    fn lowered(&mut self, ty: TermId, count: u32) -> Elab<Option<TermId>> {
+        let mut ty = ty;
+        for _ in 0..count {
+            match self.kernel.store.lower(ty)? {
+                Some(lowered) => ty = lowered,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ty))
+    }
+
+    /// Returns the common type with type variables at `index` as the one that this value can have, such as `(ReadTable Symbol Int)` for a `(Table Symbol Int)`.
+    fn shaped(&mut self, scope: &Scope, value: Typed, index: usize) -> Elab<Option<TermId>> {
+        let before = self.holes.clone();
+        let (count, mut ty) = self.common_shapes[index];
+        for _ in 0..count {
+            let hole = self.hole(scope)?;
+            ty = self.kernel.store.inst(ty, hole)?;
+        }
+        let mut found = None;
+        if self.try_convert(scope, value, ty)?.is_some() {
+            found = Some(self.resolve(ty, scope.depth)?).filter(|ty| !self.is_open(*ty));
+        }
+        self.holes = before;
+        Ok(found)
+    }
+
     /// Gives all branches one type, and returns it. `hint` is the expected type below the variables of a branch, which are `own` many if all have the same number.
     pub(super) fn joined(&mut self, scope: &Scope, branches: &mut [Branch], own: u32, hint: Option<TermId>) -> Elab<TermId> {
         let mut candidates = Vec::new();
@@ -890,17 +975,20 @@ impl Definitions {
             candidates.push(lowered);
         }
         for branch in branches.iter() {
-            let mut ty = Some(self.resolve(branch.value.ty, branch.scope.depth)?);
-            for _ in scope.depth..branch.scope.depth {
-                if let Some(term) = ty {
-                    ty = self.kernel.store.lower(term)?;
-                }
-            }
-            candidates.extend(ty);
+            let ty = self.resolve(branch.value.ty, branch.scope.depth)?;
+            candidates.extend(self.lowered(ty, branch.scope.depth - scope.depth)?);
         }
-        candidates.extend(self.common.iter().copied());
-        candidates.push(self.add(Term::Base(Base::Any))?);
-        for candidate in candidates {
+        // A type that was tried once does not fit the second time. Most branches have the same one.
+        let mut tried = HashSet::new();
+        candidates.retain(|ty| tried.insert(*ty));
+        if candidates.is_empty() {
+            // Each type mentions a variable of its branch.
+            candidates = self.common_types(scope, branches)?;
+        }
+        let own_types = tried.len();
+        let mut next = 0;
+        while let Some(candidate) = candidates.get(next).copied() {
+            next += 1;
             let before = self.holes.clone();
             let mut converted = Vec::with_capacity(branches.len());
             for branch in branches.iter() {
@@ -925,6 +1013,9 @@ impl Definitions {
                     let wanted = self.kernel.store.shift(hint, branch.scope.depth - scope.depth - own)?;
                     self.convert(&branch.scope, branch.value, wanted, branch.span)?;
                 }
+            }
+            if next == own_types {
+                candidates.extend(self.common_types(scope, branches)?);
             }
         }
         // The first two types are the ones to show.
@@ -955,13 +1046,18 @@ impl Definitions {
             } else {
                 Some(name.to_string())
             };
-            arms.push(ArmSource { name, fields, body: Code::Form(body), span: pattern.span });
+            arms.push(ArmSource { name, tested: None, fields, body: Code::Form(body), span: pattern.span });
         }
         Ok(arms)
     }
 
     pub(super) fn matching(&mut self, scope: &Scope, value: Code<'_>, sources: &[ArmSource<'_>], hint: Option<TermId>, span: Span) -> Elab<Typed> {
         let typed = self.infer(scope, value, None)?;
+        let typed = if sources.iter().any(|source| source.tested.is_some()) {
+            self.as_enum(scope, typed)?
+        } else {
+            typed
+        };
         let term = self.resolve(typed.term, scope.depth)?;
         let ty = self.exposed(scope, typed.ty)?;
         if matches!(self.kernel.store.get(ty), Term::Base(Base::Any)) {
@@ -972,10 +1068,13 @@ impl Definitions {
             return self.wrapped(&inside, vec![(value, false)], body);
         }
         // A `match` on a record would see a value of another type when the program runs.
-        let data = self.data_of(ty).filter(|data| self.data[*data as usize].form != DataForm::Record);
+        let data = self.data_of(ty).filter(|data| !matches!(self.data[*data as usize].form, DataForm::Record | DataForm::Opaque));
         let (Some(data), Term::App(_, _, params)) = (data, self.kernel.store.get(ty)) else {
             return Err(self.problem("not-matched", &[("got", self.show(scope, ty))], value.span()).into());
         };
+        if matches!(self.data[data as usize].form, DataForm::Enum | DataForm::Symbols) && matches!(value, Code::Term(..)) {
+            return self.match_enum(scope, data, Typed { term, ty, mode: typed.mode }, sources, hint, span);
+        }
         self.check_patterns(data, sources)?;
         let count = self.data[data as usize].variants.len();
         let has_cells = self.data[data as usize].variants.iter().any(|variant| variant.mutable.contains(&true));
@@ -996,13 +1095,20 @@ impl Definitions {
             branches.push(arm.branch);
             domains.push(arm.domains);
         }
-        let hint = self.below(hint, scope, 0)?;
-        let result = self.joined(scope, &mut branches, 0, hint)?;
         let start = if has_cells {
             Mode::Prog
         } else {
             typed.mode
         };
+        self.finished_match(scope, data, term, start, branches, domains, hint)
+    }
+
+    /// Returns the `match` with these branches, one for each constructor. `start` is the mode of the value, and `domains` has the parameters of the arms.
+    #[expect(clippy::too_many_arguments, reason = "these are the parts of a `match`")]
+    pub(super) fn finished_match(&mut self, scope: &Scope, data: u32, term: TermId, start: Mode, branches: Vec<Branch>, domains: Vec<Vec<(Count, TermId)>>, hint: Option<TermId>) -> Elab<Typed> {
+        let mut branches = branches;
+        let hint = self.below(hint, scope, 0)?;
+        let result = self.joined(scope, &mut branches, 0, hint)?;
         let mode = branches.iter().fold(start, |mode, branch| mode.join(branch.value.mode));
         let ending = branches.iter().fold(Mode::Total, |mode, branch| mode.join(branch.value.mode));
         let mut cases = self.kernel.store.done();
@@ -1023,31 +1129,25 @@ impl Definitions {
             return Err(self.problem("missing-arm", &[("name", "_".to_string())], span).into());
         };
         let Some(name) = &source.name else { return self.infer(scope, source.body, hint) };
-        let Some(data) = self.data.iter().rposition(|data| data.form == DataForm::Struct && data.name == *name) else {
+        let Some(data) = source.tested.or_else(|| self.pattern_data(name)) else {
             return Err(self.unsupported("this pattern for an `Any`", source.span));
         };
-        let data = data as u32;
-        self.check_patterns(data, std::slice::from_ref(source))?;
+        if source.tested.is_none() {
+            self.check_patterns(data, std::slice::from_ref(source))?;
+        }
         let value = self.variable(scope, level)?;
-        let test = self.add(Term::IsData(data))?;
-        let test = self.kernel.store.call(test, &[value.term])?;
+        let test = self.test_of_data(scope, data, value, source.span)?.term;
         let (yes, no) = (self.kernel.store.gives(test, true)?, self.kernel.store.gives(test, false)?);
         let hint = self.below(hint, scope, 1)?;
-        let then = self.extend(scope, "", Entry::plain(Count::Erased, yes))?;
-        let function = self.add(Term::Data(data))?;
-        let done = self.kernel.store.done();
-        let ty = self.add(Term::App(Mode::Total, function, done))?;
-        let (value, proof) = (self.variable(&then, level)?, self.kernel.store.var(0)?);
-        let whole = Typed { term: self.add(Term::Down(ty, value.term, proof))?, ty, mode: Mode::Prog };
-        let mut inside = then.clone();
-        let mut fields = Vec::with_capacity(source.fields.len());
-        for (index, (name, var)) in (0..).zip(&source.fields) {
-            let field = self.data[data as usize].variants[0].fields[index as usize].clone();
-            let field = self.field(&then, whole, &field, source.span)?;
-            let field = Typed { term: self.kernel.store.shift(field.term, index)?, ty: self.kernel.store.shift(field.ty, index)?, mode: field.mode };
-            inside = self.extend_as(&inside, name, *var, Self::entry(field))?;
-            fields.push((field, false));
-        }
+        let mut then = self.extend(scope, "", Entry::plain(Count::Erased, yes))?;
+        let fact = self.fact(&then, test, true)?;
+        then.facts.extend(fact);
+        let whole = self.read(&then, level)?;
+        let (inside, fields) = if source.tested.is_none() {
+            self.pattern_fields(&then, whole, source, data)?
+        } else {
+            (then.clone(), Vec::new())
+        };
         let below = self.below(hint, &then, fields.len() as u32)?;
         let body = self.infer(&inside, source.body, below)?;
         let first = Branch { scope: then, value: self.wrapped(&inside, fields, body)?, span: source.body.span() };
@@ -1060,7 +1160,7 @@ impl Definitions {
         Ok(Typed { term: self.add(Term::The(result, term))?, ty: result, mode })
     }
 
-    fn check_patterns(&self, data: u32, sources: &[ArmSource<'_>]) -> Elab<()> {
+    pub(super) fn check_patterns(&self, data: u32, sources: &[ArmSource<'_>]) -> Elab<()> {
         let names = &self.data[data as usize];
         for source in sources {
             let Some(name) = &source.name else { continue };

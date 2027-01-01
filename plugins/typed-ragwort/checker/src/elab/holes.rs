@@ -223,6 +223,10 @@ impl Definitions {
             rest = next;
         }
         let Term::Ret(_, target) = self.kernel.store.get(rest) else { return Ok(None) };
+        if parts.is_empty() {
+            // The type of the value comes first: a `(Table Symbol Int)` is a `(ReadTable Symbol Int)`, and that is a `(ReadTable Symbol Number)`.
+            self.unify(scope.context, scope.depth, source, value.ty)?;
+        }
         self.unify(scope.context, scope.depth, target, wanted)?;
         let Some(argument) = self.widen(scope, value, source)? else { return Ok(None) };
         arguments.push((Count::Many, argument.term));
@@ -242,8 +246,10 @@ impl Definitions {
             arguments.push((Count::Many, self.add(Term::Lam(count, domain, body))?));
         }
         let arguments = self.argument_list(&arguments)?;
+        // A call with a program as its argument is one itself.
+        let mode = mode.join(argument.mode);
         let term = self.add(Term::App(mode, function.term, arguments))?;
-        self.widen(scope, Typed { term, ty: target, mode: mode.join(argument.mode) }, wanted)
+        self.widen(scope, Typed { term, ty: target, mode }, wanted)
     }
 
     /// Converts a part of a value, which is the innermost variable of the result. `ty` is the type of the procedure that does this.

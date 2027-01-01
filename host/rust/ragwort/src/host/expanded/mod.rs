@@ -87,6 +87,8 @@ pub enum Datum {
     Vector(Vec<DatumId>),
     /// A type of tables. Two types can have the same name, so it has a number: see [`Module::table_type`].
     TableType(TableTypeId),
+    /// A table without fields that has this type, such as the one table of a variant without fields.
+    Table(TableTypeId),
     /// A value that has no written form, such as a procedure, or one that this does not read, such as a bytevector.
     Other(Kind),
 }

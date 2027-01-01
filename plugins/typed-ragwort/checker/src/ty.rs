@@ -998,14 +998,9 @@ impl Text<'_> {
                 self.out.push(')');
             }
             TyKind::Nullable(inner) => {
-                let start = self.out.len();
+                self.out.push_str("(Nullable ");
                 self.write(*inner);
-                if self.out[start..].starts_with('(') {
-                    self.out.insert_str(start, "(Nullable ");
-                    self.out.push(')');
-                } else {
-                    self.out.push('?');
-                }
+                self.out.push(')');
             }
         }
     }

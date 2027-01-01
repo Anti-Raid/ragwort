@@ -3,6 +3,7 @@
 ;   (struct: Point ([x Int] [y Int #:mutable]))
 ;   (define: (scale [p Point] [by Int]) -> Int
 ;     (let (([z Int] (* p.x by))) (the Int z)))
+;   (enum: Shape (Circle [r Float]) (Rect [w Float] [h Float]) Empty)
 ;
 ; Each form expands to the same code without types, with the types in properties (`#^(type T)`). Nothing here checks a type: the type checker is a
 ; program of its own, and the runtime must not rely on a type. `T?` is short for `(? T)`, which is what the properties have.
@@ -10,7 +11,7 @@
 ; In a `lambda`, `[name x]` is also how a parameter with a default is written. It is a parameter with a type if `x` is written as a type:
 ; its first name starts with a capital letter, or is one of `->`, `case->`, `forall` and `?`.
 
-(provide (all-var-defined-out) define: struct: the typed-lambda)
+(provide (all-var-defined-out) define: struct: enum: the typed-lambda)
 (provide (rename-out (%lambda lambda) (%case-lambda case-lambda) (%let let) (%let* let*) (%letrec letrec) (%letrec* letrec*)))
 
 ; Whether `x` is an exact integer. `integer?` is true for `2.0` too.
@@ -147,6 +148,22 @@
     (syntax-case form ()
       ((_ name specs) (has-properties? #'specs) #'(struct name specs))
       ((_ name specs) #`(struct #^(fields #,(each field-property #'specs)) name #,(each field #'specs))))))
+
+; Returns the parts of an `enum` for those of an `enum:`. The name of each variant gets the types of its fields as the property `fields`, as a `struct` has it. What
+; comes after the first keyword is an option.
+(define-for-syntax (variants forms)
+  (syntax-case forms ()
+    ((first . rest) (rg/intr keyword? (rg/intr syntax-e #'first)) forms)
+    ((first . rest) (has-properties? #'first) (rg/intr cons #'first (variants #'rest)))
+    (((name . specs) . rest)
+     (rg/intr cons #`(#^(fields #,(each field-property #'specs)) name . #,(each field #'specs)) (variants #'rest)))
+    ((name . rest) (rg/intr identifier? #'name) (rg/intr cons #`#^(fields ()) name (variants #'rest)))
+    (_ forms)))
+
+(define-syntax enum:
+  (lambda (form)
+    (syntax-case form ()
+      ((_ name . parts) #`(enum name . #,(variants #'parts))))))
 
 (define-syntax %lambda
   (lambda (form)

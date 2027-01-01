@@ -49,8 +49,17 @@
 (message: unknown-export "cannot export undefined binding `{name}`")
 (message: undefined "`{name}` is declared but not defined")
 (message: duplicate-field "duplicate field `{name}`")
+(message: duplicate-variant "duplicate variant `{name}` in enum `{type}`")
 (message: duplicate-type "the type `{name}` is defined twice")
 (message: untyped-only "`{name}` is only for untyped code: call the constructor of the type")
+
+(opaque: (Box [a #:mutable]))
+; A box for code that only reads it. Others can still change it, so it never becomes an `Any`.
+(opaque: (ReadBox a) #:view)
+(subtype: (box-as-read [a] [b (Box a)]) (ReadBox a))
+(common-type: (Box Any))
+(common-type: [a] (ReadBox a))
+(common-type: (ReadBox Any))
 
 (library scheme/core)
 (total: (not [a] [x a]) -> Bool (if x #f #t))
@@ -73,3 +82,9 @@
 (test: char? Char)
 (primitive: symbol->string (=> (Symbol) String))
 (primitive: string->symbol (=> (String) Symbol))
+(primitive: box (forall (a) (-> (a) (Box a))))
+(total: (box?/box [a] [b (ReadBox a)]) -> Bool #t)
+(test: box?/any (Box Any))
+(overload: box? box?/box box?/any)
+(primitive: unbox (forall (a) (-> ((ReadBox a)) a)))
+(primitive: set-box! (forall (a) (-> ((Box a) a) Void)))

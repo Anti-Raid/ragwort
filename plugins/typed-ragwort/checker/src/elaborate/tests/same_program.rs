@@ -9,7 +9,7 @@ use crate::ty::Types;
 
 /// Every form that the elaborator knows, with two parts of the same type wherever that is possible. The kernel cannot tell those apart.
 const PROGRAMS: [&str; 15] = [
-    "(define: (f [a Bool?] [b Bool?] [c Bool]) -> Bool? (if (and (and c #nil) a) a (and a (and c b))))",
+    "(define: (f [a (Nullable Bool)] [b (Nullable Bool)] [c Bool]) -> (Nullable Bool) (if (and (and c #nil) a) a (and a (and c b))))",
     "(define: (use [x Any]) -> Void (void)) (define: (f [n Int]) -> Void (let loop ((i 0) (j 1)) (if (< i n) (begin (use (loop 9 i)) (loop j i)) 5)) (use n))",
     "(define: (g [x Int] [y Int]) -> Int (- x y)) (define: (f [a Int] [b Int]) -> Int (g (g a b) 7)) (f 1 2)",
     "(define: (f [a Bool] [b Bool] [c Bool]) -> Int (if (or (and a b) (not c)) 1 (if (if a b c) 2 3)))",
@@ -18,7 +18,7 @@ const PROGRAMS: [&str; 15] = [
     "(struct: P ([x Int] [y Int #:mutable])) (define: (f [p P] [q P]) -> P (set! p.y q.x) (P q.y p.x))",
     "(struct: P ([x Int])) (struct: Q ([x Int])) (define: (f [v Any]) -> Int (cond ((P? v) v.x) ((Q? v) v.x) ((int? v) v) ((string? v) (string-length v)) (else 0)))",
     "(define: [total Int] 0) (define: [other Int] 0) (define: (f [n Int]) -> Void (let loop ((i 0) (s n)) (when (< i n) (set! total (+ total s)) (loop (+ i 1) i))) (set! other 5))",
-    "(define: (f [x Int?] [n Int]) -> Int (define (up [k Int]) -> Int (down (* k 2 3))) (define (down [k Int]) -> Int (if (< k n) (up k) k)) (let ((y (up n)) (z 4)) (set! n z) (if (nil? x) y (+ x z))))",
+    "(define: (f [x (Nullable Int)] [n Int]) -> Int (define (up [k Int]) -> Int (down (* k 2 3))) (define (down [k Int]) -> Int (if (< k n) (up k) k)) (let ((y (up n)) (z 4)) (set! n z) (if (nil? x) y (+ x z))))",
     "(define: (f [s Symbol] [t Symbol]) -> Any (f 'a 'b) (f t s) (string-append \"a\" \"b\") (let ((g (lambda ([x Any]) (x 1 2.5)))) (g #t)) 12345678901234567890)",
     "(define: (f [xs (List Int)] [ys (List Int)]) -> (List Int) (if (null? xs) (append ys xs) (if (pair? ys) (cons (car ys) (cdr xs)) (list (cadr xs) (car xs) (car (cddr xs))))))",
     "(define: (f [xs (List Int)] [ys (List Int)]) -> Int (foldl - (foldl + 0 xs) (map (lambda (x y) (- x y)) (cons 1 ys) '(3 4 5))))",

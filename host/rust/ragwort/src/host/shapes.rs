@@ -265,7 +265,7 @@ impl Host<'_> {
     }
 
     /// Returns the shape of the table `value`, or `None` if it has none or is no table.
-    fn shape_of(value: GcRef<'_>) -> Result<Option<Cells<'_, objects::Shape>>, Fault> {
+    pub(super) fn shape_of(value: GcRef<'_>) -> Result<Option<Cells<'_, objects::Shape>>, Fault> {
         if let Some(record) = value.view_cells::<objects::TableRecord>()? {
             return match record.own()? {
                 Some(own) => own.shape(),

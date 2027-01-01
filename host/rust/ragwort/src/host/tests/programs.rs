@@ -120,6 +120,37 @@ fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
     assert_eq!(call(&mut loader, &answer, &[], 1000), Ok((true, Seen::Fixnum(42))));
 }
 
+/// Each procedure calls the one before it twice, so a call of the last one leads to 8,191 calls. Native code cannot pause, so only the first few procedures can be
+/// native: the call must run out of its 1,000 units of fuel before the last one sets `ended`.
+#[test]
+fn procedures_that_call_each_other_stop_when_the_fuel_is_used_up() {
+    // Code that is too long to be inlined. It gives `x + 1` for a small `x`.
+    let big = "(let ((a (+ x 1))) (let ((b (if (< a 5) (* a 3) (- a 2)))) (let ((c (if (< b 9) (+ b a) (- b a)))) (let ((d (if (= c 7) (* c 2) (+ c 1)))) (let ((e (if (< d a) (+ d b) (- d c)))) (bitwise-and (if (< e 0) (- 0 e) (+ e x)) 1023))))))";
+    for last in ["(+ (NEXT more) (NEXT x))", "(NEXT (NEXT more))"] {
+        let mut bodies = vec![big.to_string()];
+        for number in 1..13 {
+            bodies.push(format!("(let ((more {big})) {})", last.replace("NEXT", &format!("p{}", number - 1))));
+        }
+        let (mut local, mut top_level) = (String::from("(require scheme) (define ended #f) (letrec* ("), String::from("(require scheme) (define ended #f) "));
+        for (number, body) in bodies.iter().enumerate() {
+            local.push_str(&format!("(p{number} (lambda (x) {body}))"));
+            top_level.push_str(&format!("(define (p{number} x) {body})"));
+        }
+        // A negative number asks whether a call ended.
+        let run = "(lambda (x) (if (< x 0) ended (let ((result (p12 x))) (set! ended #t) result)))";
+        local.push_str(&format!(") {run})"));
+        top_level.push_str(run);
+        for source in [local, top_level] {
+            let mut loader = Loader::scheme(HEAP);
+            let procedure = loader.last(&source);
+            assert_eq!(call(&mut loader, &procedure, &[1], 1_000), Err(Fault::OutOfFuel), "{source}");
+            assert_eq!(call(&mut loader, &procedure, &[-1], 1_000), Ok((true, Seen::Boolean(false))), "{source}");
+            assert!(matches!(call(&mut loader, &procedure, &[1], FUEL), Ok((true, Seen::Fixnum(_)))), "{source}");
+            assert_eq!(call(&mut loader, &procedure, &[-1], 1_000), Ok((true, Seen::Boolean(true))), "{source}");
+        }
+    }
+}
+
 #[test]
 fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
     let mut loader = Loader::bare(HEAP);

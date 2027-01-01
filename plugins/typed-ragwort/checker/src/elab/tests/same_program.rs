@@ -28,6 +28,11 @@ const PROGRAMS: &[&str] = &[
     "(define: (ap [h (forall (a) (-> (a a) a))] [x Int] [y Int]) -> Int (h x y)) (define: (f) -> Int (- (ap (lambda (x y) y) 1 2) (ap (lambda (x y) x) 3 4)))",
     "(define: first (forall (a) (-> (a a) a)) (lambda (x y) x)) (define: (g [h (-> (Int Int) Int)] [k (-> (Int Int) Int)]) -> Int (h (k 1 2) 3)) (define: (f) -> Int (g first (the (-> (Int Int) Int) (lambda (x y) y))))",
     "(define: (f [a Int] [b Int] [c Int]) -> Bool (if (< a b c) (<= c b a) (not (> a b c))))",
+    "(enum: E (A [x Int] [y Int]) (B [z Int]) C) (define: (f [e E] [o E]) -> Int (match e ((E:B z) z) ((E:A x y) (match o (E:C x) ((E:A a b) (- y b)) (_ x))) (_ 3)))",
+    "(enum: E (A [x Int] [y Int]) (B [z Int])) (define: (f [e E] [v Any]) -> E (if (E:A? e) (E:B (- e.x e.y)) (if (E? v) v (match v ((E:B z) (E:A z e.z)) (_ e)))))",
+    "(enum: E (A [x Int]) (B [y Int]) (C [z Int])) (define: (f [e E] [o E]) -> Int (if (E:A? e) e.x (if (E:B? o) o.y (if (E:B? e) (- e.y 1) (if (E:C? o) (- e.z o.z) (- o.x e.z))))))",
+    "(define: (f [v (Vector Int)] [t (Table Symbol Int)] [w Any]) -> Any (let ((x t.a) (y (vector-ref v 0))) (begin (set! t.a y) (table-set! w (vector-length v) {'a x 'b y}) (if (nil? x) w.b (table-ref t 'c x)))))",
+    "(enum: C #:symbols red green blue) (enum: D #:symbols green red) (define: (f [c C] [d D]) -> C (match c ('green 'red) ('red (match d ('red 'blue) (_ 'green))) (_ c)))",
     "(define: (f [x (Nullable Int)] [y (Nullable Int)]) -> Any (and (not (nil? x)) (or (nil? y) (< x y))))",
 ];
 
@@ -62,6 +67,11 @@ impl Definitions {
         }
         for narrow in &self.narrows {
             outer[narrow.level as usize] = "cast".to_string();
+        }
+        for known in &self.variant_tests {
+            if let Some(last) = known.last {
+                outer[last as usize] = "cast".to_string();
+            }
         }
         outer
     }
@@ -211,7 +221,7 @@ impl Damage {
             Term::The(_, inner) | Term::Up(_, inner) | Term::Down(_, inner, _) => return self.text(inner, names),
             Term::Var(index) => {
                 return match names.len().checked_sub(1 + index as usize) {
-                    Some(position) => names[position].clone(),
+                    Some(position) => names[position].trim_start_matches('=').to_string(),
                     None => match self.outer.len().checked_sub(1 + index as usize - names.len()) {
                         Some(level) => self.outer[level].clone(),
                         None => "nothing".to_string(),
@@ -234,21 +244,45 @@ impl Damage {
             }
             Term::Let(_, _, value, body) | Term::LetRun(_, false, _, value, body) if matches!(self.store.get(value), Term::Body(..)) => {
                 let value = self.text(value, names);
-                names.push(value);
+                // This is no variable of its own, so it is not counted.
+                names.push(format!("={value}"));
                 let body = self.text(body, names);
                 names.pop();
                 return body;
             }
-            // Each of these fields is immutable, so it does not matter when it is read.
-            Term::Let(_, _, value, body) | Term::LetRun(_, false, _, value, body) if self.text(value, names).starts_with("(field") => {
+            // Each of these fields is immutable, so it does not matter when it is read. The same goes for a variable that never changes.
+            Term::Let(_, _, value, body) | Term::LetRun(_, false, _, value, body) if Self::is_fixed(&self.text(value, names)) => {
                 let value = self.text(value, names);
-                names.push(value);
+                // This is no variable of its own, so it is not counted.
+                names.push(format!("={value}"));
                 let body = self.text(body, names);
                 names.pop();
                 return body;
             }
             // A procedure that is read from a variable once, and then called with the same arguments.
             Term::LetRun(_, false, _, value, body) if self.is_call_of_own(body) => return self.text(value, names),
+            // A `match` on a struct that never changes only reads its fields.
+            Term::Match(_, value, cases)
+                if let Term::Case(arm, rest) = self.store.get(cases)
+                    && matches!(self.store.get(rest), Term::Done)
+                    && let value = self.text(value, names)
+                    && Self::is_fixed(&value) =>
+            {
+                let outside = names.len();
+                let mut rest = arm;
+                while let Term::Lam(count, _, next) = self.store.get(rest) {
+                    names.push(if count == Count::Erased {
+                        "erased".to_string()
+                    } else {
+                        format!("=(field{} {value}", names.len() - outside)
+                    });
+                    rest = next;
+                }
+                let Term::Body(_, body) = self.store.get(rest) else { panic!("an arm") };
+                let body = self.text(body, names);
+                names.truncate(outside);
+                return body;
+            }
             Term::Body(_, inner) => return format!("(body {}", self.text(inner, names)),
             Term::Arg(Count::Erased, _, rest) => return self.text(rest, names),
             _ => {}
@@ -273,6 +307,9 @@ impl Damage {
                 let count = names.iter().filter(|name| name.starts_with('v')).count();
                 names.push(if matches!(whole, Term::Ite(..) | Term::Lam(Count::Erased, ..)) {
                     "erased".to_string()
+                } else if matches!(whole, Term::LetRun(_, true, ..) | Term::LetRec(..) | Term::Declare(..)) {
+                    // This one can change.
+                    format!("v{count}!")
                 } else {
                     format!("v{count}")
                 });
@@ -292,6 +329,10 @@ impl Damage {
             names.truncate(names.len() - below as usize);
         }
         shown
+    }
+
+    fn is_fixed(text: &str) -> bool {
+        text.starts_with("(field") || (text.starts_with('v') && text[1..].bytes().all(|letter| letter.is_ascii_digit()))
     }
 
     /// Returns what a list or a record is when the program runs, if it is right.
@@ -364,12 +405,11 @@ impl Damage {
     }
 }
 
-/// Returns the definitions after the kernel accepted `module`, its terms, and the number of definitions of the files.
-fn accepted(library: &Library, standard: &Definitions, module: &Module, source: &str) -> (Definitions, Vec<Done>, u32) {
+/// Returns the definitions after the kernel accepted `module`, and its terms.
+fn accepted(library: &Library, standard: &Definitions, module: &Module, source: &str) -> (Definitions, Vec<Done>) {
     let mut definitions = standard.clone();
-    let libraries = definitions.scope.depth;
     let done = definitions.accept(module, library.builtins()).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
-    (definitions, done, libraries)
+    (definitions, done)
 }
 
 /// Damages each step of each program in many ways. The comparison has to notice, whether or not the types are still right.
@@ -380,8 +420,8 @@ fn every_damaged_step_is_noticed() {
     let mut count = 0;
     for source in PROGRAMS {
         let module = library.read(source).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
-        let (mut definitions, done, libraries) = accepted(&library, &standard, &module, source);
-        if let Err(problem) = definitions.check_same(&module, libraries, &done) {
+        let (mut definitions, done) = accepted(&library, &standard, &module, source);
+        if let Err(problem) = definitions.check_same(&module, &done) {
             panic!("{source}\n{}", problem.message);
         }
         for (index, item) in done.iter().enumerate() {
@@ -399,7 +439,7 @@ fn every_damaged_step_is_noticed() {
                     let mut other = done.clone();
                     other[index] = Done { item: item.item, term };
                     std::mem::swap(&mut definitions.kernel.store, &mut damage.store);
-                    let result = Comparison::new(&mut definitions, &module, libraries).expect("a comparison").check(&other);
+                    let result = Comparison::new(&mut definitions, &module).expect("a comparison").check(&other);
                     std::mem::swap(&mut definitions.kernel.store, &mut damage.store);
                     assert!(result.is_err(), "nobody noticed this change of {source}\n{right}\n{shown}");
                     count += 1;
@@ -417,16 +457,16 @@ fn items_are_compared_in_order() {
     let standard = Definitions::standard().expect("the definition files");
     let source = "(define: (f [x Int] [y Int]) -> Int (- x y)) (define: (g [x Int] [y Int]) -> Int (- y x)) (f 1 2)";
     let module = library.read(source).expect("a module");
-    let (mut definitions, done, libraries) = accepted(&library, &standard, &module, source);
+    let (mut definitions, done) = accepted(&library, &standard, &module, source);
     let [first, second, third] = *done.as_slice() else { panic!("three items") };
-    assert!(definitions.check_same(&module, libraries, &done).is_ok());
+    assert!(definitions.check_same(&module, &done).is_ok());
     for wrong in [
         vec![first, second],
         vec![second, third],
         vec![Done { item: 0, term: second.term }, Done { item: 1, term: first.term }, third],
         vec![first, second, third, third],
     ] {
-        assert!(definitions.check_same(&module, libraries, &wrong).is_err());
+        assert!(definitions.check_same(&module, &wrong).is_err());
     }
 }
 
@@ -446,8 +486,8 @@ fn large_programs_are_compared_fast() {
         format!("(define: (f [a Int]) -> Int (+ {}))", "a ".repeat(200)),
     ] {
         let module = library.read(&source).expect("a module");
-        let (mut definitions, done, libraries) = accepted(&library, &standard, &module, &source);
-        if let Err(problem) = definitions.check_same(&module, libraries, &done) {
+        let (mut definitions, done) = accepted(&library, &standard, &module, &source);
+        if let Err(problem) = definitions.check_same(&module, &done) {
             panic!("{}\n{source}", problem.message);
         }
     }

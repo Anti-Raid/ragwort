@@ -1045,7 +1045,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 End::Return(value) | End::ReturnAll(value) => self.convention.return_value(code, self.local(*value)),
                 End::TailCall { f, args } => {
                     self.convention.mark_tail(code);
-                    self.tail_call(code, *f, args);
+                    self.tail_call(code, *f, args)?;
                 }
                 End::ReturnValues { args, spread } => self.tail_values(code, args, *spread),
                 End::TailPrim { prim: Prim::Request(request), args, spread } => {
@@ -1076,14 +1076,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let checked = self.call_without_record(code, inst, next, &live)?;
         self.convention.push_record(code, record, &live);
         if let (true, Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = (checked, inst) {
-            self.call_checked(code, *f, args);
+            self.call_checked(code, *f, args)?;
             return Ok(());
         }
         // `record` is now on the stack and registered with `gcc_add_guard` if guarded, so subsequent faults/raises land on it.
         let saved_guard = self.current_guard.take();
         let result = match inst {
             Inst::Call { f, args, .. } | Inst::Take { f, args, .. } => {
-                self.tail_call(code, *f, args);
+                self.tail_call(code, *f, args)?;
                 Ok(())
             }
             Inst::Prim { prim: Prim::Request(request), args, spread, .. } => self.request_call(code, *request, args, *spread, false),
@@ -1167,7 +1167,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Raises what a native variant raised, or calls `f` with `args` as a tail call after [`Emitter::call_without_record`] has looked at it: the entry in
     /// `scratch.record`, or if that is 0, whatever the module's call helper finds.
-    fn call_checked(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
+    fn call_checked(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) -> Result<(), CompileError> {
         let entry = self.convention.scratch.record;
         code.local_get(self.status).if_(BlockType::Empty);
         self.raise_from_native(code, self.status);
@@ -1180,6 +1180,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Some(shared) => {
                 self.push_arguments(code, f, args, args.len());
                 code.return_call(shared);
+                Ok(())
             }
             None => self.tail_call(code, f, args),
         }
@@ -1196,20 +1197,53 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Emits a tail call to procedure `f` with `args`: straight to the entry of a known callee, else through
     /// [`Convention::call_procedure`].
-    fn tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
+    fn tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) -> Result<(), CompileError> {
+        if self.convention.native {
+            return self.native_tail_call(code, f, args);
+        }
         if let Some((callee, positional)) = self.plan.known.direct(self.index, f, args.len()) {
             self.push_arguments(code, f, args, positional);
             code.return_call(match callee {
                 Callee::Own(function) => self.plan.regions[function as usize][&0],
                 Callee::Earlier(callee) => self.plan.own_base + callee.entry,
             });
-            return;
+            return Ok(());
         }
         let mut locals = Vec::with_capacity(args.len());
         for arg in args {
             locals.push(self.local(*arg));
         }
         self.convention.call_procedure(code, self.local(f), &locals, self.helper(Helper::Call(locals.len())));
+        Ok(())
+    }
+
+    /// Emits a tail call of a native function in a native function: a plain Wasm `call`, whose results are this function's. The calls below a native call are
+    /// limited, so the Wasm stack is too. If the callee raises, the trace gets the gap of the tail call.
+    fn native_tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) -> Result<(), CompileError> {
+        let Some((callee, positional)) = self.plan.known.native_callee(self.index, f, args.len()) else {
+            return Err(CompileError::InvalidIrFound("a native function that ends in a call of one that is not"));
+        };
+        let native = self.native_variant(callee)?;
+        let result = self.wide;
+        self.push_arguments(code, f, args, positional);
+        code.call(native).local_tee(result);
+        code.i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        // The export call clears the last-error word, which the caller reads.
+        self.convention.paths.last_error(code);
+        code.local_set(self.status);
+        code.i64_const(Value::FALSE.to_bits() as i64).i32_const(0).call(Extra::RaiseSite.index()).drop();
+        code.global_get(self.convention.paths.last_error).local_get(self.status).i32_store(self.memarg32(0)).end();
+        code.local_get(result).return_();
+        Ok(())
+    }
+
+    /// Returns the function index of the native variant of `callee`.
+    fn native_variant(&self, callee: Callee) -> Result<u32, CompileError> {
+        let native = match callee {
+            Callee::Own(function) => self.plan.natives[function as usize],
+            Callee::Earlier(callee) => callee.native.map(|native| self.plan.own_base + native),
+        };
+        native.ok_or(CompileError::InvalidIrFound("a native call of a function with no native variant"))
     }
 
     /// Pushes the parameters of a direct call: the closure `f`, `args`, and `Value::UNSUPPLIED` for each omitted optional
@@ -1232,11 +1266,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some((callee, positional)) = self.plan.known.native_call(self.index, inst) else {
             return Err(CompileError::InvalidIrFound("a call that splits no block"));
         };
-        let native = match callee {
-            Callee::Own(function) => self.plan.natives[function as usize],
-            Callee::Earlier(callee) => callee.native.map(|native| self.plan.own_base + native),
-        };
-        let Some(native) = native else { return Err(CompileError::InvalidIrFound("a native call of a function with no native variant")) };
+        let native = self.native_variant(callee)?;
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Err(CompileError::InvalidIrFound("a native call that is no call")) };
         let result = self.wide;
         // The callee may collect, and the values that this function still needs are only in its locals.
@@ -1474,7 +1504,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.convention.call_runtime(code, Control::SetMark);
                 code.local_set(self.status);
                 self.raise_on_negative(code, self.status);
-                self.tail_call(code, args[2], &args[3..]);
+                self.tail_call(code, args[2], &args[3..])?;
             }
             Request::CallCc | Request::CallEc => {
                 let [procedure] = args else {
@@ -1499,14 +1529,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
                 let resume = self.plan.receive_resume.ok_or(CompileError::InvalidIrFound("missing receive continuation shim"))?;
                 self.convention.push_record(code, Record::call(resume), &[self.local(args[0])]);
-                self.tail_call(code, args[1], &args[2..]);
+                self.tail_call(code, args[1], &args[2..])?;
             }
             Request::Collect => {
                 let Some((&producer, prod_args)) = args.split_first() else {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
-                self.tail_call(code, producer, prod_args);
+                self.tail_call(code, producer, prod_args)?;
             }
             Request::Resume | Request::ResumeList => {
                 let Some((&co, passed)) = args.split_first() else {

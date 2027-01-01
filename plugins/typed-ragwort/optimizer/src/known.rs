@@ -1,4 +1,5 @@
 //! What the modules that were read say about their types, for the modules that import them.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 
@@ -13,7 +14,7 @@ pub struct KnownField {
     pub mutable: bool,
 }
 
-/// A `struct:` of a module, with the variables that the form defines. In its types, [`TypeExprKind::Struct`] is a number of [`Known`].
+/// A `struct:`, an `enum:` or a variant of a module, with the variables that the form defines. The variants of an enum follow it. In its types, [`TypeExprKind::Struct`] is a number of [`Known`].
 #[derive(Clone, Debug)]
 pub struct KnownStruct {
     pub module: String,
@@ -22,6 +23,16 @@ pub struct KnownStruct {
     pub type_slot: u32,
     pub test: u32,
     pub fields: Vec<KnownField>,
+    pub kind: KnownKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownKind {
+    Struct,
+    /// An enum with this many variants.
+    Enum(u32),
+    /// The variant at this position after its enum, from 1 on.
+    Variant(u32),
 }
 
 /// A table type or an enum of a module that was loaded.
@@ -41,6 +52,8 @@ pub enum Part {
     Maker,
     Test,
     Type,
+    /// The type of an enum, which the variable with its name holds.
+    Enum,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -57,7 +70,11 @@ impl Known {
     /// Adds a struct whose fields come later, since they can mention it, and returns its number.
     pub fn add_struct(&mut self, made: KnownStruct) -> u32 {
         let number = self.structs.len() as u32;
-        for (slot, part) in [(made.maker, Part::Maker), (made.test, Part::Test), (made.type_slot, Part::Type)] {
+        let own = match made.kind {
+            KnownKind::Enum(_) => Part::Enum,
+            _ => Part::Type,
+        };
+        for (slot, part) in [(made.maker, Part::Maker), (made.test, Part::Test), (made.type_slot, own)] {
             self.parts.insert((made.module.clone(), slot), (number, part));
         }
         self.structs.push(made);

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::host::base::{Cells, GcRef, Kind, objects};
 use crate::host::{Fault, Host, Immediate, PrintMode, Root};
+use ragwort_wasm_engine::layout::SHAPE_TYPED;
 
 use super::{
     Binder, Binding, Clause, Datum, DatumId, Expression, ExpressionId, Field, Form, Label, Library, LocalId, Module, Node, Parameter, Place, Property, Provided, ProvidedKind, ReadError, VariableSlot,
@@ -29,7 +30,9 @@ impl Module {
         let texts = Self::texts(host, data)?;
         let mut known = HashMap::with_capacity(types.len());
         for (ty, number) in types.iter().zip(0..) {
-            known.insert(host.read_root(ty)?.word().bits(), TableTypeId(number));
+            if let Some(key) = Reader::type_key(host.read_root(ty)?)? {
+                known.insert(key.word().bits(), TableTypeId(number));
+            }
         }
         let module = Self { table_types: names, ..Self::default() };
         Reader { texts: &texts, module, expressions: Vec::new(), parts: Vec::new(), read: HashMap::new(), types: known, left: MOST_ITEMS }.module(host.read_root(data)?)
@@ -66,7 +69,7 @@ impl Module {
                 Kind::Pair | Kind::Vector | Kind::Symbol => true,
                 Kind::Number => value.word().as_fixnum().is_none() && Reader::real(value)?.is_none(),
                 Kind::String => Reader::short(value)?.is_none(),
-                Kind::Char | Kind::Keyword | Kind::TableType => true,
+                Kind::Char | Kind::Keyword | Kind::TableType | Kind::Table => true,
                 _ => false,
             };
             if !wanted || !seen.insert(value.word().bits()) {
@@ -78,7 +81,9 @@ impl Module {
                 todo.extend((0..vector.len()).rev().filter_map(|index| vector.item(index)));
             } else if let Some(symbol) = value.view_cells::<objects::Symbol>()? {
                 todo.push(symbol.name());
-            } else {
+            } else if let Some(key) = Reader::type_key(value)? {
+                todo.push(key);
+            } else if value.kind() != Kind::Table {
                 found.push(value);
             }
         }
@@ -95,7 +100,7 @@ struct Reader<'h> {
     parts: Vec<(DatumId, GcRef<'h>)>,
     /// The numbers of the lists and vectors in constants, by their bits.
     read: HashMap<u64, DatumId>,
-    /// The numbers of the types of tables, by their bits.
+    /// The numbers of the types of tables, by the bits of their keys.
     types: HashMap<u64, TableTypeId>,
     /// How many more items may be read.
     left: usize,
@@ -367,6 +372,27 @@ impl<'h> Reader<'h> {
         text.trim_start_matches("#<table-type:").trim_end_matches('>').to_string()
     }
 
+    /// Returns the symbol that only the type `value` and its tables have. For a table, this is only so if the type has no fields.
+    fn type_key(value: GcRef<'h>) -> Read<Option<GcRef<'h>>> {
+        let shape = match value.kind() {
+            Kind::TableType => value.view_cells::<objects::Shape>()?,
+            Kind::Table => Host::shape_of(value)?.filter(|shape| shape.count() == 0),
+            _ => None,
+        };
+        Ok(shape.filter(|shape| shape.props() & SHAPE_TYPED != 0).map(|shape| shape.key()))
+    }
+
+    /// Returns the number of the type with this key.
+    fn table_type(&mut self, key: GcRef<'h>) -> Read<TableTypeId> {
+        let next = TableTypeId(self.module.table_types.len() as u32);
+        let id = *self.types.entry(key.word().bits()).or_insert(next);
+        if id == next {
+            let name = self.text(key, "a type of tables")?;
+            self.module.table_types.push(name);
+        }
+        Ok(id)
+    }
+
     /// Gives the constant `value` a number, and reads it later. A list or a vector that has a number keeps it.
     fn datum(&mut self, value: GcRef<'h>) -> DatumId {
         let id = DatumId(self.module.data.len() as u32);
@@ -410,15 +436,14 @@ impl<'h> Reader<'h> {
             Kind::String => Datum::String(self.text(value, PART)?),
             Kind::Symbol => Datum::Symbol(self.text(value, PART)?),
             Kind::Keyword => Datum::Keyword(self.text(value, PART)?.trim_start_matches("#:").to_string()),
-            Kind::TableType => {
-                let next = TableTypeId(self.module.table_types.len() as u32);
-                let id = *self.types.entry(value.word().bits()).or_insert(next);
-                if id == next {
-                    let name = Self::type_name(&self.text(value, PART)?);
-                    self.module.table_types.push(name);
-                }
-                Datum::TableType(id)
-            }
+            Kind::TableType => match Self::type_key(value)? {
+                Some(key) => Datum::TableType(self.table_type(key)?),
+                None => return Err(ReadError::Malformed(PART)),
+            },
+            Kind::Table => match Self::type_key(value)? {
+                Some(key) => Datum::Table(self.table_type(key)?),
+                None => Datum::Other(kind),
+            },
             Kind::Null => Datum::Null,
             Kind::Nil => Datum::Nil,
             Kind::None => Datum::None,

@@ -46,7 +46,7 @@ pub enum TypeExprKind {
     Apply(String, Vec<TypeExpr>),
     /// The names and the types of the fields of a `Record`.
     Record(Vec<String>, Vec<TypeExpr>),
-    /// The struct at this position in [`Module::types`]. A front end that resolves names itself writes this in place of a name.
+    /// The struct at this position in [`Module::types`], where the variants of an enum count as structs after it. A front end that resolves names itself writes this in place of a name.
     Struct(u32),
 }
 
@@ -141,6 +141,8 @@ pub enum Pattern {
     Variant(String, Vec<Option<VarId>>),
     /// A symbol of a `#:symbols` enum.
     Symbol(String),
+    /// The struct or variant whose test this variable holds. The pattern reads no fields. Only expanded modules have it, in place of a jump table.
+    Test(GlobalId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,7 +228,7 @@ pub struct VariantDecl {
 pub enum TypeDecl {
     /// Another module defines the struct if `imported` is set. Its name then means nothing in this module.
     Struct { name: String, fields: Vec<FieldDecl>, maker: GlobalId, predicate: GlobalId, imported: bool, span: Span },
-    Enum { name: String, symbols: bool, variants: Vec<VariantDecl>, predicate: GlobalId, span: Span },
+    Enum { name: String, symbols: bool, variants: Vec<VariantDecl>, predicate: GlobalId, imported: bool, span: Span },
 }
 
 /// A use of a variable of the module in untyped code.

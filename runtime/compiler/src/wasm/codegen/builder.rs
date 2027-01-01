@@ -200,17 +200,9 @@ impl Builder {
         if self.forms.is_empty() {
             room = needs.0.len().max(INTRINSIC_ROOM);
         }
-        // A native function makes no call, so its flow is the same whatever its calls are. It is native only if that flow is
-        // one region with no loop, which the flows of its callers depend on.
+        // A flow depends on which calls are native, so that is decided first.
         let mut known = Known::of(mc, program, &fixed, &self.defined)?;
-        let mut found: Vec<Option<Flow>> = (0..program.functions.len()).map(|_| None).collect();
-        for (index, function) in program.functions.iter().enumerate() {
-            if known.may_be_native(index) {
-                let flow = Flow::of(mc, function, |_| false)?;
-                known.confirm(index, &flow);
-                found[index] = Some(flow);
-            }
-        }
+        let found = known.decide(mc, program)?;
         let mut flows = Vec::with_capacity(program.functions.len());
         for (index, (function, flow)) in program.functions.iter().zip(found).enumerate() {
             let flow = match flow {
@@ -346,7 +338,7 @@ impl Builder {
         // A form made from bytecode does not make the closures of its functions, so this goes by the functions. Each clause of a `case-lambda` is one.
         let mut closed = Vec::with_capacity(program.functions.len());
         for (index, function) in program.functions.iter().enumerate() {
-            closed.push(plan.known.may_be_native(index) && !function.takes_none && plan.arities[index] <= PARAMS_MAX);
+            closed.push(plan.known.is_native(index) && !function.takes_none && plan.arities[index] <= PARAMS_MAX);
         }
         for (called, &closed) in called.iter_mut().zip(&closed) {
             *called = closed;
@@ -354,6 +346,13 @@ impl Builder {
         for (index, function) in program.functions.iter().enumerate() {
             for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
                 if let Some((Callee::Own(callee), _)) = plan.known.native_call(index, inst) {
+                    called[callee as usize] = true;
+                }
+            }
+            for block in function.blocks.iter().filter(|_| plan.known.is_native(index)) {
+                if let End::TailCall { f, args } = &block.end
+                    && let Some((Callee::Own(callee), _)) = plan.known.native_callee(index, *f, args.len())
+                {
                     called[callee as usize] = true;
                 }
             }
@@ -646,8 +645,8 @@ impl Builder {
         }
 
         let mut codes = Vec::with_capacity(program.functions.len());
-        for (regions, native) in plan.regions.iter().zip(&plan.natives) {
-            codes.push(Code { entry: regions[&0] - own_base, native: native.map(|native| native - own_base) });
+        for (index, (regions, native)) in plan.regions.iter().zip(&plan.natives).enumerate() {
+            codes.push(Code { entry: regions[&0] - own_base, native: native.map(|native| native - own_base), calls: plan.known.native_calls(index) });
         }
         self.defined.extend(plan.known.defined(&codes));
         self.raise = Some(plan.raise - own_base);

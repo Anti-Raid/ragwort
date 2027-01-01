@@ -31,6 +31,8 @@ pub(super) enum Node {
     Kept,
     /// What a well-typed program never reaches.
     Unreachable,
+    /// What an accepted program does for each variant, by its position, if the variable has a value of the enum with this number.
+    Cases(Binder, u32, Vec<(u32, NodeId)>),
     Let { var: Binder, assigned: bool, value: NodeId, body: NodeId },
     /// A variable that gets its value later.
     Declare(Binder, NodeId),
@@ -55,6 +57,8 @@ pub(super) struct Plain {
     binders: u32,
     /// The variables that always have a value and never get another one.
     fixed: HashSet<Binder>,
+    /// The variables that are only another name for one of `fixed`.
+    aliases: HashMap<Binder, Binder>,
     /// What a procedure such as `not` gives for a true and a false argument.
     answers: HashMap<NodeId, (bool, bool)>,
     /// The procedures that join two lists.
@@ -73,6 +77,7 @@ impl Plain {
             branches: HashMap::new(),
             binders: 0,
             fixed: HashSet::new(),
+            aliases: HashMap::new(),
             answers: HashMap::new(),
             joins: HashSet::new(),
             null: NodeId(0),
@@ -126,6 +131,24 @@ impl Plain {
         self.fixed.contains(&var)
     }
 
+    /// Returns the variable that a value is, if it never changes.
+    pub fn fixed_local(&self, value: NodeId) -> Option<Binder> {
+        match self.get(value) {
+            Node::Local(var) if self.fixed.contains(var) => Some(self.original(*var)),
+            _ => None,
+        }
+    }
+
+    /// Returns the variable that `var` is another name for, or `var` itself.
+    pub fn original(&self, var: Binder) -> Binder {
+        let mut var = var;
+        // An outer variable gets its value after the inner ones.
+        while let Some(known) = self.aliases.get(&var) {
+            var = *known;
+        }
+        var
+    }
+
     pub fn set_answers(&mut self, function: NodeId, answers: (bool, bool)) {
         self.answers.insert(function, answers);
     }
@@ -135,7 +158,7 @@ impl Plain {
     }
 
     pub fn is_local(&self, id: NodeId, var: Binder) -> bool {
-        *self.get(id) == Node::Local(var)
+        matches!(self.get(id), Node::Local(found) if self.original(*found) == self.original(var))
     }
 
     /// Returns whether a literal is true as a test.
@@ -206,12 +229,8 @@ impl Plain {
             if let Some(made) = self.kept(var, value, body)? {
                 return Ok(made);
             }
-            // Reading a field that nothing uses does nothing. A `match` reads all fields.
-            if let Node::Field(whole, _) = self.get(value)
-                && let Node::Local(whole) = self.get(*whole)
-                && self.fixed.contains(whole)
-                && !self.mentions(body, var)?
-            {
+            if let Some(known) = self.fixed_local(value) {
+                self.aliases.insert(var, known);
                 return Ok(body);
             }
         }
@@ -265,7 +284,7 @@ impl Plain {
         }
     }
 
-    /// Returns whether a node reads or assigns the variable.
+    /// Returns whether a node reads or assigns the variable, also by another name.
     pub fn mentions(&mut self, node: NodeId, var: Binder) -> Made<bool> {
         let mut seen = HashSet::new();
         let mut todo = vec![node];
@@ -275,7 +294,7 @@ impl Plain {
             }
             self.step()?;
             match self.get(id) {
-                Node::Local(found) if *found == var => return Ok(true),
+                Node::Local(found) if self.original(*found) == self.original(var) => return Ok(true),
                 Node::Literal(_)
                 | Node::Local(_)
                 | Node::Global(_)
@@ -293,6 +312,12 @@ impl Plain {
                 Node::Call(function, arguments) => {
                     todo.push(*function);
                     todo.extend(arguments);
+                }
+                Node::Cases(whole, _, arms) => {
+                    if self.original(*whole) == self.original(var) {
+                        return Ok(true);
+                    }
+                    todo.extend(arms.iter().map(|(_, arm)| *arm));
                 }
             }
         }

@@ -67,10 +67,11 @@ Every region charges `work_per_fuel` (**1,024** work units) at its entry, and ev
 
 When the compiler statically knows the exact closure being called (e.g., local `Inst::Closures`, self-recursion, an upvalue known to always capture a specific closure, or a [top-level procedure](#calls-between-top-level-procedures)):
 1. It picks the matching clause statically (matching `gcc_call_target`). If that clause takes fixed positional parameters (`<= params_max`, no rest list), it emits a direct `return_call` passing the closure as `this` (and `Value::UNSUPPLIED` for omitted optionals).
-2. **Native variants:** A function or clause qualifies as **native** if it is a single loop-free region containing no continuation calls, no guards, and no control requests other than `raise`. If a known call site calls it in non-tail position, or if it takes exactly `<= params_max` arguments, the module emits a **native variant** (same Wasm signature). A known call site invokes it with a plain Wasm `call`:
+2. **Native variants:** A function or clause qualifies as **native** if it is a single loop-free region containing no guards, no control requests other than `raise`, and no calls but those of known native functions. A call of it can lead to at most 64 calls, with itself, so a function that is recursive or calls too much is not native. If a known call site calls it in non-tail position, or if it takes exactly `<= params_max` arguments, the module emits a **native variant** (same Wasm signature). A known call site invokes it with a plain Wasm `call`:
    - Charges its bounded work at entry (clamping to `0` without pausing — the caller's next charge pauses instead).
    - Returns its value directly, or returns `VALUES` with results pushed above the caller's saved stack values.
-   - To raise: returns `ERROR_SENTINEL`. If the last-error word is `i32::MAX` (`NATIVE_RAISE`), the caller raises `Window.value` in its own guard; otherwise the caller passes the status to `gcc_raise_fault`.
+   - To raise: returns `ERROR_SENTINEL`. If the last-error word is `i32::MAX` (`NATIVE_RAISE`), the caller raises `Window.value` in its own guard; otherwise the caller passes the status to `gcc_raise_fault`. A caller that is native itself returns `ERROR_SENTINEL` in turn.
+   - A native function that ends in a call makes it with a plain Wasm `call` too, and returns what it returns.
 3. **One body:** the entry of a function with a native variant is a small function that calls the variant and returns the value into the top record, or raises there.
 4. **Calls of unknown procedures** find the variant through the table index of the closure's function or clause. The variants of functions and clauses that take exactly `<= params_max` arguments have slots of their own at the end of the form's slots in `env.table`. In the sites vector, the item of such a slot is the number of its function, a fixnum. From these, `gcc_add_sites` fills the list at `Window.natives`. A bytecode function that is compiled later gets its item when the code is installed, so its existing closures use the variant too. See [Dynamic Call Dispatch](calling-convention-and-control.md#dynamic-call-dispatch).
 
@@ -183,7 +184,7 @@ gcc_add_sites(table_base + first_slot, len, root_slot, sites_item, hint_cells_ad
 
 ### Raise Sites, Traces & Blame
 
-- **Raise sites:** Since a raising frame hasn't pushed a record for itself, compiled code calls `gcc_raise_site(program_vec, item)` right before raising (after reading the last-error word!). Native callees report their raise site first, then their caller reports the call site.
+- **Raise sites:** Since a raising frame hasn't pushed a record for itself, compiled code calls `gcc_raise_site(program_vec, item)` right before raising (after reading the last-error word!). Native callees report their raise site first, then their caller reports the call site. After a tail call, a native caller reports `gcc_raise_site(#f, 0)`, a tail-call gap.
 - **Call traces:** On an error object's first raise (unless the catching guard set bit 31 `#:no-traceback`), the runtime captures up to **64 frames**: pending raise sites, then each record down `Window.frame` (inserting `(#f "(...tail calls...)" #f)` where `record.tail` is set), continuing across resumed coroutines.
   - Non-error raised values only capture a trace if they escape their coroutine or run (returned as `trace` in `(#f raised trace)`).
   - Re-raising guards (bit 30) call `gcc_caught_trace()` on entry and pass it to `gcc_raise_again(val, trace)`.

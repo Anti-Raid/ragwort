@@ -45,6 +45,8 @@ pub(super) struct Comparison<'a> {
     libraries: u32,
     /// The variables of the module by their levels.
     globals: HashMap<u32, u32>,
+    /// The definitions that are tests for an enum or a variant.
+    tests: HashMap<u32, u32>,
     /// The definitions that only change the type of their first argument.
     casts: HashSet<u32>,
     /// The variables of the source.
@@ -61,13 +63,23 @@ pub(super) struct Comparison<'a> {
 }
 
 impl<'a> Comparison<'a> {
-    /// `libraries` is the number of definitions of the files.
-    pub fn new(definitions: &'a mut Definitions, module: &'a Module, libraries: u32) -> Made<Self> {
+    pub fn new(definitions: &'a mut Definitions, module: &'a Module) -> Made<Self> {
+        let libraries = definitions.libraries_depth;
         let null = Lit::Other(definitions.null_base(), 0);
         let mut globals = HashMap::new();
         for (index, global) in (0..).zip(&definitions.globals) {
             if let Some(Global::Variable(level)) = global {
                 globals.insert(*level, index);
+            }
+        }
+        // Each form of the test for an enum or a variant is the one test of the runtime.
+        let mut tests = HashMap::new();
+        for number in definitions.first_struct..definitions.data.len() as u32 {
+            let Some(Name::Overload(overload)) = definitions.enum_test(number).and_then(|name| definitions.names.get(&name)) else { continue };
+            for name in &overload.alternatives {
+                if let Some(Name::Variable(level)) = definitions.names.get(name) {
+                    tests.insert(*level, number);
+                }
             }
         }
         let mut casts = HashSet::new();
@@ -76,6 +88,7 @@ impl<'a> Comparison<'a> {
             casts.extend(coercion.program);
         }
         casts.extend(definitions.narrows.iter().map(|narrow| narrow.level));
+        casts.extend(definitions.variant_tests.iter().filter_map(|known| known.last));
         let mut plain = Plain::new(null);
         for (name, answers) in &definitions.answers {
             for node in Self::forms_of(definitions, name) {
@@ -95,6 +108,7 @@ impl<'a> Comparison<'a> {
             plain,
             libraries,
             globals,
+            tests,
             casts,
             vars: HashMap::new(),
             meanings: Vec::new(),
@@ -342,14 +356,41 @@ impl<'a> Comparison<'a> {
     }
 
     fn source_global(&mut self, global: GlobalId) -> Made<NodeId> {
+        let mut number = self.definitions.first_struct;
         for decl in &self.module.types {
-            if let TypeDecl::Struct { name, maker, predicate, .. } = decl {
-                let number = self.definitions.structs.get(name).copied().ok_or(DIFFERENT)?;
-                if *maker == global {
-                    return self.plain.add(Node::Maker(number));
+            match decl {
+                TypeDecl::Struct { maker, predicate, .. } => {
+                    if *maker == global {
+                        return self.plain.add(Node::Maker(number));
+                    }
+                    if *predicate == global {
+                        return self.plain.add(Node::IsStruct(number));
+                    }
+                    number += 1;
                 }
-                if *predicate == global {
-                    return self.plain.add(Node::IsStruct(number));
+                TypeDecl::Enum { predicate, variants, symbols, .. } => {
+                    if *predicate == global {
+                        return self.plain.add(Node::IsStruct(number));
+                    }
+                    number += 1;
+                    if *symbols {
+                        continue;
+                    }
+                    for variant in variants {
+                        if variant.maker == Some(global) {
+                            let maker = self.plain.add(Node::Maker(number))?;
+                            // The variable of a variant without fields holds its one table.
+                            return if variant.fields.is_empty() {
+                                self.plain.call(maker, Vec::new())
+                            } else {
+                                Ok(maker)
+                            };
+                        }
+                        if variant.predicate == Some(global) {
+                            return self.plain.add(Node::IsStruct(number));
+                        }
+                        number += 1;
+                    }
                 }
             }
         }
@@ -419,24 +460,38 @@ impl<'a> Comparison<'a> {
                 let arguments = self.source_values(arguments)?;
                 self.library_call(&name, arguments)
             }
-            (Some("field"), [table, key]) => {
-                let (table, name) = (self.source_value(*table)?, self.source_key(*key)?);
+            (Some("field"), [table, key]) if let Some(name) = self.source_key(*key) => {
+                let table = self.source_value(*table)?;
                 self.plain.add(Node::Field(table, name))
             }
-            (Some("set-field"), [table, key, new]) => {
-                let (table, name) = (self.source_value(*table)?, self.source_key(*key)?);
+            (Some("set-field"), [table, key, new]) if let Some(name) = self.source_key(*key) => {
+                let table = self.source_value(*table)?;
                 let new = self.source_value(*new)?;
                 self.plain.add(Node::SetField(table, name, new))
+            }
+            (Some("field" | "set-field"), _) => {
+                let arguments = self.source_values(arguments)?;
+                self.library_call(&name, arguments)
             }
             _ => Err(DIFFERENT),
         }
     }
 
-    fn source_key(&self, key: term::TermId) -> Made<String> {
+    /// Returns the name of a field, if the key is a constant symbol.
+    fn source_key(&self, key: term::TermId) -> Option<String> {
         match self.module.term(key) {
-            term::Term::Literal(Literal::Symbol(name)) => Ok(name.clone()),
-            _ => Err(DIFFERENT),
+            term::Term::Literal(Literal::Symbol(name)) => Some(name.clone()),
+            _ => None,
         }
+    }
+
+    /// Returns the library call that reads or writes a constant key. The source looks the same for a field of a struct and for a table whose keys are symbols.
+    fn field_call(&mut self, form: &str, mut arguments: Vec<NodeId>, key: &str) -> Made<NodeId> {
+        let special = self.definitions.specials.iter().find(|(_, special)| *special == form).map(|(name, _)| name.clone());
+        let key = self.source_name("symbol", key)?;
+        arguments.insert(1, self.plain.add(Node::Literal(key))?);
+        let function = self.plain.add(Node::Library(special.ok_or(DIFFERENT)?))?;
+        self.plain.call(function, arguments)
     }
 
     fn source_values(&mut self, terms: &[term::TermId]) -> Made<Vec<NodeId>> {
@@ -532,7 +587,7 @@ impl<'a> Comparison<'a> {
     /// A `match` on structs tests for one after the other, and then reads the fields.
     fn source_match(&mut self, value: term::TermId, arms: &[term::MatchArm]) -> Made<NodeId> {
         let value = self.source_value(value)?;
-        let whole = self.plain.bound(false);
+        let (whole, is_new) = self.matched(value);
         let mut result = self.plain.add(Node::Unreachable)?;
         for arm in arms.iter().rev() {
             result = match &arm.pattern {
@@ -553,10 +608,42 @@ impl<'a> Comparison<'a> {
                     let body = self.source_value(arm.body)?;
                     self.fields_of(whole, number, binders, &fields, body, result)?
                 }
-                Pattern::Symbol(_) => return Err(DIFFERENT),
+                Pattern::Test(global) => {
+                    let body = self.source_value(arm.body)?;
+                    let test = self.source_global(*global)?;
+                    let value = self.plain.add(Node::Local(whole))?;
+                    let test = self.plain.call(test, vec![value])?;
+                    self.plain.branch(test, body, result)?
+                }
+                Pattern::Symbol(name) => {
+                    let body = self.source_value(arm.body)?;
+                    let test = self.symbol_test(whole, name)?;
+                    self.plain.branch(test, body, result)?
+                }
             };
         }
-        self.plain.bind(whole, false, value, result)
+        if is_new {
+            self.plain.bind(whole, false, value, result)
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Returns the variable with the value of a `match`, and whether it is a new one.
+    fn matched(&mut self, value: NodeId) -> (Binder, bool) {
+        match self.plain.fixed_local(value) {
+            Some(known) => (known, false),
+            None => (self.plain.bound(false), true),
+        }
+    }
+
+    /// Returns the test whether a variable has this symbol.
+    fn symbol_test(&mut self, whole: Binder, name: &str) -> Made<NodeId> {
+        let symbol = self.source_name("symbol", name)?;
+        let symbol = self.plain.add(Node::Literal(symbol))?;
+        let whole = self.plain.add(Node::Local(whole))?;
+        let test = self.plain.add(Node::Library("eq?".to_string()))?;
+        self.plain.call(test, vec![whole, symbol])
     }
 
     /// Returns `(if (struct? whole) (let ((x whole.x) ...) body) other)`.
@@ -564,8 +651,11 @@ impl<'a> Comparison<'a> {
         let whole = self.plain.add(Node::Local(whole))?;
         let mut body = body;
         for (binder, name) in binders.into_iter().zip(names).rev() {
-            let field = self.plain.add(Node::Field(whole, name.clone()))?;
-            body = self.plain.bind(binder, false, field, body)?;
+            // A pattern names all fields, and reading one of a struct that nothing uses does nothing.
+            if self.plain.mentions(body, binder)? {
+                let field = self.plain.add(Node::Field(whole, name.clone()))?;
+                body = self.plain.bind(binder, false, field, body)?;
+            }
         }
         let test = self.plain.add(Node::IsStruct(number))?;
         let test = self.plain.call(test, vec![whole])?;
@@ -678,6 +768,7 @@ impl<'a> Comparison<'a> {
         let node = match self.outer_level(index) {
             Some(level) => match self.globals.get(&level) {
                 Some(global) => self.plain.add(Node::Global(*global))?,
+                None if let Some(number) = self.tests.get(&level) => self.plain.add(Node::IsStruct(*number))?,
                 None if level < self.libraries => self.plain.add(Node::Defined(level))?,
                 None => return Err(DIFFERENT),
             },
@@ -748,7 +839,7 @@ impl<'a> Comparison<'a> {
             Term::Ctor(number, ctor) => {
                 let data = self.definitions.data.get(number as usize).ok_or(DIFFERENT)?;
                 let variant = data.variants.get(ctor as usize).ok_or(DIFFERENT)?;
-                match (data.form, variant.native) {
+                match (data.form, &variant.native) {
                     (DataForm::Record, _) => {
                         let names = variant.fields.clone();
                         return self.struct_of(context, mode, &names, arguments);
@@ -759,8 +850,18 @@ impl<'a> Comparison<'a> {
                         let [first, second] = *parts.as_slice() else { return Err(DIFFERENT) };
                         return self.plain.add(Node::Pair(first, second));
                     }
-                    (DataForm::Defined, None) => return Err(DIFFERENT),
+                    (DataForm::Enum, Some(NativeForm::Part)) => {
+                        // An enum is its variant when the program runs.
+                        let parts = self.kernel_arguments(context, arguments)?;
+                        let [part] = *parts.as_slice() else { return Err(DIFFERENT) };
+                        return Ok(part);
+                    }
+                    (DataForm::Symbols, Some(NativeForm::Symbol(_))) => {
+                        let literal = self.definitions.symbol_literal(number, ctor).ok_or(DIFFERENT)?;
+                        return self.plain.add(Node::Literal(literal));
+                    }
                     (DataForm::Struct, _) => {}
+                    _ => return Err(DIFFERENT),
                 }
             }
             Term::Var(index) if self.outer_level(index).is_some_and(|level| self.casts.contains(&level)) => return self.converted(context, arguments),
@@ -838,7 +939,7 @@ impl<'a> Comparison<'a> {
         let number = self.definitions.data_of(ty).ok_or(DIFFERENT)?;
         let data = self.definitions.data.get(number as usize).ok_or(DIFFERENT)?;
         // Other data is no table when the program runs.
-        Self::require(data.form != DataForm::Defined && data.variants.len() == 1)?;
+        Self::require(data.form.is_table() && data.variants.len() == 1)?;
         Ok((number, data.params as u32))
     }
 
@@ -851,8 +952,13 @@ impl<'a> Comparison<'a> {
 
     /// A `match` on a struct is written as the same test and fields that the source has. The test is never false.
     fn kernel_match(&mut self, context: Context, value: TermId, cases: TermId) -> Made<NodeId> {
-        let (number, _) = self.kernel_struct(context, value)?;
-        let data = &self.definitions.data[number as usize];
+        let typing = self.definitions.kernel.infer(Place::Runtime, context, value)?;
+        let ty = self.definitions.kernel.exposed(context, typing.ty)?;
+        let number = self.definitions.data_of(ty).ok_or(DIFFERENT)?;
+        let data = self.definitions.data.get(number as usize).ok_or(DIFFERENT)?;
+        if matches!(data.form, DataForm::Enum | DataForm::Symbols) {
+            return self.kernel_cases(context, number, value, cases);
+        }
         Self::require(data.form == DataForm::Struct)?;
         let names = data.variants[0].fields.clone();
         let value = self.kernel_value(context, value)?;
@@ -861,10 +967,48 @@ impl<'a> Comparison<'a> {
         let arm = self.kernel_lambda(context, arm)?;
         let Node::Lambda(params, body) = self.plain.get(arm).clone() else { return Err(DIFFERENT) };
         Self::require(params.len() == names.len())?;
-        let whole = self.plain.bound(false);
+        let (whole, is_new) = self.matched(value);
         let other = self.plain.add(Node::Unreachable)?;
         let body = self.fields_of(whole, number, params, &names, body, other)?;
-        self.plain.bind(whole, false, value, body)
+        if is_new {
+            self.plain.bind(whole, false, value, body)
+        } else {
+            Ok(body)
+        }
+    }
+
+    /// Returns what a `match` on an enum does for each variant. The part of each constructor is the matched value itself.
+    fn kernel_cases(&mut self, context: Context, number: u32, value: TermId, cases: TermId) -> Made<NodeId> {
+        let value = self.kernel_value(context, value)?;
+        let (whole, is_new) = self.matched(value);
+        let count = self.definitions.data[number as usize].variants.len() as u32;
+        let mut arms = Vec::with_capacity(count as usize);
+        let mut rest = cases;
+        while let Term::Case(arm, next) = self.get(rest) {
+            let outside = self.meanings.len();
+            let (mut inside, mut body) = (context, arm);
+            while let Term::Lam(param, domain, next) = self.get(body) {
+                inside = self.definitions.kernel.extend(inside, Entry::plain(param, domain))?;
+                self.meanings.push(if param == Count::Erased {
+                    Meaning::Erased
+                } else {
+                    Meaning::Value(whole)
+                });
+                body = next;
+            }
+            let Term::Body(_, body) = self.get(body) else { return Err(DIFFERENT) };
+            let body = self.kernel_value(inside, body)?;
+            self.meanings.truncate(outside);
+            arms.push((arms.len() as u32, body));
+            rest = next;
+        }
+        Self::require(arms.len() as u32 == count)?;
+        let node = self.plain.add(Node::Cases(whole, number, arms))?;
+        if is_new {
+            self.plain.bind(whole, false, value, node)
+        } else {
+            Ok(node)
+        }
     }
 
     // The comparison
@@ -886,10 +1030,23 @@ impl<'a> Comparison<'a> {
         Ok(())
     }
 
+    /// Returns whether the accepted program reads a field here that it does not use. That is always a field of a struct, so it does nothing. In the source it could be a
+    /// strict table without that key, which is an error, so a read there is never left out.
+    fn is_unused_field(&mut self, wanted: &Node, var: Binder, value: NodeId, body: NodeId) -> Made<bool> {
+        let Node::Field(whole, name) = self.plain.get(value).clone() else { return Ok(false) };
+        if let Node::Let { value: wanted, .. } = wanted
+            && matches!(self.plain.get(*wanted), Node::Field(_, wanted) if *wanted == name)
+        {
+            return Ok(false);
+        }
+        Ok(self.plain.fixed_local(whole).is_some() && !self.plain.mentions(body, var)?)
+    }
+
     /// Compares two nodes except for their last parts, which are the result.
     fn compare_step(&mut self, source: NodeId, found: NodeId) -> Made<Option<(NodeId, NodeId)>> {
         match (self.plain.get(source).clone(), self.plain.get(found).clone()) {
             // Steps that only the accepted program has
+            (wanted, Node::Let { var, assigned: false, value, body }) if self.is_unused_field(&wanted, var, value, body)? => Ok(Some((source, body))),
             (_, Node::Call(function, arguments)) if let Some(branch) = self.shared_branch(function) => {
                 Self::require(arguments.is_empty())?;
                 Ok(Some((source, branch)))
@@ -906,6 +1063,13 @@ impl<'a> Comparison<'a> {
                 let called = self.called_by(body)?;
                 Self::require(self.plain.is_local(called, var))?;
                 Ok(Some((source, value)))
+            }
+            (_, Node::Cases(whole, number, arms)) => {
+                for (index, arm) in arms {
+                    let wanted = self.source_case(source, whole, number, index)?;
+                    self.compare(wanted, arm)?;
+                }
+                Ok(None)
             }
             (wanted, Node::If(test, then, other)) if *self.plain.get(other) == Node::Unreachable => {
                 if let Node::If(wanted_test, wanted_then, _) = wanted
@@ -970,8 +1134,16 @@ impl<'a> Comparison<'a> {
                 self.compare(value, found_value)?;
                 Ok(Some((new, found_new)))
             }
+            (Node::Field(value, name), Node::Call(..)) => {
+                let call = self.field_call("field", vec![value], &name)?;
+                Ok(Some((call, found)))
+            }
+            (Node::SetField(value, name, new), Node::Call(..)) => {
+                let call = self.field_call("set-field", vec![value, new], &name)?;
+                Ok(Some((call, found)))
+            }
             (Node::Local(var), Node::Local(found)) => {
-                Self::require(self.pairs.get(&found) == Some(&var))?;
+                Self::require(self.pairs.get(&self.plain.original(found)) == Some(&self.plain.original(var)))?;
                 Ok(None)
             }
             (Node::Library(name), found @ (Node::Defined(_) | Node::Constant(_))) => {
@@ -983,6 +1155,40 @@ impl<'a> Comparison<'a> {
                 Self::require(source == found && !matches!(wanted, Node::If(..)) && !matches!(got, Node::Library(_)))?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Returns what the source does if the variable `whole` of the accepted program is the variant `index` of the enum `number`. Each test of a `match` is then known.
+    fn source_case(&mut self, source: NodeId, whole: Binder, number: u32, index: u32) -> Made<NodeId> {
+        let Some(wanted) = self.pairs.get(&self.plain.original(whole)).copied() else { return Ok(source) };
+        let mut source = source;
+        while let Node::If(test, then, other) = *self.plain.get(source) {
+            self.plain.step()?;
+            let Some(holds) = self.known_test(test, wanted, number, index) else { break };
+            source = if holds {
+                then
+            } else {
+                other
+            };
+        }
+        Ok(source)
+    }
+
+    /// Returns what a test for a variant gives for the variant `index` of the enum `number`, or nothing if it is another test.
+    fn known_test(&mut self, test: NodeId, whole: Binder, number: u32, index: u32) -> Option<bool> {
+        let Node::Call(function, arguments) = self.plain.get(test) else { return None };
+        let count = self.definitions.data[number as usize].variants.len() as u32;
+        match (self.plain.get(*function), arguments.as_slice()) {
+            (Node::IsStruct(tested), [value]) if self.plain.is_local(*value, whole) => {
+                // The variants are the data types after the enum.
+                let position = tested.checked_sub(number + 1).filter(|position| *position < count)?;
+                Some(position == index)
+            }
+            (Node::Library(name), [value, symbol]) if name == "eq?" && self.plain.is_local(*value, whole) => {
+                let Node::Literal(symbol) = *self.plain.get(*symbol) else { return None };
+                Some(self.definitions.symbol_literal(number, index) == Some(symbol))
+            }
+            _ => None,
         }
     }
 
@@ -1034,14 +1240,14 @@ impl<'a> Comparison<'a> {
         let (Node::Call(test, whole), Node::Call(found_test, found_whole)) = (self.plain.get(source), self.plain.get(found)) else { return false };
         let ([whole], [found_whole]) = (whole.as_slice(), found_whole.as_slice()) else { return false };
         let (Node::Local(whole), Node::Local(found_whole)) = (self.plain.get(*whole), self.plain.get(*found_whole)) else { return false };
-        test == found_test && matches!(self.plain.get(*test), Node::IsStruct(_)) && self.pairs.get(found_whole) == Some(whole)
+        test == found_test && matches!(self.plain.get(*test), Node::IsStruct(_)) && self.pairs.get(&self.plain.original(*found_whole)) == Some(&self.plain.original(*whole))
     }
 }
 
 impl Definitions {
     /// Checks that the terms for the kernel do what the source says.
-    pub(super) fn check_same(&mut self, module: &Module, libraries: u32, done: &[Done]) -> Result<(), Problem> {
-        let result = match Comparison::new(self, module, libraries) {
+    pub(super) fn check_same(&mut self, module: &Module, done: &[Done]) -> Result<(), Problem> {
+        let result = match Comparison::new(self, module) {
             Ok(comparison) => comparison.check(done),
             Err(refusal) => Err((refusal, 0)),
         };

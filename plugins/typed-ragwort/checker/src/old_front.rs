@@ -159,7 +159,7 @@ impl<'a> Front<'a> {
             }
             declared.push(VariantDecl { name: variant_name, fields, maker, predicate, span: variant.span });
         }
-        self.module.types.push(TypeDecl::Enum { name, symbols, variants: declared, predicate, span: form.span });
+        self.module.types.push(TypeDecl::Enum { name, symbols, variants: declared, predicate, imported: false, span: form.span });
         Ok(())
     }
 
