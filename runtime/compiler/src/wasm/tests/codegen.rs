@@ -1802,6 +1802,41 @@ fn calls_of_known_case_lambdas_pick_their_clause_at_compile_time() {
 }
 
 #[test]
+fn calls_of_unknown_case_lambdas_find_the_clause_without_the_runtime() {
+    // `(case-lambda [(x) (+ x 1)] [(x y) (+ x y)] [(x y z) (raise z)])` in a module variable, whose value no call knows.
+    fn stored<'gc>() -> Core<'gc> {
+        let raises = Core::Intrinsic(Prim::Request(crate::front::Request::Raise), vec![var(76)], None);
+        set_slot(0, case_lambda(vec![
+            clause(&[71], None, prim(Intrinsic::Add, vec![var(71), q(1)])),
+            clause(&[72, 73], None, prim(Intrinsic::Add, vec![var(72), var(73)])),
+            clause(&[74, 75, 76], None, raises),
+        ]))
+    }
+    fn call<'gc>(args: &[i64]) -> Core<'gc> {
+        app(slot(0, false), args.iter().map(|&arg| q(arg)).collect())
+    }
+    /// Runs `body` after the assignment, and returns the result with the number of questions to the runtime.
+    fn run(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> (Seen, u32) {
+        let arena = Arena::new(1 << 26, 0);
+        arena.mutate(|mc| {
+            let (_, compiled) = both_with(mc, &build(mc), clauses_kept());
+            let compiled = compiled.expect("it compiles");
+            let mut loaded = Loaded::new(mc, &compiled, SLICE);
+            CALL_TARGETS.with(|calls| calls.set(0));
+            let (result, _) = loaded.run_root();
+            (loaded.seen(result), CALL_TARGETS.with(std::cell::Cell::get))
+        })
+    }
+    assert_eq!(run(|_| let_(vec![(70, stored())], prim(Intrinsic::Add, vec![call(&[5]), call(&[20, 30])]))), (Seen::Fixnum(56), 0));
+    // A tail call, and a raise that the caller's guard catches.
+    assert_eq!(run(|_| let_(vec![(70, stored())], call(&[20, 30]))), (Seen::Fixnum(50), 0));
+    let caught = run(|_| let_(vec![(70, stored())], guarded(77, prim(Intrinsic::Add, vec![call(&[1, 2, 3]), q(1)]), prim(Intrinsic::Add, vec![var(77), q(100)]))));
+    assert_eq!(caught, (Seen::Fixnum(103), 0));
+    // The runtime refuses a call that no clause takes.
+    assert_eq!(run(|_| let_(vec![(70, stored())], call(&[1, 2, 3, 4]))), (Seen::Raised("arity"), 1));
+}
+
+#[test]
 fn guards_and_pinned_mutations_agree_with_the_vm() {
     use crate::front::Request;
     use crate::front::{Guard, Place};

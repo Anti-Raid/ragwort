@@ -213,6 +213,33 @@ fn closures_made_on_bytecode_get_the_native_variant() {
     }
 }
 
+/// The clauses of `pick` that call nothing get a native variant each. The closure is from before the swap.
+#[test]
+fn clauses_made_on_bytecode_get_native_variants() {
+    let mut scripts = Scripts::noting(
+        "(provide warm pick uses each uses-pick)
+         (define (each n) (pick n) (pick n n) (pick n n 1))
+         (define (uses-pick n) (uses pick))
+         (define pick (case-lambda ((x) (+ x 1)) ((x y) (list (warm (lambda (z) z)) y)) ((x y z) (if (eq? z 0) (raise 'zero) (+ x (+ y z))))))
+         (define (uses f) (let ((kept (list 'kept))) (list (f 1) (f 1 2) (f 1 2 3) (guard (e (#t (list e kept))) (list (f 1 2 0) kept)) kept)))",
+    );
+    let expected = scripts.bot("(uses pick)");
+    scripts.settle("(warm each)");
+    scripts.settle("(warm uses-pick)");
+    let closure = scripts.loader.last("(require bot)\npick");
+    let host = scripts.loader.runtime.host().expect("memory");
+    let first = host.read_root(&closure).expect("a root").view_cells::<objects::WasmCaseClosure>().expect("sound memory").expect("a case-lambda").table_base();
+    let natives = host.base().view_record_at::<records::Window>(host.base().addresses().stack_window).expect("the window").natives();
+    for (slot, native) in (first..).zip([true, false, true]) {
+        let item = host.base().view().expect("memory").half(u64::from(natives) + 4 * u64::from(slot)).expect("an item");
+        assert_eq!(item != 0, native, "slot {slot}");
+    }
+    for _ in 0..2 {
+        assert_eq!(scripts.bot("(uses pick)"), expected);
+        scripts.loader.runtime.collect().expect("a collection");
+    }
+}
+
 #[test]
 fn a_new_function_in_the_slot_of_a_dead_one_has_no_native_variant() {
     let mut scripts = Scripts::noting("(provide warm current) (define (current) (handler))");

@@ -219,6 +219,10 @@ pub const WASM_CLOSURE_ARITY: usize = objects::WasmClosure::ARITY.index();
 pub const WASM_CLAUSES: ObjectLayout = ObjectLayout::of::<objects::WasmClauses>();
 /// Layout of a [`objects::WasmCaseClosure`].
 pub const WASM_CASE_CLOSURE: ObjectLayout = ObjectLayout::of::<objects::WasmCaseClosure>();
+/// Field index of [`objects::WasmCaseClosure`]'s `table_base` word.
+pub const WASM_CASE_CLOSURE_BASE: usize = objects::WasmCaseClosure::TABLE_BASE.index();
+/// Field index of [`objects::WasmCaseClosure`]'s `clauses` word.
+pub const WASM_CASE_CLOSURE_CLAUSES: usize = objects::WasmCaseClosure::CLAUSES.index();
 /// Layout of a [`objects::WasmWinder`].
 pub const WASM_WINDER: ObjectLayout = ObjectLayout::of::<objects::WasmWinder>();
 /// Field index of [`objects::WasmWinder`]'s `before` thunk.
@@ -247,6 +251,8 @@ const _: () = {
     assert!(BOX_VALUE < BOX.fields as usize);
     assert!(WASM_CLOSURE_FUNC < WASM_CLOSURE.fields as usize);
     assert!(WASM_CLOSURE_ARITY < WASM_CLOSURE.fields as usize && WASM_CLOSURE.items);
+    assert!(WASM_CASE_CLOSURE_BASE < WASM_CASE_CLOSURE.fields as usize);
+    assert!(WASM_CASE_CLOSURE_CLAUSES < WASM_CASE_CLOSURE.fields as usize && WASM_CLAUSES.items);
     assert!(WASM_WINDER_BEFORE < WASM_WINDER.fields as usize);
     assert!(WASM_WINDER_AFTER < WASM_WINDER.fields as usize);
     assert!(WASM_WINDER_PARENT < WASM_WINDER.fields as usize);

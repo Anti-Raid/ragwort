@@ -3,6 +3,7 @@
 
 use super::support::{Loader, Outcome, runtime};
 use crate::host::{Fault, PrintMode};
+use ragwort_wasm_engine::layout::WORK_PER_FUEL;
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 32 << 20;
@@ -336,6 +337,26 @@ fn records_that_returned_are_not_kept_by_the_next_capture() {
          (turn 2000)"
     );
     assert_eq!(printed(&mut loader, &source), "2000");
+}
+
+/// A `call/cc` that is only left early becomes a jump, also when the call that leaves it is an operand of a library procedure. It costs no more work than if
+/// a variable held that operand.
+#[test]
+fn an_exit_inside_an_operand_captures_nothing() {
+    const FUEL: u64 = 1 << 20;
+    const LEAVE: &str = "(if (odd? n) (k n) 1)";
+    let mut loader = Loader::scheme(HEAP);
+    for operation in ["+", "-", "quotient", "eqv?", "other", "rg/intr +"] {
+        let mut spent = Vec::new();
+        for step in [format!("({operation} 7 {LEAVE})"), format!("(- 0 ({operation} (* n 2) (k n)))"), format!("(let ((x {LEAVE})) ({operation} 7 x))")] {
+            let source = format!("(require scheme) (define (go n) (if (= n 0) 'done (begin (set! kept (call/cc (lambda (k) {step}))) (go (- n 1))))) (define kept #f) (define other #f) (set! other list) go");
+            let procedure = loader.last(&source);
+            loader.call(&procedure, &[10_000], FUEL).expect("enough fuel");
+            let left = loader.runtime.host().expect("memory").base().work_left().expect("memory");
+            spent.push(FUEL * WORK_PER_FUEL - left);
+        }
+        assert!(spent[0].max(spent[1]) <= spent[2] + spent[2] / 10, "{operation}: {spent:?}");
+    }
 }
 
 /// Compiled code pauses for the collector with any amount of fuel, also with what a new runtime has. The throws of this loop never collect

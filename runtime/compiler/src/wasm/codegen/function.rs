@@ -1096,9 +1096,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         result
     }
 
-    /// Emits the part of a call of an unknown procedure that needs no record: if `inst` calls a closure of exactly this arity whose function has a
-    /// native variant, the code runs that variant and goes on at `next`. For any other procedure it only leaves the table slot of a closure of this arity in
-    /// `scratch.record`, or 0, for [`Emitter::call_checked`]. Returns whether it emitted this.
+    /// Emits the part of a call of an unknown procedure that needs no record: if `inst` calls a closure or a `case-lambda` clause of exactly this arity whose
+    /// function has a native variant, the code runs that variant and goes on at `next`. For any other procedure it only leaves the table slot of a function of
+    /// this arity in `scratch.record`, or 0, for [`Emitter::call_checked`]. Returns whether it emitted this.
     ///
     /// If the callee raises, or returns several values where one is wanted, `status` holds what to raise and `wide` the raised value. The record is written after
     /// all then, so a guard and a traceback see this call.
@@ -1123,12 +1123,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_const(0).local_tee(entry).local_set(status);
         code.block(BlockType::Empty);
         self.convention.paths.is_object(code, procedure, WASM_CLOSURE);
-        code.i32_eqz().br_if(0);
+        code.if_(BlockType::Empty);
         self.convention.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);
-        code.i64_const(args.len() as i64).i64_ne().br_if(0);
+        code.i64_const(args.len() as i64).i64_ne().br_if(1);
         let func = u64::from(WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC));
         self.convention.paths.object_address(code, procedure);
-        code.i32_load(self.memarg32(func)).local_tee(entry);
+        code.i32_load(self.memarg32(func)).local_set(entry).else_();
+        let clause = self.helper(Helper::Path(ragwort_wasm_inline::Helper::CaseTarget(args.len() as u32))).expect("a helper of one value");
+        code.local_get(procedure).call(clause).i32_wrap_i64().local_tee(entry).i32_eqz().br_if(1).end();
+        code.local_get(entry);
         code.i32_const(2).i32_shl().global_get(self.convention.paths.window).i32_load(self.memarg32(u64::from(WINDOW_NATIVES))).i32_add();
         code.i32_load(self.memarg32(0)).local_tee(status);
         code.i32_eqz().br_if(0);

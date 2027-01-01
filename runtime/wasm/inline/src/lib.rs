@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use ragwort_common_core::gc::Value;
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
-    Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BOXED_FLONUM, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
+    Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REQUIRED_MASK, BOX, BOX_VALUE, BOXED_FLONUM, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
     CONSTANT_TAG, CURSOR_OFFSET_SHIFT, CURSOR_TAG, CURSOR_TEXT_SHIFT, ERR_NOT_FOUND, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH,
     FALSE, FALSE_IDS, FIXNUM_MASK, FLAT_CHARS_BITS, FLAT_HASH_SHIFT, FLAT_INTERNED, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT,
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
@@ -24,7 +24,8 @@ use ragwort_wasm_layout::{
     RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_META, SHAPE_PAIRS, SHAPE_PARENT, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
     SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_META, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
-    TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_SHAPED_ROOM, TABLE_STILL, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
+    TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_SHAPED_ROOM, TABLE_STILL, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE,
+    WASM_CASE_CLOSURE_BASE, WASM_CASE_CLOSURE_CLAUSES, WASM_CLAUSES, WASM_CLOSURE,
     WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
     kind_of_constant, kind_of_type_in, kind_types_in,
 };
@@ -105,6 +106,8 @@ const NULL: i64 = Value::NULL.to_bits() as i64;
 pub const MAX_INLINE_UPVALUES: u32 = 8;
 /// The most items of a vector, or keys of a table, that compiled code allocates inline.
 pub const MAX_INLINE_ITEMS: usize = 16;
+/// The most clauses of a `case-lambda` that [`FastPaths::case_target`] looks at. The search is not charged, so a script must not be able to make it long.
+pub const MAX_CASE_CLAUSES: i32 = 8;
 /// The most values, kept values and arguments together, that a site passes to a [`Helper`]. A site with more does the work itself,
 /// so a module holds only a few of these functions.
 pub const MAX_SHARED_VALUES: usize = 32;
@@ -404,6 +407,21 @@ pub enum Helper {
     /// Compares two strings. Its parameters are the strings. It returns a boolean, or `Value::BROKEN` for other values and for a long string that
     /// is not interned.
     SameString,
+    /// Returns the table slot that a call of a procedure with `.0` arguments enters if it is a `case-lambda`, or 0. See [`FastPaths::case_target`].
+    CaseTarget(u32),
+}
+
+/// The locals that [`FastPaths::case_target`] overwrites.
+#[derive(Clone, Copy, Debug)]
+pub struct CaseLocals {
+    /// An `i32`, which gets the result.
+    pub slot: u32,
+    /// An `i32`.
+    pub item: u32,
+    /// An `i64`.
+    pub clauses: u32,
+    /// An `i64`.
+    pub entry: u32,
 }
 
 /// An operation of [`Helper::Float`].
@@ -486,7 +504,7 @@ impl Helper {
             Helper::Float(op) => op.operands(),
             Helper::Fixnums(_) | Helper::ViewShape | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
-            Helper::TableLength | Helper::TableMeta | Helper::StringLength => 1,
+            Helper::TableLength | Helper::TableMeta | Helper::StringLength | Helper::CaseTarget(_) => 1,
         }
     }
 
@@ -826,9 +844,43 @@ impl FastPaths {
             Helper::CursorAfter => paths.cursor_after(&mut code, wide),
             Helper::Same => paths.same(&mut code),
             Helper::SameString => paths.same_string(&mut code),
+            Helper::CaseTarget(count) => {
+                paths.case_target(&mut code, 0, count, CaseLocals { slot: paths.scratch, item: cell, clauses: paths.result, entry: wide });
+                code.local_get(paths.scratch).i64_extend_i32_u();
+            }
         }
         code.end();
         function
+    }
+
+    /// Sets `locals.slot` to the table slot of the clause that a call of `procedure` with `count` arguments runs, if `procedure` is a `case-lambda` and the
+    /// clause takes exactly `count` parameters. Sets it to 0 if the runtime has to answer: for any other procedure, if the first clause that may take the
+    /// arguments has optional or rest parameters, and if none of the first [`MAX_CASE_CLAUSES`] clauses takes them.
+    pub fn case_target(&self, code: &mut InstructionSink<'_>, procedure: u32, count: u32, locals: CaseLocals) {
+        let CaseLocals { slot, item, clauses, entry } = locals;
+        // The clauses that are left to look at.
+        let left = slot;
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.is_object(code, procedure, WASM_CASE_CLOSURE);
+        code.i32_eqz().br_if(0);
+        self.object_field(code, procedure, WASM_CASE_CLOSURE, WASM_CASE_CLOSURE_CLAUSES);
+        code.local_tee(clauses).i64_eqz().br_if(0);
+        self.member_header(code, clauses);
+        code.local_tee(item);
+        Self::item_count(code, self.memarg(0));
+        code.local_tee(left).i32_const(MAX_CASE_CLAUSES).local_get(left).i32_const(MAX_CASE_CLAUSES).i32_lt_u().select().local_set(left);
+        code.loop_(BlockType::Empty);
+        code.local_get(left).i32_eqz().br_if(1);
+        code.local_get(item).i64_load(self.memarg(WASM_CLAUSES.items_offset())).local_tee(entry);
+        code.i64_const(32).i64_shr_u().i64_const(i64::from(count)).i64_eq().if_(BlockType::Empty);
+        self.object_field(code, procedure, WASM_CASE_CLOSURE, WASM_CASE_CLOSURE_BASE);
+        code.local_get(entry).i64_add().i32_wrap_i64().local_set(slot).br(3).end();
+        // The first clause that fits takes the call, so one with optional or rest parameters must not be passed over.
+        code.local_get(entry).i64_const(32).i64_shr_u().local_tee(entry).i64_const(i64::from(ARITY_REQUIRED_MASK)).i64_gt_u();
+        code.local_get(entry).i64_const(i64::from(ARITY_REQUIRED_MASK)).i64_and().i64_const(i64::from(count)).i64_le_u().i32_and().br_if(1);
+        code.local_get(item).i32_const(8).i32_add().local_set(item);
+        code.local_get(left).i32_const(1).i32_sub().local_set(left).br(0).end().end();
+        code.i32_const(0).local_set(slot).end();
     }
 
     /// Emits the body of [`Helper::TableOfType`].

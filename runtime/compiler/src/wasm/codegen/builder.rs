@@ -336,16 +336,10 @@ impl Builder {
         // The native variants follow the regions, one for each function that a call runs natively. The runtime finds the variant of a
         // closure's function by its table slot, for the calls that do not know their callee.
         let mut called = vec![false; program.functions.len()];
-        // A form made from bytecode does not make the closures of its functions, so this goes by the functions. The later clauses of a `case-lambda` have no
-        // closure of their own.
+        // A form made from bytecode does not make the closures of its functions, so this goes by the functions. Each clause of a `case-lambda` is one.
         let mut closed = Vec::with_capacity(program.functions.len());
         for (index, function) in program.functions.iter().enumerate() {
-            closed.push(plan.known.may_be_native(index) && !function.takes_none && function.more.is_empty() && plan.arities[index] <= PARAMS_MAX);
-        }
-        for function in program.functions.iter() {
-            for &clause in function.more.iter() {
-                closed[clause as usize] = false;
-            }
+            closed.push(plan.known.may_be_native(index) && !function.takes_none && plan.arities[index] <= PARAMS_MAX);
         }
         for (called, &closed) in called.iter_mut().zip(&closed) {
             *called = closed;
@@ -363,6 +357,7 @@ impl Builder {
                     && let Some(&value) = args.first()
                     && let Some(stored) = plan.known.closure(index, value)
                     && !closed[stored as usize]
+                    && !program.functions[stored as usize].more.iter().any(|&clause| closed[clause as usize])
                 {
                     plan.framed.insert(*slot);
                 }

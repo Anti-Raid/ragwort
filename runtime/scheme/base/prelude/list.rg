@@ -83,7 +83,10 @@
                            (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) backwards))
                            (onto backwards ys)))))
       (each xs '()))))
-(define append (lambda lists (rg/intr/apply append lists)))
+(define append
+  (case-lambda
+    ((xs ys) (rg/intr append xs ys))
+    (lists (rg/intr/apply append lists))))
 (define list-tail (lambda (xs k) (rg/intr list-tail xs k)))
 (define list-ref (lambda (xs k) (rg/intr list-ref xs k)))
 (define memq (lambda (x xs) (rg/intr memq x xs)))

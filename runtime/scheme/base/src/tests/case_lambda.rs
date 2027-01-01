@@ -116,6 +116,74 @@ fn a_call_that_no_clause_takes_is_an_arity_error() {
     assert_eq!(raised("(define k (case-lambda [(a b) a] [(a b c . more) more])) (k 1)"), "k: wrong number of arguments (expected at least 2, got 1)");
 }
 
+/// Compiled code looks for the clause itself. It must pick the one that the runtime and bytecode pick, for a call that goes on with the result, a tail call and
+/// a call in a guard.
+#[test]
+fn a_call_of_an_unknown_procedure_runs_the_same_clause_on_both_tiers() {
+    let text = "
+        (define procedures (list
+          (cons 'plain (case-lambda [(a) (list 'one a)] [(a b) (list 'two a b)] [(a b c d e f) (list 'six a f)]))
+          (cons 'rest-first (case-lambda [(a . more) (list 'rest a more)] [(a b) 'never] [() 'none]))
+          (cons 'rest-later (case-lambda [(a b c) (list 'three c)] [(a b . more) (list 'more b more)] [(a b c d) 'never] [(a) (list 'one a)]))
+          (cons 'only-rest (case-lambda [all (list 'all all)]))
+          (cons 'long (case-lambda [(a b c d e f g) (list 'seven g)] [(a b) (list 'two b)]))
+          (cons 'many (case-lambda [(a b c d e f g h) 8] [(a b c d e f g h i) 9] [(a b c d e f g h i j) 10] [(a b c d e f g h i j k) 11] [(a b c d e f g h i j k l) 12]
+                                   [() 'none] [(a b c d e f) 'six] [(a b c d e) 'five] [(a) (list 'ninth a)] [(a b . more) (list 'tenth more)]))
+          (cons 'captures (let ((n 10)) (case-lambda [() n] [(by) (set! n (+ n by)) n] [(a b) (list n a b)])))
+          (cons 'raises (case-lambda [(a) (raise (list 'raised a))] [(a b) (car a)] [(a b c) (values a b c)] [() (values)]))
+          (cons 'calls (case-lambda [(a) (list (call list a) a)] [(a b) (call (lambda (x) (list x a)) b)]))))
+        (define call #f)
+        (set! call (lambda (f x) (f x)))
+        (define (kind e) (if (error-object? e) (error-object-kind e) e))
+        (define made
+          (list (lambda (f) (cons 'ran (f))) (lambda (f) (cons 'ran (f 1))) (lambda (f) (cons 'ran (f 1 2))) (lambda (f) (cons 'ran (f 1 2 3)))
+                (lambda (f) (cons 'ran (f 1 2 3 4))) (lambda (f) (cons 'ran (f 1 2 3 4 5 6))) (lambda (f) (cons 'ran (f 1 2 3 4 5 6 7)))))
+        (define tail
+          (list (lambda (f) (f)) (lambda (f) (f 1)) (lambda (f) (f 1 2)) (lambda (f) (f 1 2 3)) (lambda (f) (f 1 2 3 4)) (lambda (f) (f 1 2 3 4 5 6))
+                (lambda (f) (f 1 2 3 4 5 6 7))))
+        (define guarded
+          (list (lambda (f) (guard (e (#t (list 'in (kind e)))) (cons 'ran (f 1)))) (lambda (f) (guard (e (#t (list 'in (kind e)))) (cons 'ran (f 1 2))))))
+        (define (try caller f) (guard (e (#t (list 'caught (kind e)))) (call-with-values (lambda () (caller f)) list)))
+        (map (lambda (named) (cons (car named) (map (lambda (callers) (map (lambda (caller) (try caller (cdr named))) callers)) (list made tail guarded)))) procedures)";
+    let written = lite::on_both(text);
+    for expected in [
+        "(plain ((caught arity) ((ran one 1)) ((ran two 1 2)) (caught arity) (caught arity) ((ran six 1 6)) (caught arity))",
+        "(rest-first (((ran . none)) ((ran rest 1 ())) ((ran rest 1 (2)))",
+        "(rest-later ((caught arity) ((ran one 1)) ((ran more 2 ())) ((ran three 3)) ((ran more 2 (3 4)))",
+        "(long ((caught arity) (caught arity) ((ran two 2)) (caught arity) (caught arity) (caught arity) ((ran seven 7)))",
+        "(many (((ran . none)) ((ran ninth 1)) ((ran tenth ())) ((ran tenth (3)))",
+        "(raises ((caught value-count) (caught (raised 1)) (caught wrong-type) (caught value-count)",
+        "(() (caught (raised 1)) (caught wrong-type) (1 2 3)",
+        "(((in (raised 1))) ((in wrong-type))))",
+    ] {
+        assert!(written.contains(expected), "{expected}\n{written}");
+    }
+}
+
+/// These procedures have a clause for two arguments, so that a call through a variable makes no list.
+#[test]
+fn arithmetic_through_a_variable_gives_what_a_direct_call_gives() {
+    let mut directly = String::new();
+    let mut unknown = String::new();
+    let cases = [
+        ("+ - * / = < > <= >= bitwise-and bitwise-ior bitwise-xor", ["1 2", "2 1", "2 2", "2.5 1", "1 'a", "'a 1", "1", "", "3 2 1", "1 2 3 'a"].as_slice()),
+        ("string=? string<? string>? string<=? string>=? string-append", ["\"a\" \"b\"", "\"b\" \"b\"", "\"a\" 1", "1 \"a\"", "\"a\"", "", "\"a\" \"b\" \"c\""].as_slice()),
+        ("append", ["'(1) '(2)", "'() 5", "5 '(1)", "'(1 . 2) '(3)", "'(1)", "", "'(1) '(2) '(3)"].as_slice()),
+    ];
+    for (names, arguments) in cases {
+        for name in names.split(' ') {
+            for arguments in arguments {
+                directly.push_str(&format!("(try (lambda () ({name} {arguments})))\n"));
+                unknown.push_str(&format!("(try (lambda () ((vector-ref (vector {name}) 0) {arguments})))\n"));
+            }
+        }
+    }
+    let text = |calls: &str| {
+        format!("(define (try thunk) (guard (e (#t (list (error-object-kind e) (error-object-message e) (error-object-irritants e)))) (thunk))) (define (id x) x) (list {})", calls.replace("(vector-ref (vector ", "(vector-ref (id (vector ").replace(") 0)", ")) 0)"))
+    };
+    assert_eq!(lite::on_both(&text(&unknown)), lite::on_both(&text(&directly)));
+}
+
 #[test]
 fn a_later_clause_runs_in_a_frame_of_its_own() {
     // A traceback names the procedure and the line in the clause that ran.

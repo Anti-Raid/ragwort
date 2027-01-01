@@ -17,6 +17,8 @@
 //! join procedure, and a call of it that leaves guards is wrapped in [`Node::Outside`]. Contification turns the joins and the carried
 //! lambdas into jumps.
 //!
+//! An exit in an operand, as in `(+ 1 (k x))`, first gets a statement position: the operand is bound to a variable (see [`L2::name_operands`]).
+//!
 //! Soundness: no mark, handler or winder can come between the call and its body without a lambda that is not carried, so the
 //! continuation is never called after the body returns, or twice.
 
@@ -35,9 +37,14 @@ impl<'id> L2<'id, '_> {
         // The lambdas bound by a `let` and read once, as candidates for an operand that is a variable.
         let mut reads: HashMap<Var, usize> = HashMap::default();
         let mut bound = HashMap::default();
+        let mut assigned = HashSet::default();
         for id in self.deep(root) {
             match self[id] {
-                Node::Ref(var) | Node::Set(var, _) => *reads.entry(var).or_default() += 1,
+                Node::Ref(var) => *reads.entry(var).or_default() += 1,
+                Node::Set(var, _) => {
+                    *reads.entry(var).or_default() += 1;
+                    assigned.insert(var);
+                }
                 Node::Let(binds, _) => {
                     for &bind in &self[binds] {
                         if let Bind::Val(var, init) = bind
@@ -62,6 +69,7 @@ impl<'id> L2<'id, '_> {
             let escape = self[function.params][0];
             let exits = Exits { own: escape, outer: &escapes };
             let breaking = exits.breaking(self, function.body);
+            self.name_operands(function.body, exits, &breaking, &assigned, supply);
             let Some(carried) = Check::carried(self, exits, function.body, &breaking) else { continue };
             let mut rewrite = Rewrite { tree: &mut *self, supply: &mut *supply, exits, breaking: &breaking, carried: &carried };
             rewrite.run(function.body);
@@ -139,6 +147,56 @@ impl<'id> L2<'id, '_> {
             lambda
         };
         Some((function, lambda))
+    }
+}
+
+impl<'id> L2<'id, '_> {
+    /// Binds the operands of each operation and call in `body` to variables, up to the last operand that contains an exit call:
+    ///
+    /// ```text
+    /// (+ (f) (if (bad? x) (k #f) x) (g))   =>   (let ((a (f)) (b (if (bad? x) (k #f) x))) (+ a b (g)))
+    /// ```
+    ///
+    /// The operands keep their order. Constants, lambdas and variables that no code assigns stay where they are, since it does not matter when they are read.
+    fn name_operands(&mut self, body: Id<'id>, exits: Exits<'_>, breaking: &HashSet<Id<'id>>, assigned: &HashSet<Var>, supply: &mut Supply) {
+        let nodes: Vec<Id<'id>> = self.deep(body).filter(|id| breaking.contains(id)).collect();
+        for id in nodes {
+            if exits.leaves(self, id).is_some() {
+                continue;
+            }
+            let (callee, args) = match self[id] {
+                Node::App(callee, args) => (Some(callee), args),
+                Node::Intrinsic(Prim::Request(_), _) | Node::ApplyIntrinsic(Prim::Request(_), _) => continue,
+                Node::Intrinsic(_, args) | Node::ApplyIntrinsic(_, args) => (None, args),
+                _ => continue,
+            };
+            let mut operands: Vec<Id<'id>> = callee.into_iter().chain(self[args].iter().copied()).collect();
+            let Some(last) = operands.iter().rposition(|&operand| breaking.contains(&operand) && !matches!(self[operand], Node::Lambda(_))) else { continue };
+            self.at(self.site(id));
+            let mut binds = Vec::new();
+            for operand in &mut operands[..=last] {
+                let stays = match self[*operand] {
+                    Node::Quote(_) | Node::Lambda(_) => true,
+                    Node::Ref(var) => !assigned.contains(&var),
+                    _ => false,
+                };
+                if !stays {
+                    let var = supply.fresh_var();
+                    binds.push(Bind::Val(var, *operand));
+                    *operand = self.add(Node::Ref(var));
+                }
+            }
+            let first = usize::from(callee.is_some());
+            let args = self.list(operands[first..].iter().copied());
+            let node = match self[id] {
+                Node::Intrinsic(prim, _) => Node::Intrinsic(prim, args),
+                Node::ApplyIntrinsic(prim, _) => Node::ApplyIntrinsic(prim, args),
+                _ => Node::App(operands[0], args),
+            };
+            let operation = self.add(node);
+            let binds = self.list(binds);
+            self.set(id, Node::Let(binds, operation));
+        }
     }
 }
 

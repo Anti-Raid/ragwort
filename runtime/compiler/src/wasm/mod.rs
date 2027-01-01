@@ -10,7 +10,7 @@
 
 use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
-use ragwort_wasm_inline::{FastPaths, Import};
+use ragwort_wasm_inline::{CaseLocals, FastPaths, Import};
 use ragwort_wasm_layout::{
     INTERPRET_CALLS,
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
@@ -638,12 +638,21 @@ impl Convention {
     }
 
     /// Returns the function that makes the calls of [`Convention::call_procedure`] with `arguments` arguments that are no call of a
-    /// closure of that arity. Its parameters are the procedure and the arguments.
+    /// closure of that arity. Its parameters are the procedure and the arguments. It finds the clause of most `case-lambda` procedures itself.
     pub fn call_helper(&self, arguments: u32) -> Function {
         let convention = self.with_scratch(arguments + 1);
         let locals: Vec<u32> = (1..=arguments).collect();
         let mut function = Function::new(Scratch::LOCALS);
         let mut code = function.instructions();
+        if arguments <= PARAMS_MAX {
+            let Scratch { address: item, record: slot, link: clauses, value: entry, .. } = convention.scratch;
+            convention.paths.case_target(&mut code, 0, arguments, CaseLocals { slot, item, clauses, entry });
+            code.local_get(slot).if_(BlockType::Empty);
+            for local in 0..=arguments {
+                code.local_get(local);
+            }
+            code.local_get(slot).return_call_indirect(convention.table, convention.types.calls[arguments as usize]).end();
+        }
         convention.call_other(&mut code, 0, &locals);
         code.unreachable().end();
         function

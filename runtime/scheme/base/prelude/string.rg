@@ -5,7 +5,10 @@
 
 (define string? (lambda (x) (rg/intr string? x)))
 (define string-length (lambda (s) (rg/intr string-length s)))
-(define string-append (lambda xs (rg/intr/apply string-append xs)))
+(define string-append
+  (case-lambda
+    ((s t) (rg/intr string-append s t))
+    (xs (rg/intr/apply string-append xs))))
 ; `to-string` returns `x` as `display` writes it. The library has no printer of its own, so it writes with the arena's printer.
 (define to-string (lambda (x) #~"{x}"))
 (define substring
@@ -13,11 +16,26 @@
     ((s start) (rg/intr substring s start))
     ((s start end) (rg/intr substring s start end))))
 (define string-ref (lambda (s k) (rg/intr string-ref s k)))
-(define string=? (lambda (s . ss) (rg/intr/apply string=? s ss)))
-(define string<? (lambda (s . ss) (rg/intr/apply string<? s ss)))
-(define string>? (lambda (s . ss) (rg/intr/apply string>? s ss)))
-(define string<=? (lambda (s . ss) (rg/intr/apply string<=? s ss)))
-(define string>=? (lambda (s . ss) (rg/intr/apply string>=? s ss)))
+(define string=?
+  (case-lambda
+    ((s t) (rg/intr string=? s t))
+    ((s . ss) (rg/intr/apply string=? s ss))))
+(define string<?
+  (case-lambda
+    ((s t) (rg/intr string<? s t))
+    ((s . ss) (rg/intr/apply string<? s ss))))
+(define string>?
+  (case-lambda
+    ((s t) (rg/intr string>? s t))
+    ((s . ss) (rg/intr/apply string>? s ss))))
+(define string<=?
+  (case-lambda
+    ((s t) (rg/intr string<=? s t))
+    ((s . ss) (rg/intr/apply string<=? s ss))))
+(define string>=?
+  (case-lambda
+    ((s t) (rg/intr string>=? s t))
+    ((s . ss) (rg/intr/apply string>=? s ss))))
 (define string->list
   (case-lambda
     ((s) (rg/intr string->list s))

@@ -6,42 +6,72 @@
 ; A call of `+`, `-`, `*` or `bitwise-and` with three fixnums adds (or subtracts, multiplies, masks) two at a time, which compiled
 ; code does inline and which gives the same answer; with other numbers, three arguments go to the intrinsic directly. Any other
 ; count takes the `xs` clause, which cp0 integrates as before, so the results and errors of the intrinsic stay.
+;
+; These and the comparisons have a clause of two arguments, so a call through a variable, such as `(f a b)` where `f` is `<`, makes no list.
 (define +
   (case-lambda
+    ((x y) (rg/intr + x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr + (rg/intr + x y) z))
            (else (rg/intr + x y z))))
     (xs (rg/intr/apply + xs))))
 (define -
   (case-lambda
+    ((x y) (rg/intr - x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr - (rg/intr - x y) z))
            (else (rg/intr - x y z))))
     (xs (rg/intr/apply - xs))))
 (define *
   (case-lambda
+    ((x y) (rg/intr * x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr * (rg/intr * x y) z))
            (else (rg/intr * x y z))))
     (xs (rg/intr/apply * xs))))
-(define / (lambda xs (rg/intr/apply / xs)))
-(define = (lambda (x . xs) (rg/intr/apply = x xs)))
-(define < (lambda (x . xs) (rg/intr/apply < x xs)))
-(define > (lambda (x . xs) (rg/intr/apply > x xs)))
-(define <= (lambda (x . xs) (rg/intr/apply <= x xs)))
-(define >= (lambda (x . xs) (rg/intr/apply >= x xs)))
+(define /
+  (case-lambda
+    ((x y) (rg/intr / x y))
+    (xs (rg/intr/apply / xs))))
+(define =
+  (case-lambda
+    ((x y) (rg/intr = x y))
+    ((x . xs) (rg/intr/apply = x xs))))
+(define <
+  (case-lambda
+    ((x y) (rg/intr < x y))
+    ((x . xs) (rg/intr/apply < x xs))))
+(define >
+  (case-lambda
+    ((x y) (rg/intr > x y))
+    ((x . xs) (rg/intr/apply > x xs))))
+(define <=
+  (case-lambda
+    ((x y) (rg/intr <= x y))
+    ((x . xs) (rg/intr/apply <= x xs))))
+(define >=
+  (case-lambda
+    ((x y) (rg/intr >= x y))
+    ((x . xs) (rg/intr/apply >= x xs))))
 (define expt (lambda (z w) (rg/intr expt z w)))
 (define quotient (lambda (n m) (rg/intr quotient n m)))
 (define remainder (lambda (n m) (rg/intr remainder n m)))
 (define modulo (lambda (n m) (rg/intr modulo n m)))
 (define bitwise-and
   (case-lambda
+    ((x y) (rg/intr bitwise-and x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr bitwise-and (rg/intr bitwise-and x y) z))
            (else (rg/intr bitwise-and x y z))))
     (xs (rg/intr/apply bitwise-and xs))))
-(define bitwise-ior (lambda ns (rg/intr/apply bitwise-ior ns)))
-(define bitwise-xor (lambda ns (rg/intr/apply bitwise-xor ns)))
+(define bitwise-ior
+  (case-lambda
+    ((x y) (rg/intr bitwise-ior x y))
+    (ns (rg/intr/apply bitwise-ior ns))))
+(define bitwise-xor
+  (case-lambda
+    ((x y) (rg/intr bitwise-xor x y))
+    (ns (rg/intr/apply bitwise-xor ns))))
 (define bitwise-not (lambda (n) (rg/intr bitwise-not n)))
 (define arithmetic-shift (lambda (n count) (rg/intr arithmetic-shift n count)))
 (define integer-length (lambda (n) (rg/intr integer-length n)))

@@ -2005,6 +2005,33 @@ fn escape_continuations_work_until_their_call_returns() {
     assert_eq!(eval("(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (guard (e (#t (error-object-kind e))) (saved 2))"), "continuation-used");
 }
 
+/// An exit can be in an operand. The operands before it have run then, in order, and those after it have not.
+#[test]
+fn operands_around_an_exit_run_in_order() {
+    let text = "
+        (define trail '())
+        (define (note x) (set! trail (cons x trail)) x)
+        (define pass #f)
+        (set! pass (lambda all all))
+        (define (run f) (set! trail '()) (let ((result (f))) (list result (reverse trail))))
+        (define (tries out?)
+          (list
+            (run (lambda () (call/cc (lambda (k) (list (note 1) (if out? (k 'out) (note 2)) (note 3))))))
+            (run (lambda () (call/ec (lambda (k) (+ (note 1) (* (note 2) (if out? (k 'out) (note 3))) (note 4))))))
+            (run (lambda () (call/cc (lambda (k) (pass (note 1) (if out? (k 'out) 2) (note 3) (if out? 0 (k 'late)) (note 4))))))
+            (run (lambda () (call/cc (lambda (k) (apply pass (note 1) (if out? (k 'out) 2) (note '(3 4)))))))
+            (run (lambda () (call/cc (lambda (k) (map (lambda (x) (if (and out? (= x 2)) (k (list 'out x)) (note x))) (list 1 2 (if out? 3 (k 'none))))))))
+            (run (lambda () (guard (e (#t (list 'caught e))) (call/cc (lambda (k) (list (note 1) (if out? (k 'out) (raise 'bad)) (note 2)))))))
+            (run (lambda () (call/cc (lambda (outer) (list (note 1) (call/cc (lambda (inner) (list (if out? (outer 'outer) 2) (inner (note 3))))))))))
+            ; A later operand assigns a variable that an earlier one has read, and the variable that is called.
+            (run (lambda () (let ((x 1)) (call/cc (lambda (k) (list x (begin (set! x 2) (if out? (k x) x)) x))))))
+            (run (lambda () (let ((f list)) (call/cc (lambda (k) (f (begin (set! f vector) (if out? (k 'out) 1)) 2))))))))
+        (list (tries #t) (tries #f))";
+    let expected = "(((out (1)) (out (1 2)) (out (1)) (out (1)) ((out 2) (1)) (out (1)) (outer (1)) (2 ()) (out ())) \
+                     (((1 2 3) (1 2 3)) (11 (1 2 3 4)) (late (1 3)) ((1 2 3 4) (1 (3 4))) (none ()) ((caught bad) (1)) ((1 3) (1 3)) ((1 2 2) ()) ((1 2) ())))";
+    assert_eq!(lite::on_both(text), expected);
+}
+
 /// A continuation from `call/cc` goes back into frames that an escape, a raise or a yield left.
 #[test]
 fn continuations_go_back_into_frames_that_a_jump_left() {

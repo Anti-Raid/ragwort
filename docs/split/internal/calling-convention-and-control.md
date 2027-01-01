@@ -253,7 +253,9 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
 1. **Fast inline check** (when `count <= params_max`):
    Inspect `procedure` directly in memory. If it is a `WasmClosure` whose `wasm_closure.arity == count` (meaning fixed-arity, no optionals, no rest, `<= 6` args), `return_call_indirect` `wasm_closure.func_idx` immediately!
 
-   In non-tail position, the caller first reads item `func_idx` of the list at `Window.natives`. If it is not `0`, the caller needs no continuation record: it spills its live values, invokes the native variant with `call_indirect`, and goes on with the result. If the variant raises, the caller writes its record then and raises into it, so guards and tracebacks see the same frame as for any other call.
+   If it is a `WasmCaseClosure`, a shared helper looks at its first 8 clauses, in order. A clause with `arity == count` gives the table index `table_base + rel_func_idx`. The helper leaves the call to the slow path at the first clause that has optional or rest parameters and may take `count` arguments, since the first clause that fits must win.
+
+   In non-tail position, the caller first reads the item with this table index in the list at `Window.natives`. If that item is not `0`, the caller needs no continuation record: it spills its live values, invokes the native variant with `call_indirect`, and goes on with the result. If the variant raises, the caller writes its record then and raises into it, so guards and tracebacks see the same frame as for any other call.
 2. **Slow path (`gcc_call_target(procedure, count) -> i32`):**
    - `>= 0`: table index of a fixed-arity non-listed closure (or matching `WasmCaseClosure` clause).
    - `-1`: continuation called with 1 argument -> call `gcc_throw`.
@@ -264,7 +266,7 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
    - `>= 0`: `func_idx | (positional << 32) | (listed << 40)` (`Apply` unpacks positional args, pads missing optionals with `Value::UNSUPPLIED`, passes the remaining list if `listed`, and tail-calls `func_idx`).
    - `-1`: throws to continuation (single element directly, or 0/2+ elements as `VALUES`).
    - `-2`: raises refused fault via `gcc_raise_fault(-1)`.
-5. **`WasmCaseClosure`:** Stores `(table_base, clauses: Member<WasmClauses>)` plus upvalues. `WasmClauses` is a constant holding `(rel_func_idx, arity)` entries in declaration order; `gcc_call_target` and `gcc_apply_target` pick the first matching clause and add `table_base`. (`table_base` also identifies which compiled form owns the closure for form GC.)
+5. **`WasmCaseClosure`:** Stores `(table_base, clauses: Member<WasmClauses>)` plus upvalues. `WasmClauses` is a constant holding `(rel_func_idx, arity)` entries in declaration order; the inline check, `gcc_call_target` and `gcc_apply_target` pick the first matching clause and add `table_base`. (`table_base` also identifies which compiled form owns the closure for form GC.)
 
 ---
 
