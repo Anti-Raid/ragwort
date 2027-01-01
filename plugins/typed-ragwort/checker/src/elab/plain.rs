@@ -3,6 +3,7 @@
 //! The program in the source and the one that the kernel accepted are both written in this form. Each rule here that rewrites a node is right for every program, so
 //! it does not matter which of the two it is used on.
 
+use super::clauses::Shape;
 use std::collections::{HashMap, HashSet};
 
 use ragwort_typekernel::{Lit, Refusal, TermId};
@@ -39,8 +40,12 @@ pub(super) enum Node {
     Assign(NodeId, NodeId),
     /// A procedure that can call itself, and what uses it.
     Rec(Binder, NodeId, NodeId),
+    /// `Guard(error, handler, body)`: the handler runs if the body raises a value, which is then in the variable.
+    Guard(Binder, NodeId, NodeId),
     Lambda(Vec<Binder>, NodeId),
     Call(NodeId, Vec<NodeId>),
+    /// A procedure with a part for each of these numbers of arguments. The last part can get the rest arguments as a list.
+    Clauses(Shape, Vec<NodeId>),
     Pair(NodeId, NodeId),
     Field(NodeId, String),
     SetField(NodeId, String, NodeId),
@@ -161,6 +166,10 @@ impl Plain {
         matches!(self.get(id), Node::Local(found) if self.original(*found) == self.original(var))
     }
 
+    fn is_one_of(&self, id: NodeId, vars: [Binder; 2]) -> bool {
+        vars.iter().any(|var| self.is_local(id, *var))
+    }
+
     /// Returns whether a literal is true as a test.
     fn constant(&self, id: NodeId) -> Option<bool> {
         match self.get(id) {
@@ -240,21 +249,45 @@ impl Plain {
     /// Returns `(let ((x value)) (if x then x))` and `(let ((x value)) (if x x other))` as an `if` that keeps the value of its test.
     fn kept(&mut self, var: Binder, value: NodeId, body: NodeId) -> Made<Option<NodeId>> {
         let Node::If(test, then, other) = *self.get(body) else { return Ok(None) };
-        if !self.is_local(test, var) || !(self.is_local(then, var) || self.is_local(other, var)) {
+        // Another name for a variable and the variable itself are the same value.
+        let known = self.fixed_local(value);
+        let names = [var, known.unwrap_or(var)];
+        if !self.is_local(test, var) || !(self.is_one_of(then, names) || self.is_one_of(other, names)) {
             return Ok(None);
         }
         let mut parts = [then, other];
         for part in &mut parts {
-            if self.is_local(*part, var) {
+            if self.is_one_of(*part, names) {
                 *part = self.add(Node::Kept)?;
-            } else if self.mentions(*part, var)? {
+            } else if known.is_none() && self.mentions(*part, var)? {
                 return Ok(None);
             }
+        }
+        // Another name for a variable can stay in the branches.
+        if let Some(known) = known {
+            self.aliases.insert(var, known);
         }
         Ok(Some(self.branch(value, parts[0], parts[1])?))
     }
 
+    /// Returns the procedure that `found` calls with its own parameters in the same order, if reading that procedure does nothing else.
+    pub fn passes_to(&self, found: NodeId) -> Option<NodeId> {
+        let Node::Lambda(params, body) = self.get(found) else { return None };
+        let Node::Call(function, arguments) = self.get(*body) else { return None };
+        let is_read = matches!(self.get(*function), Node::Local(_) | Node::Global(_) | Node::Library(_) | Node::Defined(_) | Node::Constant(_) | Node::Maker(_) | Node::IsStruct(_));
+        let passes = params.len() == arguments.len() && params.iter().zip(arguments).all(|(param, argument)| self.is_local(*argument, *param) && !self.is_local(*function, *param));
+        if is_read && passes {
+            Some(*function)
+        } else {
+            None
+        }
+    }
+
     pub fn call(&mut self, function: NodeId, arguments: Vec<NodeId>) -> Made<NodeId> {
+        // Calling a procedure that only passes its arguments on is calling the other one.
+        if let Some(other) = self.passes_to(function) {
+            return self.call(other, arguments);
+        }
         if let [first, second] = *arguments.as_slice()
             && self.joins.contains(&function)
             && let Some(items) = self.items(first)?
@@ -269,7 +302,7 @@ impl Plain {
     }
 
     /// Returns the items of a quoted list.
-    fn items(&mut self, list: NodeId) -> Made<Option<Vec<NodeId>>> {
+    pub fn items(&mut self, list: NodeId) -> Made<Option<Vec<NodeId>>> {
         let mut items = Vec::new();
         let mut rest = list;
         while let Node::Pair(first, next) = *self.get(rest) {
@@ -307,8 +340,9 @@ impl Plain {
                 | Node::Unreachable => {}
                 Node::If(first, second, third) => todo.extend([*first, *second, *third]),
                 Node::SetField(first, _, second) | Node::Assign(first, second) | Node::Pair(first, second) => todo.extend([*first, *second]),
-                Node::Let { value, body, .. } | Node::Rec(_, value, body) => todo.extend([*value, *body]),
+                Node::Let { value, body, .. } | Node::Rec(_, value, body) | Node::Guard(_, value, body) => todo.extend([*value, *body]),
                 Node::Declare(_, body) | Node::Lambda(_, body) | Node::Field(body, _) => todo.push(*body),
+                Node::Clauses(_, parts) => todo.extend(parts),
                 Node::Call(function, arguments) => {
                     todo.push(*function);
                     todo.extend(arguments);

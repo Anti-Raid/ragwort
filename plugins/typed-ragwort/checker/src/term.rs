@@ -134,6 +134,79 @@ impl Lambda {
     }
 }
 
+/// The numbers of arguments that one clause of a procedure takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub required: usize,
+    /// The number of parameters without the one for the rest arguments.
+    pub most: usize,
+    pub has_rest: bool,
+}
+
+impl Range {
+    pub fn of_lambda(lambda: &Lambda) -> Self {
+        Self { required: lambda.required(), most: lambda.params.len(), has_rest: lambda.rest.is_some() }
+    }
+
+    pub fn of_signature(signature: &SignatureExpr) -> Self {
+        Self { required: signature.params.len() - signature.optional, most: signature.params.len(), has_rest: signature.rest.is_some() }
+    }
+
+    /// Returns whether there is only one number of arguments.
+    pub fn is_plain(&self) -> bool {
+        self.required == self.most && !self.has_rest
+    }
+}
+
+/// The clause that runs for a number of arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// For rest arguments, the number of arguments before them.
+    pub count: usize,
+    pub clause: usize,
+    pub is_rest: bool,
+}
+
+/// Which clause of a procedure runs: the first one that takes the arguments. This is a rule of the language, which types, programs and their comparison share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dispatch {
+    /// In the order of their numbers of arguments, each of which occurs once.
+    pub fixed: Vec<Route>,
+    /// For all other numbers from its `count` on.
+    pub rest: Option<Route>,
+}
+
+impl Dispatch {
+    pub fn of(ranges: &[Range]) -> Self {
+        let mut fixed: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut rest: Option<Route> = None;
+        // Some clause takes each number of arguments from here on.
+        let mut open = usize::MAX;
+        for (clause, range) in ranges.iter().enumerate() {
+            let end = if range.has_rest && rest.is_some() {
+                open
+            } else if range.has_rest {
+                range.most
+            } else {
+                (range.most + 1).min(open)
+            };
+            for count in range.required..end {
+                fixed.entry(count).or_insert(clause);
+            }
+            if range.has_rest {
+                rest = rest.or(Some(Route { count: range.most, clause, is_rest: true }));
+                open = open.min(range.required);
+            }
+        }
+        let fixed = fixed.into_iter().map(|(count, clause)| Route { count, clause, is_rest: false }).collect();
+        Self { fixed, rest }
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = Route> {
+        self.fixed.iter().copied().chain(self.rest)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pattern {
     Wildcard,

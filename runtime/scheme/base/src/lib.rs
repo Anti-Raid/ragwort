@@ -4,7 +4,7 @@
 //! The expander handles `quote`, `if`, `lambda`, `case-lambda`, `define`, `set!`, `begin`, `let`, `letrec` and
 //! `letrec*` directly. Named `let`, `let*`, `and`, `or`, `when`, `unless`, `cond`, `case`, `do`,
 //! `quasiquote`, `guard`, `match`, `with-continuation-mark`, `let/cc`, `let/ec`, `rg/block`,
-//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `cond-expand`, `syntax-rules`, `define-syntax-rule` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
+//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `rg/danger`, `rg/unsafe`, `cond-expand`, `syntax-rules`, `define-syntax-rule` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
 //! in the same way as the macros that a program defines.
 //!
 //! `case-lambda` makes a procedure with several clauses, as in R7RS: `(case-lambda [(a) ...] [(a b . more) ...])`. A call runs the first
@@ -17,6 +17,12 @@
 //!
 //!
 //! `#^(key datum) x` writes a property on `x`, which says something about code without changing it. `#^"text" x` writes a `doc` property. `syntax-property` gives macros the properties on any syntax. `(provide (properties-out (key ...) spec ...))` keeps the properties with these keys for the macros of other modules. See the documentation of the module `properties`.
+//!
+//! `(rg/unsafe fast safe)` is `fast`, in which `rg/intr` may name unsafe intrinsics. Those trust their arguments, so a wrong use can damage the memory of the runtime. Anywhere else they
+//! are an error. A host can choose to run `safe` in its place, see [`Source::no_unsafe`]. So `safe` cannot be left out. If there is no safe way, it can raise an error. Both are checked for
+//! mistakes, but only one is compiled. Inside of `safe`, neither `rg/unsafe` nor an unsafe intrinsic can occur.
+//!
+//! `(rg/danger expr)` is `expr`. It says to the type checker that `expr` may break the types of typed code, but not the runtime's memory.
 //!
 //! `case` compares its key with the data of each clause by `equal?`, as Racket does. So a string matches a datum with the same
 //! characters, however the string was made.

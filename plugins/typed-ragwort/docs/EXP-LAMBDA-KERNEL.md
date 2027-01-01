@@ -449,6 +449,9 @@ A `(List Int)` is a `(List Number)`, but only with the mode `prog`. The value is
                                                                         `vector?` a (Vector Any)
                 (none? x) = #t     from Any             to None
                 (nil? x) = #f      from A?              to A
+                (truthy x) = #t    from A?              to A            what `(if x ...)` learns
+                (truthy x) = #f    from A?              to Nil          only if no A counts as false: functions, data types, and basic types
+                                                                        other than Bool, Nil, None and Any
                 (D.C? x) = #t      from D p̄             to D.C p̄
                 (D.C? x) = #f      from D p̄             to the only variant that is left
 ```

@@ -56,7 +56,7 @@ fn verdict<T>(result: &Result<T, ragwort_typechk::Problems>) -> &'static str {
 }
 
 /// Programs that are right, and for which the older checker wants a type that the new elaborator finds. The kernel has checked them.
-const FOUND: &[&str] = &["(let loop ((i 0))", "(let l ((i 0))", "(foldl (lambda (x [sum Int])", "(table-set! m 'a (lambda ([x Int]) x)) 1)", "-> Any (table-freeze! t))"];
+const FOUND: &[&str] = &["(let loop ((i 0))", "(let l ((i 0))", "(foldl (lambda (x [sum Int])", "(table-set! m 'a (lambda ([x Int]) x)) 1)", "-> Any (table-freeze! t))", "(if x\n              x\n              0)"];
 
 /// The verdicts on the programs of one test file.
 #[derive(Default)]
@@ -362,6 +362,111 @@ fn enums() {
 }
 
 /// A mutable container keeps its type exactly, and only one of `Any`s can go to untyped code.
+/// A `guard` has the type of its body and its handler together, and the raised value can be anything.
+#[test]
+fn guards() {
+    for program in [
+        "(define: (f [x Int]) -> Int (guard (e ((int? e) e) ((string? e) (string-length e)) (else 0)) (if (< x 0) (raise x) x)))",
+        // Without a clause that fits, the value is raised again.
+        "(define: (f [x Int]) -> String (guard (e ((string? e) e)) (raise x)))",
+        "(define: (f [x Int]) -> Number (let ((y (guard (e (#t 2.5)) x))) y))",
+        "(define: (f [x Any]) -> Any (guard (e ((error-object? e) (error-object-message e))) (error \"no\" x)))",
+        "(define: (f [g (-> () Int)]) -> Int (let loop ((n 3)) (if (= n 0) 0 (guard (e (#t (loop (- n 1)))) (g)))))",
+        "(define: (f [x Int]) -> Int (+ 1 (guard (e (#t (guard (d (#t 3)) (raise e)))) (raise 'a))))",
+        "(define: (f [x Int]) -> Int (guard (e (#t (set! e 5) (if (int? e) 1 2))) x))",
+    ] {
+        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+    }
+    for (program, message) in [
+        ("(define: (f [x Int]) -> Int (rg/guard (e e) x))", "expected `Int`, got `Any`"),
+        ("(define: (f [x Int]) -> Int (rg/guard (e 0) \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [x Int]) -> Int (rg/guard (e \"a\") x))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (rg/guard (e (let ((mess (lambda () (set! e \"s\")))) (if (int? e) (begin (mess) e) 0))) 1))", "expected `Int`, got `Any`"),
+        ("(define: (f [v (Vector Int)]) -> Int (guard (e (#t 0)) (raise v)))", "expected `Any`, got `(Vector Int)`"),
+    ] {
+        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
+    }
+}
+
+/// A `(Nullable T)` that counts as true is a `T`.
+#[test]
+fn a_true_value_is_not_nil() {
+    for program in [
+        "(define: (f [n (Nullable Int)]) -> Int (if n (+ n 1) 0))",
+        "(define: (f [n (Nullable Int)]) -> Int (or n 0))",
+        "(define: (f [n (Nullable Int)]) -> (Nullable Int) (and n (+ n 1)))",
+        "(define: (f [n (Nullable Int)] [m (Nullable Int)]) -> Int (if (and n m) (+ n m) 0))",
+        "(define: (f [n (Nullable Int)]) -> Int (if (not n) 0 n))",
+        // No `Int` and no procedure counts as false, so the other value is `#nil`.
+        "(define: (f [n (Nullable Int)]) -> Nil (if n #nil n))",
+        "(define: (f [g (Nullable (-> (Int) Int))]) -> (Nullable Int) (and g (g 1)))",
+        "(define: (f [g (Nullable (-> (Int) Int))]) -> Int (let ((r (and g (g 1)))) (if r (+ r 1) 0)))",
+        "(define: (f [v (Nullable (Vector Int))]) -> (Nullable Int) (and v (vector-ref v 0)))",
+        "(define: (f [n (Nullable Int)]) -> Int (let ((r (and n n))) (if r (+ r 1) 0)))",
+        "(define: (f [b Bool]) -> Int (let ((r (if b 1 #nil))) (if r (+ r 1) 0)))",
+        "(define: (f [n (Nullable Int)]) -> Int (let ((m n)) (if m m 0)))",
+        "(define: (f [n (Nullable Bool)]) -> Bool (if n n #f))",
+        "(struct: P ([x Int])) (define: (f [p (Nullable P)]) -> Int (if p p.x 0))",
+        "(define: (f [a] [x (Nullable a)] [d a]) -> a (if x x d))",
+        "(define: (f [x Int] [cb (Nullable (-> (Int) Int)) #nil]) -> Int (if cb (cb x) x)) (define: (g) -> Int (+ (f 1) (f 1 (lambda (y) (+ y 1)))))",
+    ] {
+        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+    }
+    for (program, message) in [
+        ("(define: (f [n (Nullable Int)]) -> Int (if n 0 n))", "expected `Int`, got `Nil`"),
+        ("(define: (f [n (Nullable Int)] [m (Nullable Int)]) -> Int (if (or n m) n 0))", "expected `Int`, got `(Nullable Int)`"),
+        ("(define: (f [n (Nullable Int)]) -> Int (begin (set! n #nil) (if n n 0)))", "expected `Int`, got `(Nullable Int)`"),
+        ("(define: (f [a] [x (Nullable a)]) -> Nil (if x #nil x))", "expected `Nil`, got `(Nullable a)`"),
+        // `#f` is no `#nil`.
+        ("(define: (f [n (Nullable Bool)]) -> Nil (if n #nil n))", "expected `Nil`, got `(Nullable Bool)`"),
+    ] {
+        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
+    }
+}
+
+/// Optional and rest parameters, and `case-lambda`.
+#[test]
+fn several_numbers_of_arguments() {
+    for program in [
+        "(define: (f [x Int] [y Int x] [z Int (+ x y)]) -> Int (+ x y z)) (define: (g) -> Int (+ (f 1) (f 1 2) (f 1 2 3)))",
+        "(define: (f [n Int] [acc Int 0]) -> Int (if (= n 0) acc (f (- n 1) (+ acc n))))",
+        "(define: (f [a] [x a] . [xs a]) -> (List a) (cons x xs)) (define: (g) -> (List Int) (append (f 1) (f 1 2)))",
+        "(define: f (case-lambda (([x Int]) -> Int x) (([x Int] [y String]) -> String y))) (define: (g) -> String (f (f 1) \"a\"))",
+        "(define: (f [a b] [g (-> (a) b)] . [xs a]) -> (List b) (map g xs)) (define: (h) -> (List String) (f (lambda (x) \"s\") 1 2))",
+        "(struct: P ([h (-> (Int #:rest Int) Int)])) (define: (g [p P]) -> Int (p.h 1 2 3))",
+        "(define: (f [x Int] [y Int 1]) -> Int y) (define: (g [xs (List Int)]) -> (List Int) (map f xs))",
+        "(define: (f [x Int] [k (-> (Int) Int) (lambda (y) (+ y x))]) -> Int (k x)) (define: (g) -> Int (+ (f 1) (f 1 (lambda (y) y))))",
+        "(define: (f [x Int]) -> Int (letrec ((h (lambda ([a Int] [b Int 5]) -> Int (if (= a 0) b (h (- a 1)))))) (h x)))",
+        // Untyped code can pass any arguments to these.
+        "(define: (f [x Any] . [r Any]) -> Any x) (define (g) (f 1 2 3)) (define: (h) -> Any f)",
+        "(define: (f [x Any] [y Any 1]) -> Any y) (define (g) (f 1)) (define: (h) -> (-> (Any) Any) f)",
+        "(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g) -> Any (lambda ([x Any]) (f x)))",
+        "(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g [xs (List Int)]) -> (List Any) (map f xs))",
+    ] {
+        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+    }
+    let hidden = "untyped code could pass it more arguments";
+    for (program, message) in [
+        ("(define: (f [x Int] [y Int 1]) -> Int x) (define: (g) -> Int (f))", "`f` takes 1 or 2 arguments, got 0"),
+        ("(define: (f [x Int] . [y Int]) -> Int x) (define: (g) -> Int (f))", "`f` takes at least 1 arguments, got 0"),
+        ("(define: (f . [xs Int]) -> Int 1) (define: (g) -> Int (f 1 \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [x Int] [y Int \"a\"]) -> Int x)", "expected `Int`, got `String`"),
+        ("(define: (f [x Any] [y Int 1]) -> Any x) (define (g) (f 1 \"a\"))", "untyped code cannot use `f`"),
+        // The short types take only what untyped code can pass, but the procedure itself still takes more.
+        ("(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g) -> Any (the (-> (Any) Any) f))", hidden),
+        ("(define: (f [y Int 1]) -> Any (+ y 1)) (define: (g) -> Any (the (-> () Any) f))", hidden),
+        ("(define: (f [x Any] . [y Int]) -> Any x) (define: (g) -> Any (the (-> (Any) Any) f))", hidden),
+        ("(define: (f [x Any] . [y Int]) -> Any x) (define: (g) -> (-> (Any #:opt Any) Any) f)", "expected `(-> (Any #:opt Any) Any)`"),
+        ("(define: (k [a] [h (-> (a #:opt Int) Int)]) -> (-> (a) Int) h)", hidden),
+        ("(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g [xs (List Any)]) -> (List Any) (map f xs))", hidden),
+    ] {
+        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
+    }
+}
+
 #[test]
 fn containers() {
     for program in [

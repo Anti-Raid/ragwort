@@ -12,7 +12,7 @@ use ragwort_common_types::Named;
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::expander::engine::Binding;
+use crate::expander::engine::{Binding, Unsafety};
 use crate::expander::expand::{Call, Ex, Expand, Host};
 use crate::expander::scope::{Op, Scope};
 use crate::expander::tree::{Stx, View};
@@ -57,6 +57,11 @@ pub enum CoreForm {
     #[name("caught-trace")] CaughtTrace,
     /// `(raise-again value trace)`: see [`Request::RaiseAgain`](ragwort_compiler::front::Request::RaiseAgain).
     #[name("raise-again")] RaiseAgain,
+    /// `(rg/danger expr)`: `expr`, which may use what can break the types of typed code. Only the type checker tells it from `expr`.
+    #[name("danger")] Danger,
+    /// `(rg/unsafe fast safe)`: `fast`, which may name [unsafe](ragwort_common_intrinsics::Intrinsic::is_unsafe) intrinsics, or `safe` on a host
+    /// that runs no unsafe code.
+    #[name("unsafe")] Unsafe,
     #[name("begin")] Begin,
     #[name("case-lambda")] CaseLambda,
     #[name("define")] Define,
@@ -218,6 +223,9 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Ok(Step::Done(Core::Switch(Box::new(index), arms, Box::new(other))))
                 })
             }
+            (CoreForm::Danger, &[value]) => Self::expr(value, move |this, value| Ok(Step::Done(named(this, stx, "danger", value)?))),
+            (CoreForm::Unsafe, &[_]) => Err(self.error(ExpandErrorKind::NoFallback, stx)),
+            (CoreForm::Unsafe, &[fast, safe]) => unsafe_code(self, stx, fast, safe),
             (CoreForm::Begin, &[_, ..]) => sequence(self, items[1..].to_vec(), Wrap::None),
             (CoreForm::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (CoreForm::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
@@ -590,6 +598,12 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     if hidden {
         return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name));
     }
+    if let Prim::Intrinsic(found) = prim
+        && found.is_unsafe()
+        && this.unsafety != Unsafety::Inside
+    {
+        return Err(this.error(ExpandErrorKind::Unsafe, name));
+    }
     if spread && let Prim::Request(found) = prim
         && !found.spreads()
     {
@@ -604,6 +618,42 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
         return Err(this.error(ExpandErrorKind::Arity { expected, got: args.len() as u32 }, stx));
     }
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
+}
+
+/// Returns `value` with the property `(key)` if the core forms get properties, and `value` if not.
+fn named<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, key: &str, value: Core<'gc>) -> Result<Core<'gc>, ExpandError> {
+    if !this.core_has_properties() {
+        return Ok(value);
+    }
+    let mc = this.mc;
+    let key = this.symbols.intern_str(&this.strings, key)?.value(mc);
+    let property = ragwort_common_types::pair::Pairs::new(mc).list(&[key])?;
+    Ok(this.marked(stx, property, value))
+}
+
+/// Expands `(rg/unsafe fast safe)`. Both versions are expanded, so a mistake in the one that is not used is found too. The compiler only gets the other one.
+///
+/// A module as data has both: `(if (quote #t) fast safe)` with the property `(unsafe)`.
+fn unsafe_code<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, fast: Stx, safe: Stx) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    if this.unsafety == Unsafety::Fallback {
+        return Err(this.error(ExpandErrorKind::UnsafeFallback, stx));
+    }
+    // The steps of an expression run right after each other, so this covers the code of `fast`, also what its macros make.
+    let around = std::mem::replace(&mut this.unsafety, Unsafety::Inside);
+    H::expr(fast, move |this, fast| {
+        this.unsafety = Unsafety::Fallback;
+        H::expr(safe, move |this, safe| {
+            this.unsafety = around;
+            let chosen = if this.core_has_properties() {
+                Core::If(Box::new(Core::Quote(Value::TRUE)), Box::new(fast), Box::new(safe))
+            } else if this.no_unsafe {
+                safe
+            } else {
+                fast
+            };
+            Ok(Step::Done(named(this, stx, "unsafe", chosen)?))
+        })
+    })
 }
 
 /// Expands `(rg/host name arg ...)` and `(rg/host/apply name arg ... list)`. The name is a fixed symbol, so the host functions that a

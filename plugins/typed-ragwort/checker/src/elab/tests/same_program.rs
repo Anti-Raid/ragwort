@@ -33,6 +33,13 @@ const PROGRAMS: &[&str] = &[
     "(enum: E (A [x Int]) (B [y Int]) (C [z Int])) (define: (f [e E] [o E]) -> Int (if (E:A? e) e.x (if (E:B? o) o.y (if (E:B? e) (- e.y 1) (if (E:C? o) (- e.z o.z) (- o.x e.z))))))",
     "(define: (f [v (Vector Int)] [t (Table Symbol Int)] [w Any]) -> Any (let ((x t.a) (y (vector-ref v 0))) (begin (set! t.a y) (table-set! w (vector-length v) {'a x 'b y}) (if (nil? x) w.b (table-ref t 'c x)))))",
     "(enum: C #:symbols red green blue) (enum: D #:symbols green red) (define: (f [c C] [d D]) -> C (match c ('green 'red) ('red (match d ('red 'blue) (_ 'green))) (_ c)))",
+    "(define: (f [x Int] [y Int] [z Int (- x y)] [w Int (- y z)]) -> Int (- w z)) (define: (g [a Int] [b Int]) -> Int (- (f a b) (f b a 3) (f b b a 4)))",
+    "(define: (f [x Int] [y Int 1] . [r Int]) -> Int (foldl (lambda (a b) (- b a)) y r)) (define: (g [a Int] [b Int]) -> Int (- (f a) (f a b) (f b a 3 b)))",
+    "(define: f (case-lambda (([x Int] [y Int]) -> Int (- x y)) (([x Int]) -> Int x) (([x Int] . [r Int]) -> Int (- x (length r))))) (define: (g [h (-> (Int Int) Int)] [a Int]) -> Int (h a 1)) (define: (k) -> Int (- (g f 3) (f 1 2 3)))",
+    "(define: (g [h (-> (Int #:rest Int) Int)] [k (-> (Int #:rest Int) Int)]) -> (-> (Int #:opt Int) Int) (if (< (h 1 2) (k 3)) h k))",
+    "(define: (g [x Int] [e Any]) -> Int (- x 1)) (define: (f [x Int] [y Int]) -> Int (rg/guard (e (if (int? e) (- e y) (rg/guard (d (g y d)) (g x e)))) (- (g x y) (g y x))))",
+    "(define: (f [x Int]) -> Any (- 1 (rg/guard (e (begin (set! e x) (if (int? e) 2 3))) (let ((e x)) (- e 4)))))",
+    "(define: (f [x (Nullable Int)] [y (Nullable Int)] [g (Nullable (-> (Int) Int))]) -> Any (if x (if g (g x) (- x 1)) (and y (- y 2))))",
     "(define: (f [x (Nullable Int)] [y (Nullable Int)]) -> Any (and (not (nil? x)) (or (nil? y) (< x y))))",
 ];
 
@@ -48,6 +55,8 @@ struct Damage {
     null: String,
     /// The constructors of records, with the names of the fields.
     records: Vec<(String, Vec<String>)>,
+    /// Whether all fields are parts of procedures. No program here has both those and fields of tables.
+    has_parts: bool,
 }
 
 impl Definitions {
@@ -93,6 +102,7 @@ impl Damage {
             nil: format!("{:?}", Term::Ctor(*data, *ctor)).to_lowercase(),
             null: format!("{:?}", Lit::Other(definitions.null_base(), 0)),
             records,
+            has_parts: definitions.data.iter().any(|data| data.form == DataForm::Clauses),
         }
     }
 
@@ -219,6 +229,8 @@ impl Damage {
         let whole = self.store.get(term);
         match whole {
             Term::The(_, inner) | Term::Up(_, inner) | Term::Down(_, inner, _) => return self.text(inner, names),
+            // A part of a procedure is the procedure itself.
+            Term::Field(_, inner) if self.has_parts => return self.text(inner, names),
             Term::Var(index) => {
                 return match names.len().checked_sub(1 + index as usize) {
                     Some(position) => names[position].trim_start_matches('=').to_string(),
@@ -358,6 +370,28 @@ impl Damage {
         whole
     }
 
+    /// Returns whether `term` has the parts of a procedure and `wrong` is that procedure, which is the same when the program runs.
+    fn is_its_procedure(&self, term: TermId, wrong: TermId) -> bool {
+        let Term::App(_, function, _) = self.store.get(term) else { return false };
+        let (Term::Ctor(..), Term::Var(index), true) = (self.store.get(function), self.store.get(wrong), self.has_parts) else { return false };
+        let mut used = Vec::new();
+        self.add_used(term, 0, &mut used);
+        used.iter().all(|found| *found == index)
+    }
+
+    /// Adds the variables outside of `term` that it reads when it runs.
+    fn add_used(&self, term: TermId, depth: u32, used: &mut Vec<u32>) {
+        let whole = self.store.get(term);
+        if let Term::Var(index) = whole {
+            used.extend(index.checked_sub(depth));
+        }
+        for (index, (part, below)) in whole.parts().iter().enumerate() {
+            if Self::runs(whole, index) {
+                self.add_used(part, depth + below, used);
+            }
+        }
+    }
+
     /// Returns whether `term` is a procedure that calls the variable around it with its own parameters.
     fn is_call_of_own(&self, term: TermId) -> bool {
         let (mut rest, mut count) = (term, 0);
@@ -433,7 +467,7 @@ fn every_damaged_step_is_noticed() {
                 for wrong in damage.wrong(step, depth) {
                     let term = damage.replaced(item.term, 0, step, depth, wrong);
                     let shown = damage.text(term, &mut Vec::new());
-                    if shown == right {
+                    if shown == right || damage.is_its_procedure(step, wrong) {
                         continue;
                     }
                     let mut other = done.clone();

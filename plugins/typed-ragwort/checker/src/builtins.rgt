@@ -390,3 +390,7 @@
 (predicate syntax?     Syntax)
 (untyped identifier? syntax-e syntax->datum datum->syntax bound-identifier=? syntax->list free-identifier=? syntax-property syntax-property-symbol-keys syntax-copy-properties generate-temporaries
          syntax-violation)
+
+; The unsafe intrinsics, which are no procedures: code names them in `(rg/unsafe (rg/intr name arg ...))`.
+(library unsafe)
+(declare dummy-unsafe  (forall (a) (-> (a) a)))

@@ -32,6 +32,7 @@
 (message: untyped-parameter "the type of `{name}` is not known here: write `[{name} Type]`")
 (message: unknown-hole "cannot tell which type is meant here: write it with `the`")
 (message: record-mutable "field `{name}` of `{type}` is mutable, so a `Record` cannot have it")
+(message: hidden-arguments "untyped code could pass it more arguments, which nothing checks: wrap it in a `lambda`")
 (message: no-field "`{type}` has no field `{name}`")
 (message: not-matched "`match` takes an enum, got `{got}`")
 (message: missing-arm "non-exhaustive `match`: missing {name}")
@@ -52,6 +53,13 @@
 (message: duplicate-variant "duplicate variant `{name}` in enum `{type}`")
 (message: duplicate-type "the type `{name}` is defined twice")
 (message: untyped-only "`{name}` is only for untyped code: call the constructor of the type")
+
+; What can break the types of typed code
+; The error of a failed `vector-ref` has the vector itself, whatever its type is.
+(danger: error-object-irritants "can give out a typed vector, table or procedure")
+
+; `(if b 1 #nil)` is a `(Nullable Int)`.
+(common-type: [a] (Nullable a))
 
 (opaque: (Box [a #:mutable]))
 ; A box for code that only reads it. Others can still change it, so it never becomes an `Any`.

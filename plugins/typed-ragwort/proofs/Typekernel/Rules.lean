@@ -134,6 +134,23 @@ inductive Computes : Prim → Term → Term → Prop where
 
 theorem Computes.add (m n : Int) : Computes .add (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.int (m + n))) := .arith rfl
 
+/-- The type of a function whose body has the mode `ε`. -/
+inductive FunType (ε : Mode) : Term → Prop where
+  | ret (B r) : FunType ε (node (.ret ε) B r)
+  | pi {π A T} : FunType ε T → FunType ε (pi π A T)
+
+/-- No value of a basic type counts as false. -/
+def _root_.Typekernel.Base.alwaysTrue : Base → Bool
+  | .any | .bool | .nil | .none => false
+  | _ => true
+
+/-- No value of this type counts as false. -/
+inductive AlwaysTrue : Term → Prop where
+  | base {b : Base} : b.alwaysTrue = true → AlwaysTrue (base b)
+  /-- A function that returns a proof does not exist at run time. -/
+  | function {ε T} : FunType ε T → AlwaysTrue T
+  | data {d ps} : IsArgs ps → AlwaysTrue (dataType d ps)
+
 /-- `Narrows A B x test v`: if `test` gives `v`, then `x` of type `A` also has the type `B`. The kernel trusts this table. -/
 inductive Narrows : (A B x test v : Term) → Prop where
   | anyBase {b} (x) : b ≠ .any → Narrows (base .any) (base b) x (app (prim (.is b)) (arg .many x done)) yes
@@ -141,6 +158,10 @@ inductive Narrows : (A B x test v : Term) → Prop where
   | base {a b} (x) : a ≠ .any → b ≠ .any → Narrows (base a) (base b) x (app (prim (.is b)) (arg .many (up (base .any) x) done)) yes
   | such (A test x) : Narrows A (such A test) x (test.inst x) yes
   | notNil (A x) : Narrows (nullable A) A x (app (prim .isNil) (arg .erased (nullable A) (arg .many x done))) no
+  /-- What `if` learns about a test that is no `Bool`. Only `#nil` has to be ruled out, and it counts as false. -/
+  | notFalse (A x) : Narrows (nullable A) A x (app (prim .truthy) (arg .erased (nullable A) (arg .many x done))) yes
+  /-- The other branch of that `if`. -/
+  | notTrue {A} (x) : AlwaysTrue A → Narrows (nullable A) (base .nil) x (app (prim .truthy) (arg .erased (nullable A) (arg .many x done))) no
 
 /-- `AnyTele T`: `T` is the type of a function that untyped code may be: all parameters and the result are `Any`. -/
 inductive AnyTele : Term → Prop where

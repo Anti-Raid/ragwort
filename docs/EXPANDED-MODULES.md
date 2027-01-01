@@ -59,7 +59,7 @@ The names are those of Racket where the meaning is the same. The differences fro
 
 The names in a property mean what they mean where the property is. In the property on a parameter they can be earlier parameters, and in a `let` they are the names around the `let`.
 
-Ragwort itself gives no key a meaning, except that it writes `macro`. The reader writes `doc`, and the macros of the library `scheme/typed` write the others:
+Ragwort itself gives no key a meaning, except that it writes `macro`, `danger` and `unsafe`. The reader writes `doc`, and the macros of the library `scheme/typed` write the others:
 
 | Key | Who writes it |
 | --- | --- |
@@ -67,6 +67,8 @@ Ragwort itself gives no key a meaning, except that it writes `macro`. The reader
 | `(type T)` | `define:`, `the`, `[name Type]`, and `-> Type` on the body of a procedure. The variable of a procedure has `(-> (T ...) R)` if all of its types are written. `T?` is `(? T)` |
 | `(fields (...))` | `struct:`, on the type's name, and `enum:`, on the name of each variant: `(name T)` or `(name T #:mutable)` for each field |
 | `(typed)` | `define:`, on the variable, and `typed-lambda`. The code in it is typed code |
+| `(danger)` | `rg/danger` |
+| `(unsafe)` | `rg/unsafe`. `(rg/unsafe fast safe)` is `(if place (quote #f #t) fast safe)` with this property, and the host decides which one runs. Only in the data |
 | `(macro name)` | an expression that the macro `name` made. Only in the data |
 
 A macro at the top level sees only the properties above it, since a module's forms are expanded in order before its procedures are.

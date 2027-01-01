@@ -231,7 +231,7 @@ impl Definitions {
     }
 
     /// Moves a term below more variables. Its solved holes are replaced first, since a hole does not say where it stands.
-    fn shifted_open(&mut self, term: TermId, scope: &Scope, by: u32) -> Elab<TermId> {
+    pub(super) fn shifted_open(&mut self, term: TermId, scope: &Scope, by: u32) -> Elab<TermId> {
         let term = self.resolve(term, scope.depth)?;
         Ok(self.kernel.store.shift(term, by)?)
     }
@@ -546,6 +546,17 @@ impl Definitions {
     /// Calls a procedure. The arguments say what its type variables are. If the result does not fit then, the expected type is used first, and after that the
     /// common types.
     pub(super) fn apply(&mut self, scope: &Scope, name: &str, function: Typed, arguments: &[Argument<'_>], hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let part = self.part_for(scope, name, function, arguments.len(), span)?;
+        let takes_list = self.is_clauses_call(scope, function, part)?;
+        let result = self.apply_part(scope, name, part, arguments, hint, span)?;
+        if takes_list {
+            self.with_rest_list(result)
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn apply_part(&mut self, scope: &Scope, name: &str, function: Typed, arguments: &[Argument<'_>], hint: Option<TermId>, span: Span) -> Elab<Typed> {
         let before = self.holes.clone();
         let first = self.apply_with(scope, name, function, arguments, hint, None, span);
         let fits = match (&first, hint) {
@@ -1068,7 +1079,7 @@ impl Definitions {
             return self.wrapped(&inside, vec![(value, false)], body);
         }
         // A `match` on a record would see a value of another type when the program runs.
-        let data = self.data_of(ty).filter(|data| !matches!(self.data[*data as usize].form, DataForm::Record | DataForm::Opaque));
+        let data = self.data_of(ty).filter(|data| !matches!(self.data[*data as usize].form, DataForm::Record | DataForm::Opaque | DataForm::Clauses));
         let (Some(data), Term::App(_, _, params)) = (data, self.kernel.store.get(ty)) else {
             return Err(self.problem("not-matched", &[("got", self.show(scope, ty))], value.span()).into());
         };

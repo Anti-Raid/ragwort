@@ -64,6 +64,7 @@ impl BaseArea {
             Intrinsic::IsBoolean => Value::boolean(operands.get(0) == Value::TRUE || operands.get(0) == Value::FALSE),
             Intrinsic::IsExternal => Value::boolean(ExternalRef::of(operands.get(0)).is_some()),
             Intrinsic::Void => Value::VOID,
+            Intrinsic::DummyUnsafe => operands.get(0),
             Intrinsic::MakeBox => fuel.made(mc, Value::object(mc, objects::Box::new(mc, operands.get(0))?)),
             Intrinsic::Unbox => operands.get(0).downcast::<objects::Box>(mc).ok_or(Fault::WrongType)?.value(mc),
             Intrinsic::SetBox => {

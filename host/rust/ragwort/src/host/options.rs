@@ -2,7 +2,7 @@
 //! `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20. Every bit and offset is a fact of the layout JSON.
 
 use ragwort_wasm_engine::layout::{
-    COMPILER_OPTIONS_ABORT_TRIALS, COMPILER_OPTIONS_AUTO, COMPILER_OPTIONS_BYTES, COMPILER_OPTIONS_CP0, COMPILER_OPTIONS_FLAGS, COMPILER_OPTIONS_LITE, COMPILER_OPTIONS_NO_LIMIT,
+    COMPILER_OPTIONS_ABORT_TRIALS, COMPILER_OPTIONS_AUTO, COMPILER_OPTIONS_BYTES, COMPILER_OPTIONS_CP0, COMPILER_OPTIONS_FLAGS, COMPILER_OPTIONS_LITE, COMPILER_OPTIONS_NO_UNSAFE, COMPILER_OPTIONS_NO_LIMIT,
     COMPILER_OPTIONS_OWN_INLINE_LIMIT, COMPILER_OPTIONS_PASSES, CP0_BETA, CP0_BRANCHES, CP0_EXPORT, CP0_FACTS, CP0_FOLD, CP0_INLINE, CP0_OWN, CP0_PROPAGATE,
     CP0_REWRITE, CP0_WRAPPERS, PASSES_CASES, PASSES_CONTIFY, PASSES_CP0, PASSES_ESCAPES, PASSES_LICM, PASSES_LOCALS, PASSES_MERGE,
     PASSES_PRUNE, PASSES_SPLIT, PASSES_TYPES,
@@ -25,6 +25,9 @@ pub struct CompilerOptions {
     pub own_inline_limit: Option<u32>,
     /// What the code of the load runs as. Code of all tiers can call each other, so each load can choose.
     pub tier: Tier,
+    /// Compiles the safe version of each `(rg/unsafe fast safe)`, for a host whose scripts must not damage the memory of their runtime. Set it for
+    /// each load, also for the modules that scripts require.
+    pub no_unsafe: bool,
 }
 
 /// What a load compiles to.
@@ -40,13 +43,16 @@ pub enum Tier {
 }
 
 impl CompilerOptions {
-    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None, tier: Tier::Compiled };
+    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None, tier: Tier::Compiled, no_unsafe: false };
 
     /// Returns the record of these options, as `gch_load_module` reads it.
     pub fn record(&self) -> [u8; COMPILER_OPTIONS_BYTES as usize] {
         let mut flags = 0;
         if self.abort_trials {
             flags |= COMPILER_OPTIONS_ABORT_TRIALS;
+        }
+        if self.no_unsafe {
+            flags |= COMPILER_OPTIONS_NO_UNSAFE;
         }
         flags |= match self.tier {
             Tier::Compiled => 0,

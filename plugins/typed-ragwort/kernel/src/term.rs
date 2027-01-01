@@ -78,6 +78,11 @@ impl Base {
         self == Self::Any || self == literal.base() || literal.base().within(self)
     }
 
+    /// Returns whether no value of this type counts as false. See `Base.alwaysTrue` in `Rules.lean`.
+    pub fn is_always_true(self) -> bool {
+        !matches!(self, Self::Any | Self::Bool | Self::Nil | Self::None)
+    }
+
     /// Returns whether each value of this type is a value of the wider type `other`.
     pub fn within(self, other: Self) -> bool {
         matches!((self, other), (Self::Int, Self::BigInt | Self::Number) | (Self::BigInt | Self::Float, Self::Number))

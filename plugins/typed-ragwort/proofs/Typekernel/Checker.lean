@@ -202,6 +202,17 @@ where go : Term → Mode
   | .node (.body ε) _ _ => ε
   | _ => .total
 
+def functionType : (T : Term) → Option (PLift (∃ ε, FunType ε T))
+  | .node (.ret ε) B r => some ⟨ε, .ret B r⟩
+  | .bind (.pi _) _ T => (functionType T).map fun h => ⟨h.down.imp fun _ h => .pi h⟩
+  | _ => none
+
+/-- Returns the proof that a type has no value that counts as false, if it finds one. -/
+def alwaysTrue : (A : Term) → Option (PLift (AlwaysTrue A))
+  | .atom (.base b) => if h : b.alwaysTrue = true then some ⟨.base h⟩ else none
+  | .node (.app .total) (.atom (.data _)) ps => if h : isArgs ps = true then some ⟨.data (isArgs_iff h)⟩ else none
+  | T => (functionType T).map fun h => ⟨h.down.elim fun _ h => .function h⟩
+
 mutual
 /-- Finds the type of a term. -/
 def infer (M : Module) (n : Nat) (p : Place) (Γ : Ctx) (context : Ok M (.context Γ)) (t : Term) : Result (Typing M p Γ t) :=
@@ -356,9 +367,17 @@ def infer (M : Module) (n : Nat) (p : Place) (Γ : Ctx) (context : Ok M (.contex
             if any : b = .any then .error "use `up` for `Any`"
             else if start : a = .any then test (app (prim (.is b)) (arg .many x done)) yes (by subst start; subst from_; subst shape; exact .anyBase x any)
             else test (app (prim (.is b)) (arg .many (up (base .any) x) done)) yes (by subst from_; subst shape; exact .base x start any)
+          | .node .nullable A' (.atom .done) =>
+            match nil : b, alwaysTrue A' with
+            | .nil, some always => test (app (prim .truthy) (arg .erased (nullable A') (arg .many x done))) no (by subst from_; subst nil; subst shape; exact .notTrue x always.down)
+            | _, _ => .error "this test says nothing about the type"
           | _ => .error "this test says nothing about the type"
         | _ =>
-          if maybe : A = nullable B then test (app (prim .isNil) (arg .erased (nullable B) (arg .many x done))) no (by subst maybe; exact .notNil _ _)
+          if maybe : A = nullable B then
+            -- The proof says which of the two tests was made.
+            match test (app (prim .isNil) (arg .erased (nullable B) (arg .many x done))) no (by subst maybe; exact .notNil _ _) with
+            | .ok found => .ok found
+            | .error _ => test (app (prim .truthy) (arg .erased (nullable B) (arg .many x done))) yes (by subst maybe; exact .notFalse _ _)
           else .error "this test says nothing about the type"
   | .node .proof q (.atom .done) => do
     match ← exposed M n .erased Γ context (← infer M n .erased Γ context q) with

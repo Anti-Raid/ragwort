@@ -201,6 +201,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let head = self.core_form_id(form, stx)?;
                 self.list(&[&[head], args].concat(), stx)
             }
+            (Macro::Danger, &[_]) | (Macro::Unsafe, &[_] | &[_, _]) => {
+                let form = if kind == Macro::Danger {
+                    CoreForm::Danger
+                } else {
+                    CoreForm::Unsafe
+                };
+                let head = self.core_form_id(form, stx)?;
+                self.list(&[&[head], args].concat(), stx)
+            }
             (Macro::Receive, &[formals, producer, ref body @ ..]) if !body.is_empty() => self.receive(stx, formals, producer, body),
             // `rg/switch` lowers to a jump-table `switch`; `rg/guard` lowers to the core `guard` / `guard/no-traceback` form without re-raising.
             (Macro::RgSwitch, &[index, ref clauses @ ..]) => self.switch_form(stx, index, clauses),

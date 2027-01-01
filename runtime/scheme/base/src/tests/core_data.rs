@@ -55,6 +55,8 @@ fn code_as_data() {
         ("(rg/intr + 1 2.5)", "(expression (primitive @ intrinsic + (quote @ 1) (quote @ 2.5)))"),
         ("(rg/loop l ((i 0)) (if (rg/intr < i 9) (rg/continue l 1) (rg/break l i)))", "(expression (property @ (macro rg/loop) (loop @ 0 (((1 i ()) (quote @ 0))) (if @ (primitive @ intrinsic < (local @ 1) (quote @ 9)) (property @ (macro rg/continue) (continue @ 0 (quote @ 1))) (property @ (macro rg/break) (break @ 0 (local @ 1)))))))"),
         ("(rg/block b (rg/break b 1))", "(expression (property @ (macro rg/block) (block @ 0 (property @ (macro rg/break) (break @ 0 (quote @ 1))))))"),
+        ("(rg/danger 1)", "(expression (property @ (macro rg/danger) (property @ (danger) (quote @ 1))))"),
+        ("(rg/unsafe 1 2)", "(expression (property @ (macro rg/unsafe) (property @ (unsafe) (if @ (quote #f #t) (quote @ 1) (quote @ 2)))))"),
         ("'(a #(1 \"s\" #\\x) . #nil)", "(expression (quote @ (a #(1 \"s\" #\\x) . #nil)))"),
         ("(car '(1))", "(expression (call @ (import #f scheme/list 0 car) (quote @ (1))))"),
         ("", ""),

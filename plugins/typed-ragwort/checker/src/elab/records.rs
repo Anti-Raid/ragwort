@@ -6,7 +6,7 @@
 //! 1. A record never becomes an `Any`, since untyped code would see the fields that the record hides. So its data type is not safe.
 //! 2. Each field that the conversion reads is immutable, since the record would otherwise change with the struct.
 
-use ragwort_typekernel::{Count, Ctor, Data, Mode, Refusal, Term, TermId};
+use ragwort_typekernel::{Count, Ctor, Data, Level, Mode, Refusal, Term, TermId};
 
 use super::{DataForm, DataNames, Definitions, Elab, Scope, Typed, VariantNames};
 use crate::term::{Span, TypeExpr, TypeExprKind};
@@ -36,17 +36,27 @@ impl Definitions {
         if let Some(data) = self.records.get(&names) {
             return Ok(*data);
         }
+        let data = self.declare_product(names.len(), false, 0)?;
+        let variant = VariantNames { name: String::new(), native: None, fields: names.clone(), mutable: vec![false; names.len()] };
+        self.data.push(DataNames { name: "Record".to_string(), form: DataForm::Record, owner: None, params: names.len(), variants: vec![variant], safe: false });
+        self.records.insert(names, data);
+        Ok(data)
+    }
+
+    /// Declares a data type with one constructor, which has a field for each parameter. With `safe`, untyped code can use a value if it can use its fields.
+    pub(super) fn declare_product(&mut self, count: usize, safe: bool, level: u32) -> Elab<u32> {
         let data = self.kernel.next_data();
-        let count = names.len() as u32;
-        let sort = self.sort()?;
-        let params: Vec<(Count, TermId)> = names.iter().map(|_| (Count::Erased, sort)).collect();
+        let sort = self.add(Term::Sort(Level::Type(level)))?;
+        let params = vec![(Count::Erased, sort); count];
+        let flags = vec![true; count];
+        let count = count as u32;
         let kind = self.kernel.store.function_type(&params, Mode::Total, sort)?;
         let mut parts = params;
         for _ in 0..count {
             // Each field has one variable more between it and its parameter, and its parameter is one further in.
             parts.push((Count::Many, self.kernel.store.var(count - 1)?));
         }
-        let mut arguments = Vec::with_capacity(names.len());
+        let mut arguments = Vec::with_capacity(flags.len());
         for index in 0..count {
             arguments.push((Count::Erased, self.kernel.store.var(2 * count - 1 - index)?));
         }
@@ -55,18 +65,15 @@ impl Definitions {
         let result = self.add(Term::App(Mode::Total, function, arguments))?;
         let ty = self.kernel.store.function_type(&parts, Mode::Total, result)?;
         let ctor = Ctor { ty, cells: vec![false; parts.len()] };
-        let flags = vec![true; names.len()];
-        self.kernel.declare(vec![Data { ty: kind, ctors: vec![ctor], positive: flags.clone(), safe: false, exact: Vec::new(), covariant: flags }])?;
-        let variant = VariantNames { name: String::new(), native: None, fields: names.clone(), mutable: vec![false; names.len()] };
-        self.data.push(DataNames { name: "Record".to_string(), form: DataForm::Record, owner: None, params: names.len(), variants: vec![variant], safe: false });
-        self.records.insert(names, data);
+        self.kernel.declare(vec![Data { ty: kind, ctors: vec![ctor], positive: flags.clone(), safe, exact: Vec::new(), covariant: flags }])?;
         Ok(data)
     }
 
-    /// Declares the data types of all records that `ty` mentions. The structs of a module are declared in one group, so the records in their fields come first.
+    /// Declares the data types of all records, and of procedures with several numbers of arguments, that `ty` mentions. The structs of a module are declared in one group, so the records in their fields come first.
     pub(super) fn declare_records(&mut self, ty: &TypeExpr) -> Elab<()> {
         let mut todo = vec![ty];
         while let Some(ty) = todo.pop() {
+            self.declare_shapes(ty)?;
             match &ty.kind {
                 TypeExprKind::Named(_) | TypeExprKind::Struct(_) => {}
                 TypeExprKind::Nullable(inner) | TypeExprKind::Forall(_, inner) => todo.push(inner),
@@ -144,7 +151,7 @@ impl Definitions {
     }
 
     /// Returns whether a term is a variable or a field of one. The proofs need this form, and reading it again costs nothing.
-    fn is_path(&self, term: TermId) -> bool {
+    pub(super) fn is_path(&self, term: TermId) -> bool {
         let mut term = term;
         while let Term::Field(_, inner) = self.kernel.store.get(term) {
             term = inner;

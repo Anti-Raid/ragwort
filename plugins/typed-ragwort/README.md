@@ -32,8 +32,9 @@ needed. `main.rg` does not run.
 | Output | Meaning |
 | --- | --- |
 | `main.rg: ok` | The kernel confirmed the types. |
-| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as optional parameters. The next lines say what. |
+| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as effects. The next lines say what. |
 | `main.rg: ok, no typed code` | Nothing is typed here, and nothing breaks the types of other modules. |
+| `main.rg: the types do not hold if these places break them:` | The next lines are places with an operation such as `error-object-irritants`, which can give a typed value to code that breaks its type. They are allowed, and up to you to check. |
 | `main.rg:3:31: ...` | A mistake, or something that the checker cannot read yet. |
 
 The exit code is 0 if all is right, 1 if not, and 2 if a file is missing or the runtime failed.
@@ -45,5 +46,6 @@ The first run compiles the runtime to machine code and keeps it in your cache fo
 
 - Types make no code faster yet.
 - `scheme/typed` does not have `enum:` with `#:symbols`, `declare`, `inst`, `assert-type`, type variables or the types of `make-effect` yet.
+- The type of a rest parameter is written `. #^(type Int) xs`. `. [xs Int]` reads as two more parameters.
 - A module that uses functions of a host cannot run here, so no module that requires it can be checked.
 - If the kernel cannot confirm a module, other modules see only the types that are written in it.

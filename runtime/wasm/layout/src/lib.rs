@@ -490,7 +490,7 @@ records! {
         pub passes: u32,
         /// The optional parts of cp0 that run: a set of [`CP0_BITS`].
         pub cp0: u32,
-        /// [`COMPILER_OPTIONS_ABORT_TRIALS`], or no bit.
+        /// A set of the `COMPILER_OPTIONS_*` flags from [`COMPILER_OPTIONS_ABORT_TRIALS`] on.
         pub flags: u32,
         /// The most template nodes that a load may expand for calls of the module's own procedures. `0` turns that inlining off, and
         /// [`OWN_INLINE_NO_LIMIT`] sets no limit.
@@ -765,6 +765,8 @@ pub const COMPILER_OPTIONS_ABORT_TRIALS: u32 = 1;
 pub const COMPILER_OPTIONS_LITE: u32 = 2;
 /// The flag, only with [`COMPILER_OPTIONS_LITE`], that lets `gch_hot_code` compile the functions of a load once they run often.
 pub const COMPILER_OPTIONS_AUTO: u32 = 4;
+/// The flag that makes a load compile the safe version of each `(rg/unsafe fast safe)`.
+pub const COMPILER_OPTIONS_NO_UNSAFE: u32 = 8;
 /// The `own_inline_limit` that sets no limit, the default.
 pub const OWN_INLINE_NO_LIMIT: u32 = u32::MAX;
 /// The bits of the record's `passes`, by name: the `Passes` of `ragwort-compiler`, whose tests check them.
@@ -1257,6 +1259,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
     facts.add("compiler_options.lite", COMPILER_OPTIONS_LITE);
     facts.add("compiler_options.auto", COMPILER_OPTIONS_AUTO);
+    facts.add("compiler_options.no_unsafe", COMPILER_OPTIONS_NO_UNSAFE);
     facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
     for &(name, bit) in PASS_BITS {
         facts.add(&format!("passes.{name}"), bit);

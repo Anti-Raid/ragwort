@@ -67,6 +67,7 @@ pub enum ItemKind {
     Special { name: String, form: String },
     Hint { from: SExpr, to: SExpr, text: String },
     Refuse { name: String, text: String },
+    Danger { name: String, text: String },
     Message { key: String, text: String },
 }
 
@@ -216,6 +217,7 @@ impl Item {
             ("special:", [name, special]) => ItemKind::Special { name: name.name("a name")?, form: special.name("a form of the language")? },
             ("hint:", [from, to, text]) => ItemKind::Hint { from: from.clone(), to: to.clone(), text: Self::text(text)? },
             ("refuse:", [name, text]) => ItemKind::Refuse { name: name.name("a name")?, text: Self::text(text)? },
+            ("danger:", [name, text]) => ItemKind::Danger { name: name.name("a name")?, text: Self::text(text)? },
             ("message:", [key, text]) => ItemKind::Message { key: key.name("the key of an error")?, text: Self::text(text)? },
             _ => return Err(form.problem(&format!("unknown or malformed definition `{head}`"))),
         };

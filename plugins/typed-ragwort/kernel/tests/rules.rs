@@ -62,7 +62,7 @@ fn no_relation_is_forgotten() {
     assert_eq!(relations(LEAN), ["Judg", "Ok", "Recursive", "FieldsOk", "CtorOk", "ParamsOk"]);
     let helpers = [
         // These say what another definition computes: the kernel has a function for each one, or none is needed.
-        "Place", "Computes", "Narrows", "AnyTele", "FieldType", "PlainFieldType", "TotalType", "Order", "PartAt", "Equal",
+        "Place", "Computes", "FunType", "AlwaysTrue", "Narrows", "AnyTele", "FieldType", "PlainFieldType", "TotalType", "Order", "PartAt", "Equal",
         // The forms of `Recursive` and `Covariant`
         "Nested", "Covariance",
         "Covariant", "CovariantFields", "CovariantCtor",

@@ -93,7 +93,8 @@ impl OptionsRecord {
         let cp0 = u16::try_from(self.cp0.get()).ok().and_then(Cp0Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
         let flags = self.flags.get();
         let tier = ragwort_wasm_layout::COMPILER_OPTIONS_LITE | ragwort_wasm_layout::COMPILER_OPTIONS_AUTO;
-        if flags & !(ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS | tier) != 0 || flags & tier == ragwort_wasm_layout::COMPILER_OPTIONS_AUTO {
+        let known = ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS | ragwort_wasm_layout::COMPILER_OPTIONS_NO_UNSAFE | tier;
+        if flags & !known != 0 || flags & tier == ragwort_wasm_layout::COMPILER_OPTIONS_AUTO {
             return Err(ERR_INVALID_ARG);
         }
         let abort_trials = flags & ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0;
@@ -433,7 +434,8 @@ impl<'gc> Inputs<'gc> {
 
     /// Returns the description of the module. `sessions` are those of [`Inputs::sessions`].
     fn source<'s>(&'s self, sessions: &'s [&'s SyntaxSession], options: CompilerOptions) -> Source<'s, 'gc> {
-        Source { name: &self.name, callable: hosts(), printer: None, files: sessions, implicit: &self.implicit, inline_own: options.inlines_own() }
+        let no_unsafe = OPTIONS.with(|record| record.flags.get()) & ragwort_wasm_layout::COMPILER_OPTIONS_NO_UNSAFE != 0;
+        Source { name: &self.name, callable: hosts(), printer: None, files: sessions, implicit: &self.implicit, inline_own: options.inlines_own(), no_unsafe }
     }
 
     /// Returns the `(#nil . error)` for `failed`, or fails with the status of a limit that stopped the load.

@@ -76,6 +76,16 @@ pub(crate) enum Found<'gc, K> {
     ModuleCompileTime(u32),
 }
 
+/// Where code is relative to an `rg/unsafe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsafety {
+    Outside,
+    /// In the fast version, which may name unsafe intrinsics.
+    Inside,
+    /// In the safe version, which a host without unsafe code compiles.
+    Fallback,
+}
+
 /// Per-load macro expansion state; `K` is the front end's keyword type.
 pub struct Engine<'a, 'gc, K> {
     pub mc: &'a Mutation<'gc>,
@@ -133,6 +143,10 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) in_transformer: bool,
     /// True while expanding code that runs during expansion: a transformer expression or a `define-for-syntax` definition.
     pub compile_time: bool,
+    /// Whether the code being expanded may name unsafe intrinsics.
+    pub(crate) unsafety: Unsafety,
+    /// Whether each `rg/unsafe` becomes its safe version. See [`Source::no_unsafe`](crate::Source::no_unsafe).
+    pub(crate) no_unsafe: bool,
     /// Whether the core forms get properties, see [`Core::Property`](ragwort_compiler::front::Core::Property). A load has none.
     pub(crate) noting: bool,
     /// The properties on each local variable as data, innermost first, if the core forms get properties.
@@ -278,6 +292,8 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             quoted: Vec::new(),
             in_transformer: false,
             compile_time: false,
+            unsafety: Unsafety::Outside,
+            no_unsafe: false,
             noting: false,
             local_properties: HashMap::new(),
             compile_vars: Vec::new(),

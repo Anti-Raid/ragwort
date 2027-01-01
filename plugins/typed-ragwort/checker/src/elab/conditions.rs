@@ -333,6 +333,9 @@ impl Definitions {
                 if !outcome {
                     self.rule_out(&mut inside, term)?;
                 }
+            } else if value.mode == Mode::Total {
+                let fact = self.nil_or_not(&inside, term, exposed, outcome)?;
+                inside.facts.extend(fact);
             }
             let span = match &next {
                 Next::Code(code) => code.span(),
@@ -406,6 +409,30 @@ impl Definitions {
             }
             _ => return Ok(None),
         };
+        self.new_fact(inside, value, narrowed)
+    }
+
+    /// Returns what the test `value` says about itself if its type `ty` is a `Nullable`. If it counts as true, it is not `#nil`. If it counts as false, it is `#nil`, unless the other values can
+    /// count as false too. Both terms are outside of the proof.
+    fn nil_or_not(&mut self, inside: &Scope, value: TermId, ty: TermId, outcome: bool) -> Elab<Option<Fact>> {
+        let Term::Nullable(inner) = self.kernel.store.get(ty) else { return Ok(None) };
+        // A type that is not known yet can still become `Bool`.
+        if !outcome && (self.is_open(inner) || !self.kernel.is_always_true(inner)) {
+            return Ok(None);
+        }
+        let inner = if outcome {
+            inner
+        } else {
+            self.add(Term::Base(Base::Nil))?
+        };
+        let (value, inner) = (self.kernel.store.shift(value, 1)?, self.kernel.store.shift(inner, 1)?);
+        let proof = self.kernel.store.var(0)?;
+        let narrowed = Typed { term: self.add(Term::Down(inner, value, proof))?, ty: inner, mode: Mode::Total };
+        self.new_fact(inside, value, narrowed)
+    }
+
+    /// Returns the fact that the variable `value` is `narrowed`, if that says something new.
+    fn new_fact(&mut self, inside: &Scope, value: TermId, narrowed: Typed) -> Elab<Option<Fact>> {
         let Some(level) = self.tested_level(inside, value) else { return Ok(None) };
         // A fact that says less than what is known does not help.
         let known = self.read(inside, level)?;

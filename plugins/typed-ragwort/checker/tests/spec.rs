@@ -216,7 +216,7 @@ fn enums_exhaustive_match_and_symbol_enums() {
 }
 
 #[test]
-fn explicit_nil_narrowing_and_no_bare_truthiness_narrowing() {
+fn nil_narrowing() {
     assert_ok(
         r#"
         (define: (or-zero [x (Nullable Int)]) -> Int
@@ -226,7 +226,7 @@ fn explicit_nil_narrowing_and_no_bare_truthiness_narrowing() {
         "#,
     );
 
-    // Bare `(if x ...)` MUST NOT narrow `(Nullable Int)` to `Int` (Hole 6)
+    // This older checker does not narrow `(Nullable Int)` to `Int` in `(if x ...)`. The new elaborator does.
     assert_err_contains(
         r#"
         (define: (bad [x (Nullable Int)]) -> Int

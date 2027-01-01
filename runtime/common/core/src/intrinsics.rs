@@ -39,6 +39,8 @@ bitflags::bitflags! {
         /// Only code that the compiler or a front end generates calls the operation. No source can name it, so it can trust its
         /// arguments. Allowed on reply ops too.
         const COMPILER_ONLY = 1 << 13;
+        /// The operation trusts its arguments, so a wrong use can damage the runtime's memory. Source can only name it inside `rg/unsafe`.
+        const UNSAFE = 1 << 14;
     }
 }
 

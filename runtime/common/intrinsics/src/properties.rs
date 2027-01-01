@@ -48,6 +48,11 @@ impl Intrinsic {
         self.def().is_compiler_only()
     }
 
+    /// See [`Def::is_unsafe`](crate::Def::is_unsafe).
+    pub fn is_unsafe(self) -> bool {
+        self.def().is_unsafe()
+    }
+
     /// See [`Def::is_commutative_binary`](crate::Def::is_commutative_binary).
     pub fn is_commutative_binary(self) -> bool {
         self.def().is_commutative_binary()

@@ -14,10 +14,11 @@ use std::collections::{HashMap, HashSet};
 
 use ragwort_typekernel::{Base, Context, Count, Entry, Lit, Mode, NumOp, Place, Prim, Refusal, Term, TermId};
 
+use super::clauses::Shape;
 use super::plain::{Binder, Made, Node, NodeId, Plain};
 use super::{DataForm, Definitions, Global, Inline, Name, NativeForm};
 use crate::sexpr::{SExpr, SExprKind};
-use crate::term::{self, Binding, GlobalId, Item, Lambda, Literal, Module, Pattern, Problem, TypeDecl, VarId};
+use crate::term::{self, Binding, Dispatch, GlobalId, Item, Lambda, Literal, Module, Pattern, Problem, Range, TypeDecl, VarId};
 
 /// The kernel's term for an item of the module.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +61,18 @@ pub(super) struct Comparison<'a> {
     /// The procedures that hold a branch.
     shared: HashMap<Binder, NodeId>,
     same: HashSet<(NodeId, NodeId)>,
+    /// The parts of procedures of the accepted program that untyped code can break.
+    guarded: HashMap<NodeId, Vec<(usize, bool)>>,
+    /// The procedures of the accepted program that take fewer arguments than the one that they call, and that untyped code could get.
+    separate: HashSet<NodeId>,
+}
+
+/// A part of a procedure of the accepted program.
+#[derive(Clone, Copy, Debug)]
+struct KernelPart {
+    whole: NodeId,
+    count: usize,
+    is_rest: bool,
 }
 
 impl<'a> Comparison<'a> {
@@ -115,7 +128,7 @@ impl<'a> Comparison<'a> {
             bools: HashSet::new(),
             pairs: HashMap::new(),
             shared: HashMap::new(),
-            same: HashSet::new(),
+            same: HashSet::new(), guarded: HashMap::new(), separate: HashSet::new(),
         })
     }
 
@@ -301,14 +314,22 @@ impl<'a> Comparison<'a> {
                 self.plain.add(Node::Assign(variable, value))
             }
             term::Term::Lambda(lambda) => self.source_lambda(lambda),
+            term::Term::CaseLambda(lambdas) => match lambdas.as_slice() {
+                [lambda] => self.source_lambda(lambda),
+                _ => self.source_clauses(lambdas),
+            },
             term::Term::Call(callee, arguments) => self.source_call(*callee, arguments),
             term::Term::The(_, value) => self.source_value(*value),
             term::Term::Match { value, arms } => self.source_match(*value, arms),
+            term::Term::Guard { var, handler, body } => {
+                let body = self.source_value(*body)?;
+                let handler = self.source_procedure(&[*var], *handler)?;
+                let Node::Lambda(params, handler) = self.plain.get(handler).clone() else { return Err(DIFFERENT) };
+                self.plain.add(Node::Guard(params[0], handler, body))
+            }
             // The elaborator does not support these.
             term::Term::WasFalse(_)
             | term::Term::Receive { .. }
-            | term::Term::CaseLambda(_)
-            | term::Term::Guard { .. }
             | term::Term::Assert(..)
             | term::Term::Inst(..)
             | term::Term::MakeEffect(_)
@@ -422,9 +443,75 @@ impl<'a> Comparison<'a> {
     }
 
     fn source_lambda(&mut self, lambda: &Lambda) -> Made<NodeId> {
-        Self::require(lambda.rest.is_none() && lambda.params.iter().all(|param| param.default.is_none()))?;
-        let vars: Vec<VarId> = lambda.params.iter().map(|param| param.var).collect();
+        if !Range::of_lambda(lambda).is_plain() {
+            return self.source_clauses(std::slice::from_ref(lambda));
+        }
+        self.source_whole(lambda)
+    }
+
+    /// Returns the procedure that gets all arguments, and the rest arguments as a list.
+    fn source_whole(&mut self, lambda: &Lambda) -> Made<NodeId> {
+        let vars: Vec<VarId> = lambda.params.iter().chain(&lambda.rest).map(|param| param.var).collect();
         self.source_procedure(&vars, lambda.body)
+    }
+
+    /// Returns a procedure with these clauses as one with a part for each number of arguments.
+    fn source_clauses(&mut self, lambdas: &[Lambda]) -> Made<NodeId> {
+        let ranges: Vec<Range> = lambdas.iter().map(Range::of_lambda).collect();
+        let dispatch = Dispatch::of(&ranges);
+        let (mut values, mut wholes) = (Vec::with_capacity(lambdas.len()), Vec::with_capacity(lambdas.len()));
+        for lambda in lambdas {
+            let whole = self.source_whole(lambda)?;
+            let binder = self.plain.bound(false);
+            values.push((binder, false, whole));
+            wholes.push(self.plain.add(Node::Local(binder))?);
+        }
+        let mut parts = Vec::new();
+        for route in dispatch.routes() {
+            let (range, whole) = (ranges[route.clause], wholes[route.clause]);
+            parts.push(if route.count == range.most && (route.is_rest || !range.has_rest) {
+                whole
+            } else {
+                self.source_part(&lambdas[route.clause], whole, route.count)?
+            });
+        }
+        let made = self.plain.add(Node::Clauses(Shape::of(&dispatch), parts))?;
+        self.bind_all(values, made)
+    }
+
+    /// Returns the procedure that takes `count` arguments, works out the defaults of the other parameters from left to right, and calls `whole`.
+    fn source_part(&mut self, lambda: &Lambda, whole: NodeId, count: usize) -> Made<NodeId> {
+        let (mut params, mut values, mut arguments) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, param) in lambda.params.iter().enumerate() {
+            let value = if let (true, Some(default)) = (index >= count, param.default) {
+                Some(self.source_value(default)?)
+            } else {
+                None
+            };
+            let binder = self.plain.bound(false);
+            match value {
+                Some(value) => values.push((binder, false, value)),
+                None => params.push(binder),
+            }
+            self.vars.insert(param.var, binder);
+            arguments.push(self.plain.add(Node::Local(binder))?);
+        }
+        if lambda.rest.is_some() {
+            let mut list = self.plain.null();
+            let mut items = Vec::new();
+            for _ in lambda.params.len()..count {
+                let binder = self.plain.bound(false);
+                params.push(binder);
+                items.push(self.plain.add(Node::Local(binder))?);
+            }
+            for item in items.into_iter().rev() {
+                list = self.plain.add(Node::Pair(item, list))?;
+            }
+            arguments.push(list);
+        }
+        let call = self.plain.call(whole, arguments)?;
+        let body = self.bind_all(values, call)?;
+        self.plain.add(Node::Lambda(params, body))
     }
 
     /// A parameter that a `set!` names is a new variable with the value of the argument.
@@ -684,6 +771,7 @@ impl<'a> Comparison<'a> {
 
     fn kernel_value(&mut self, context: Context, term: TermId) -> Made<NodeId> {
         self.plain.step()?;
+        let typed = term;
         let term = self.bare(term);
         match self.get(term) {
             Term::Var(index) => self.kernel_variable(context, index),
@@ -697,8 +785,8 @@ impl<'a> Comparison<'a> {
                 Some(data) if data.form == DataForm::Struct => self.plain.add(Node::Maker(number)),
                 _ => Err(DIFFERENT),
             },
-            Term::Body(..) | Term::Lam(..) => self.kernel_lambda(context, term),
-            Term::App(mode, function, arguments) => self.kernel_call(context, mode, function, arguments),
+            Term::Body(..) | Term::Lam(..) => self.kernel_lambda(context, term, typed),
+            Term::App(mode, function, arguments) => self.kernel_call(context, term, mode, function, arguments),
             Term::AppAny(function, arguments) => {
                 let function = self.kernel_value(context, function)?;
                 let arguments = self.kernel_arguments(context, arguments)?;
@@ -722,6 +810,13 @@ impl<'a> Comparison<'a> {
                 let body = self.below(context, Entry::late(ty), Meaning::Value(binder), body)?;
                 self.plain.add(Node::Rec(binder, value, body))
             }
+            Term::Guard(body, handler) => {
+                let body = self.kernel_value(context, body)?;
+                let any = self.definitions.kernel.store.base(Base::Any)?;
+                let binder = self.plain.bound(false);
+                let handler = self.below(context, Entry::plain(Count::Many, any), Meaning::Value(binder), handler)?;
+                self.plain.add(Node::Guard(binder, handler, body))
+            }
             Term::Declare(ty, body) => {
                 let binder = self.plain.binder();
                 let body = self.below(context, Entry::late(ty), Meaning::Value(binder), body)?;
@@ -739,6 +834,8 @@ impl<'a> Comparison<'a> {
                 self.plain.branch(test, then, other)
             }
             Term::Match(_, value, cases) => self.kernel_match(context, value, cases),
+            // A part of a procedure is the procedure itself.
+            Term::Field(index, value) if let Some(part) = self.kernel_part(context, index, value)? => self.kernel_part_value(context, typed, part),
             Term::Field(index, value) => {
                 let name = self.kernel_field(context, index, value)?;
                 let value = self.kernel_value(context, value)?;
@@ -785,7 +882,8 @@ impl<'a> Comparison<'a> {
         Ok(node)
     }
 
-    fn kernel_lambda(&mut self, context: Context, term: TermId) -> Made<NodeId> {
+    /// `typed` is the same procedure with the type that it gets there.
+    fn kernel_lambda(&mut self, context: Context, term: TermId, typed: TermId) -> Made<NodeId> {
         let (mut inside, mut rest) = (context, term);
         let mut params = Vec::new();
         let outside = self.meanings.len();
@@ -803,7 +901,19 @@ impl<'a> Comparison<'a> {
         let Term::Body(_, body) = self.get(rest) else { return Err(DIFFERENT) };
         let body = self.kernel_value(inside, body)?;
         self.meanings.truncate(outside);
-        self.plain.add(Node::Lambda(params, body))
+        let count = params.len();
+        let node = self.plain.add(Node::Lambda(params, body))?;
+        // The comparison can take this for the procedure that it calls, so the same rule holds as for a part.
+        if let Some(called) = self.plain.passes_to(node)
+            && self.guarded.get(&called).is_some_and(|guarded| guarded.iter().any(|part| *part != (count, false)))
+        {
+            let typing = self.definitions.kernel.infer(Place::Runtime, context, typed)?;
+            let ty = self.definitions.kernel.exposed(context, typing.ty)?;
+            if self.hides(called, ty) {
+                self.separate.insert(node);
+            }
+        }
+        Ok(node)
     }
 
     fn kernel_let(&mut self, context: Context, entry: Entry, assigned: bool, value: TermId, body: TermId) -> Made<NodeId> {
@@ -833,13 +943,14 @@ impl<'a> Comparison<'a> {
         Ok(nodes)
     }
 
-    fn kernel_call(&mut self, context: Context, mode: Mode, function: TermId, arguments: TermId) -> Made<NodeId> {
+    fn kernel_call(&mut self, context: Context, term: TermId, mode: Mode, function: TermId, arguments: TermId) -> Made<NodeId> {
         let function = self.bare(function);
         match self.get(function) {
             Term::Ctor(number, ctor) => {
                 let data = self.definitions.data.get(number as usize).ok_or(DIFFERENT)?;
                 let variant = data.variants.get(ctor as usize).ok_or(DIFFERENT)?;
                 match (data.form, &variant.native) {
+                    (DataForm::Clauses, _) => return self.kernel_clauses(context, number, term),
                     (DataForm::Record, _) => {
                         let names = variant.fields.clone();
                         return self.struct_of(context, mode, &names, arguments);
@@ -868,8 +979,21 @@ impl<'a> Comparison<'a> {
             _ => {}
         }
         let gives_bool = self.gives_bool(context, function);
-        let function = self.kernel_value(context, function)?;
-        let arguments = self.kernel_arguments(context, arguments)?;
+        let mut whole = None;
+        if let Term::Field(index, value) = self.get(function) {
+            whole = self.kernel_part(context, index, value)?;
+        }
+        let takes_rest = whole.is_some_and(|part| part.is_rest);
+        let function = match whole {
+            Some(part) => part.whole,
+            None => self.kernel_value(context, function)?,
+        };
+        let mut arguments = self.kernel_arguments(context, arguments)?;
+        if takes_rest {
+            // The runtime makes the list from the rest arguments.
+            let list = arguments.pop().ok_or(DIFFERENT)?;
+            arguments.extend(self.plain.items(list)?.ok_or(DIFFERENT)?);
+        }
         let call = self.plain.call(function, arguments)?;
         if gives_bool {
             self.bools.insert(call);
@@ -943,6 +1067,72 @@ impl<'a> Comparison<'a> {
         Ok((number, data.params as u32))
     }
 
+    /// Returns which part of a procedure a field is, or nothing if `value` is no procedure with parts.
+    fn kernel_part(&mut self, context: Context, index: u32, value: TermId) -> Made<Option<KernelPart>> {
+        let typing = self.definitions.kernel.infer(Place::Runtime, context, value)?;
+        let ty = self.definitions.kernel.exposed(context, typing.ty)?;
+        let Some(number) = self.definitions.data_of(ty) else { return Ok(None) };
+        let Some(shape) = self.definitions.shape_of(number) else { return Ok(None) };
+        let index = index.checked_sub(self.definitions.data[number as usize].params as u32).ok_or(DIFFERENT)? as usize;
+        let (count, is_rest) = match (shape.counts.get(index), shape.rest) {
+            (Some(count), _) => (*count, false),
+            (None, Some(count)) if index == shape.counts.len() => (count, true),
+            _ => return Err(DIFFERENT),
+        };
+        let whole = self.kernel_value(context, value)?;
+        self.guarded.insert(whole, self.definitions.guarded_parts(ty));
+        Ok(Some(KernelPart { whole, count, is_rest }))
+    }
+
+    /// Returns a part that is used as a procedure. When the program runs, it is the whole procedure, which also takes other arguments.
+    fn kernel_part_value(&mut self, context: Context, term: TermId, part: KernelPart) -> Made<NodeId> {
+        let typing = self.definitions.kernel.infer(Place::Runtime, context, term)?;
+        let ty = self.definitions.kernel.exposed(context, typing.ty)?;
+        // The whole procedure does not take the rest arguments as a list.
+        Self::require(!part.is_rest && !self.hides(part.whole, ty))?;
+        Ok(part.whole)
+    }
+
+    fn hides(&self, whole: NodeId, kept: TermId) -> bool {
+        self.guarded.get(&whole).is_some_and(|guarded| self.definitions.hides(guarded, kept))
+    }
+
+    /// Returns a procedure with parts. If each of them is that part of one procedure, or only passes its arguments on to it, it is that procedure.
+    fn kernel_clauses(&mut self, context: Context, number: u32, term: TermId) -> Made<NodeId> {
+        let Term::App(_, _, arguments) = self.get(term) else { return Err(DIFFERENT) };
+        let shape = self.definitions.shape_of(number).cloned().ok_or(DIFFERENT)?;
+        let values = self.run_arguments(arguments);
+        let counts: Vec<(usize, bool)> = shape.counts.iter().map(|count| (*count, false)).chain(shape.rest.map(|count| (count, true))).collect();
+        Self::require(values.len() == counts.len())?;
+        let (mut parts, mut origins) = (Vec::with_capacity(values.len()), Vec::with_capacity(values.len()));
+        for (value, (count, is_rest)) in values.into_iter().zip(counts) {
+            let part = match self.get(self.bare(value)) {
+                Term::Field(index, whole) => self.kernel_part(context, index, whole)?,
+                _ => None,
+            };
+            if let Some(part) = part {
+                Self::require((part.count, part.is_rest) == (count, is_rest))?;
+                parts.push(part.whole);
+                origins.push(Some(part.whole));
+                continue;
+            }
+            let node = self.kernel_value(context, value)?;
+            parts.push(node);
+            // A procedure that gets a list and passes it on does not pass on the rest arguments.
+            origins.push(self.plain.passes_to(node).filter(|_| !is_rest));
+        }
+        let Some(first) = origins.first().copied().flatten() else { return self.plain.add(Node::Clauses(shape, parts)) };
+        if origins.iter().any(|origin| *origin != Some(first)) || !matches!(self.plain.get(first), Node::Local(_)) {
+            // A part on its own would be the whole procedure in the new one.
+            Self::require(!origins.iter().zip(&parts).any(|(origin, part)| *origin == Some(*part)))?;
+            return self.plain.add(Node::Clauses(shape, parts));
+        }
+        let typing = self.definitions.kernel.infer(Place::Runtime, context, term)?;
+        let ty = self.definitions.kernel.exposed(context, typing.ty)?;
+        Self::require(!self.hides(first, ty))?;
+        Ok(first)
+    }
+
     fn kernel_field(&mut self, context: Context, index: u32, value: TermId) -> Made<String> {
         let (number, params) = self.kernel_struct(context, value)?;
         let index = index.checked_sub(params).ok_or(DIFFERENT)?;
@@ -964,7 +1154,7 @@ impl<'a> Comparison<'a> {
         let value = self.kernel_value(context, value)?;
         let Term::Case(arm, rest) = self.get(cases) else { return Err(DIFFERENT) };
         Self::require(matches!(self.get(rest), Term::Done))?;
-        let arm = self.kernel_lambda(context, arm)?;
+        let arm = self.kernel_lambda(context, arm, arm)?;
         let Node::Lambda(params, body) = self.plain.get(arm).clone() else { return Err(DIFFERENT) };
         Self::require(params.len() == names.len())?;
         let (whole, is_new) = self.matched(value);
@@ -1058,8 +1248,8 @@ impl<'a> Comparison<'a> {
             // A value that is used as a procedure of a less generic type is a procedure that calls it.
             (Node::Library(_) | Node::Maker(_) | Node::IsStruct(_), Node::Lambda(..)) => Ok(Some((source, self.called_by(found)?))),
             (Node::Local(var), Node::Lambda(..)) if self.plain.is_fixed(var) => Ok(Some((source, self.called_by(found)?))),
-            // If the variable can change, it is read once.
-            (Node::Local(_) | Node::Global(_), Node::Let { var, assigned: false, value, body }) => {
+            // If the variable can change, it is read once. Another value is also worked out once.
+            (Node::Local(_) | Node::Global(_) | Node::Call(..) | Node::Field(..) | Node::If(..), Node::Let { var, assigned: false, value, body }) => {
                 let called = self.called_by(body)?;
                 Self::require(self.plain.is_local(called, var))?;
                 Ok(Some((source, value)))
@@ -1106,6 +1296,11 @@ impl<'a> Comparison<'a> {
                 self.compare(value, found_value)?;
                 Ok(Some((body, found_body)))
             }
+            (Node::Guard(var, handler, body), Node::Guard(found_var, found_handler, found_body)) => {
+                self.compare(body, found_body)?;
+                self.pair(var, found_var)?;
+                Ok(Some((handler, found_handler)))
+            }
             (Node::Lambda(params, body), Node::Lambda(found_params, found_body)) => {
                 Self::require(params.len() == found_params.len())?;
                 for (param, found) in params.into_iter().zip(found_params) {
@@ -1118,6 +1313,13 @@ impl<'a> Comparison<'a> {
                 self.compare(function, found_function)?;
                 for (argument, found) in arguments.into_iter().zip(found_arguments) {
                     self.compare(argument, found)?;
+                }
+                Ok(None)
+            }
+            (Node::Clauses(shape, parts), Node::Clauses(found_shape, found_parts)) => {
+                Self::require(shape == found_shape && parts.len() == found_parts.len())?;
+                for (part, found) in parts.into_iter().zip(found_parts) {
+                    self.compare(part, found)?;
                 }
                 Ok(None)
             }
@@ -1221,6 +1423,7 @@ impl<'a> Comparison<'a> {
 
     /// Returns the procedure that `found` calls with its own parameters in the same order.
     fn called_by(&self, found: NodeId) -> Made<NodeId> {
+        Self::require(!self.separate.contains(&found))?;
         let Node::Lambda(params, body) = self.plain.get(found) else { return Err(DIFFERENT) };
         let Node::Call(function, arguments) = self.plain.get(*body) else { return Err(DIFFERENT) };
         Self::require(params.len() == arguments.len())?;

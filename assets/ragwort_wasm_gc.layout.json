@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x4ebfd6881e8c6880",
+  "stamp": "0x1d4d8dda35efe4ad",
   "objects": {
     "pair": {
       "number": 15,
@@ -434,6 +434,7 @@
   "compiler_options.abort_trials": { "type": "u32", "value": 1 },
   "compiler_options.lite": { "type": "u32", "value": 2 },
   "compiler_options.auto": { "type": "u32", "value": 4 },
+  "compiler_options.no_unsafe": { "type": "u32", "value": 8 },
   "compiler_options.no_limit": { "type": "u32", "value": 4294967295 },
   "passes.cp0": { "type": "u32", "value": 1 },
   "passes.escapes": { "type": "u32", "value": 2 },
@@ -533,7 +534,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0xfec0f44999590f68" },
+  "intrinsics": { "type": "u64", "value": "0x689b2fc10d4e5fd6" },
   "kind_names": { "type": "u64", "value": "0x397f06e79e2d5c1f" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1211,5 +1212,7 @@
   "intrinsic.set-box!.args_min": { "type": "u64", "value": 2 },
   "intrinsic.set-box!.args_max": { "type": "i32", "value": 2 },
   "intrinsic.module-ref.args_min": { "type": "u64", "value": 2 },
-  "intrinsic.module-ref.args_max": { "type": "i32", "value": 2 }
+  "intrinsic.module-ref.args_max": { "type": "i32", "value": 2 },
+  "intrinsic.dummy-unsafe.args_min": { "type": "u64", "value": 1 },
+  "intrinsic.dummy-unsafe.args_max": { "type": "i32", "value": 1 }
 }

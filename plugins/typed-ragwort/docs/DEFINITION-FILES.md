@@ -98,6 +98,7 @@ Two more things are trusted: a library procedure behaves as the type of its `def
 | `(special: name form)` | The language itself handles calls of this procedure: `field`, `set-field`, or `unsupported` |
 | `(hint: (S a ...) (T b ...) "text")` | A help for a mismatch between these types |
 | `(refuse: name "text")` | This name cannot be used in typed code |
+| `(danger: name "text")` | This procedure or operation can break the types of a program. Typed code has to write it in `rg/danger`, and each use is reported, also in untyped code |
 | `(message: key "text")` | The text of an error of the language itself |
 
 An overload cannot choose between different procedures, since types do not exist at run time.
@@ -191,6 +192,45 @@ The jump table of a large `match` arrives at the checker as a `match` whose patt
 
 The translator of `ragwort-optimizer` reads a procedure without parameters that is called in one place at that call. `match` makes one for each arm before it tests anything, so its body could not use what the test says.
 
+### Optional and rest parameters, and `case-lambda`
+
+`checker/src/elab/clauses.rs` needs nothing new from the kernel either. `(define: (f [x Int] [y Int 10]) ...)` has the type `(-> (Int #:opt Int) Int)`. For the kernel, its value has one procedure for each number of
+arguments, and a last one that gets the rest arguments as a list. When the program runs, there is only `f`.
+
+- A call chooses the part by its number of arguments. The first clause that takes them runs, as in the runtime (`Dispatch` in `checker/src/term.rs`).
+- The body of each clause is checked once. A part with fewer arguments works out the defaults from left to right and calls the whole procedure.
+- Inside of the body, a rest parameter `[xs Int]` is a `(List Int)`.
+- A procedure with several numbers of arguments can be used as one that takes fewer of them, as in `(map f xs)`.
+
+The kernel cannot see that such a use still is the whole procedure. Take `f` with the type `(-> (Any #:opt Int) Any)`: as a `(-> (Any) Any)` it could become an `Any`, and untyped code could then pass it a string for the `Int`.
+So a procedure only loses parts if its new type can never become an `Any`, or if the lost parts take anything. A type variable counts as an `Any`, since a caller can choose that. `Definitions::hides` is this rule, and
+`same_program` checks it again. It is not in the Lean proofs.
+
+Limits: in a real module, the type of a rest parameter is written `. #^(type Int) xs`, since `. [xs Int]` reads as two more parameters. A parameter that `set!` changes cannot stand next to a default that is no constant. A struct
+field with such a procedure is never open to untyped code. A generic one cannot be in a list or a struct, as for other generic procedures.
+
+### `guard`
+
+The kernel has a rule for it: the raised value is an `Any`, and the body and the handler have one type. A clause such as `((string? e) e)` narrows `e` like any other test. Without a clause that fits, the value is raised again, which
+fits every type. What `raise` takes has to fit `Any`, so a typed vector cannot be raised. The errors of the runtime are the exception, see `rg/danger` below.
+
+### `rg/danger` and `rg/unsafe`
+
+| | `(rg/danger expr)` | `(rg/unsafe fast safe)` |
+|---|---|---|
+| What can go wrong | A value does not fit its type | The memory of the runtime is damaged |
+| What is allowed inside | What a `danger:` names, such as `error-object-irritants` | Unsafe intrinsics |
+| Who insists on it | This checker, in typed code | The expander of ragwort, in all code |
+
+They are about different things, and neither allows what the other does. Neither turns a check of types off: everything inside has to have the right types, and both versions of an `rg/unsafe` the same one.
+
+`optimizer/src/danger.rs` looks for dangerous operations in the expanded code of each module, typed or not. Untyped code matters, since it can catch the error of typed code. The places are in the report after the verdict,
+unless no module has typed code. So a plain `ok` means that the types hold, if all modules of the program were checked and its unsafe code is right. `dangerous_places_are_reported` in `optimizer/tests/check.rs` tests this.
+
+To this checker, an `rg/unsafe` is an `if` whose test nobody knows, so both versions are checked. It does not report them: wrong unsafe code can break anything, and looking for `rg/unsafe` in the source finds it.
+
+An unsafe intrinsic has its type in `builtins.rgt`, in the library `unsafe`. So far there is only `dummy-unsafe`, which returns its argument.
+
 ### What `same_program` trusts
 
 It uses nothing that the elaborator found out, and refuses every difference that it does not know. It trusts:
@@ -211,7 +251,7 @@ It uses nothing that the elaborator found out, and refuses every difference that
 | 6 | `same_program` for the new elaborator | **Done:** `checker/src/elab/same_program.rs`. It writes both programs without types (`plain.rs`) and compares them. Its test makes about 16,000 wrong versions of 21 programs, and each is noticed |
 | 7 | All test programs through both, then `ragwort-optimizer` uses the new one | **Done:** no program gets a worse verdict, with the checker's own front and with the real expander (`optimizer/tests/check.rs`). The translator has a `Reader::Old` for the old checker, which goes with it |
 | 8 | Dependent types in programs: `total:`, and proofs from tests | Needs the number of a local variable in types, see below |
-| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes and tables:** `containers` and `enums` in `checker/tests/both.rs` and `enums_go_between_modules` in `optimizer/tests/check.rs` |
+| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes, tables, optional and rest parameters, `case-lambda` and `guard`:** `containers`, `enums`, `several_numbers_of_arguments` and `guards` in `checker/tests/both.rs`, and the tests of the same names in `optimizer/tests/check.rs` |
 
 One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the data of an expanded module names `n`, but does not say which variable of that name it is (`core_data.rs`, `docs/EXPANDED-MODULES.md`, `ragwort::host::expanded`).
 
@@ -225,6 +265,12 @@ One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the 
 - `'()` is a `Null`, which becomes a list where one is needed. `(cons 1 '())` without an expected type is a list.
 - A call is tried again with the expected type and the common types if its arguments alone give no fitting type. Retries and conversions of parts have a limit for each definition.
 - Loading all files and `builtins.rgt` takes 17 ms in a release build. One session needs this once.
+- The error object of a runtime fault has the values of the failed operation in `error-object-irritants`, as they are. So a `(Vector Int)` from a failed `vector-ref` can get to untyped code, which can write a string to it. The
+  user wants to keep live values there, so this is not prevented but reported: see the next section.
+- A program with `rg/danger` can have values that do not fit their types. So an optimizer must not remove a check of the runtime because of a type in such a program, or wrong types would become damaged memory.
+- A future optimizer must not conclude from the type `Table` or `Vector` that a value can be written: `table-freeze!` freezes a table that other code still has as a `Table`, and a test on an `Any` gives a `Vector` for a frozen
+  one too. It also must not expect a resumption to get only values of its type, since `effect/cancel` and `effect/copy` pass it a symbol.
+- `(if x ...)` says in its first branch that a `(Nullable T)` is a `T`. In the second one it is `#nil`, unless a `T` can count as false too: `Bool`, `None`, `Any` and type variables. So `(and f (f 1))` is the result of `f` or `#nil`.
 - *Open:* a constant such as `#(1 2)`. The data of an expanded module has its items, and the checker does not read them yet.
 - *Open:* a `(List (Vector Int))` is no `(List (ReadVector Int))`. A conversion works on the value itself, not inside of a list or another container, as for records.
 - *Open:* `#:symbols` works in the checker only. The `enum` of the runtime has no such form, so `enum:` of `scheme/typed` refuses it.

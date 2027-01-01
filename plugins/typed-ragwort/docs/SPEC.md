@@ -385,11 +385,12 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
 
 ### 5.6 Control Flow, Occurrence Narrowing & Exhaustiveness
 
-`narrow(Γ, test) → (Γ_then, Γ_else)` narrows **only immutable (never `set!`-mutated) local bindings `x`** (no module variables), and **never** narrows bare `(if x ...)` truthiness (avoiding `#f`/`#nil`/`#none`/type-variable edge cases):
+`narrow(Γ, test) → (Γ_then, Γ_else)` narrows **only immutable (never `set!`-mutated) local bindings `x`** (no module variables). A bare `(if x ...)` narrows only its first branch: a `T?` that counts as true is a `T`. In the second one it is `#nil`, unless a `T` can count as false too, which is so for `Bool`, `None`, `Any` and type variables:
 
 | Test form | `Γ_then` | `Γ_else` |
 |---|---|---|
 | `(pred? x)` *(registered built-in/struct/enum predicate for `T`)* | `x ↦ meet(Γ(x), T)` | `x ↦ diff(Γ(x), T)` |
+| `x` *(of type `T?`)* | `x ↦ T` | `x ↦ Nil` *(only if no `T` counts as false)* |
 | `(nil? x)` | `x ↦ Nil` | `x ↦ diff(Γ(x), Nil)` *(turns `T?` into `T`)* |
 | `(integer? x)` | `x ↦ meet(Γ(x), Number)` *(true for `2.0` too; use `int?`)* | `x ↦ diff(Γ(x), Int)` |
 | `b`, bound by `(let ((b test)) ...)` | `Γ_then(test)` | `Γ_else(test)` |

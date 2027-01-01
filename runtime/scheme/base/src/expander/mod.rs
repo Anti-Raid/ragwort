@@ -101,6 +101,12 @@ pub enum ExpandErrorKind {
     UnknownIntrinsic,
     /// An `rg/host` names a function that the host does not have.
     UnknownHost { name: Box<str> },
+    /// An `rg/intr` names an unsafe intrinsic outside of `rg/unsafe`, or in its safe version.
+    Unsafe,
+    /// The safe version of an `rg/unsafe` has an `rg/unsafe` of its own.
+    UnsafeFallback,
+    /// An `rg/unsafe` has no safe version.
+    NoFallback,
     /// An `rg/intr/apply` names a request that cannot be spread (see `Request::spreads`). `apply` of its procedure spreads it instead.
     NoSpread,
     /// An `rg/intr` or `rg/host` has a number of arguments that the primitive or the host function does not accept.
@@ -181,6 +187,9 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
             ExpandErrorKind::UnknownHost { name } => return write!(formatter, "no host function named {name}"),
+            ExpandErrorKind::Unsafe => "unsafe intrinsic outside of rg/unsafe",
+            ExpandErrorKind::UnsafeFallback => "the safe version in rg/unsafe cannot contain rg/unsafe",
+            ExpandErrorKind::NoFallback => "rg/unsafe needs a safe version: (rg/unsafe fast safe)",
             ExpandErrorKind::NoSpread => "request cannot be spread: use apply",
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",

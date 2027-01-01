@@ -108,6 +108,42 @@ fn run_terms() -> HashSet<Rule> {
     let wrong = terms.add(Term::The(int, wrong));
     terms.refuse_in(context, wrong, "these types are not equal:");
 
+    // A value that counts as true is not `#nil` either.
+    let yes = terms.kernel.store.tested(maybe, value, true).expect("a statement");
+    let no = terms.kernel.store.tested(maybe, value, false).expect("a statement");
+    let conditional = terms.add(Term::Ite(value, yes, known, no, one));
+    let conditional = terms.add(Term::The(int, conditional));
+    assert_eq!(terms.infer(context, conditional), Ok(int));
+    let wrong = terms.add(Term::Ite(value, yes, one, no, known));
+    let wrong = terms.add(Term::The(int, wrong));
+    terms.refuse_in(context, wrong, "these types are not equal:");
+    // It has to be this value, and a `Nullable` of this type.
+    let string = terms.base(Base::String);
+    let other = terms.add(Term::Down(string, inside, proof));
+    let wrong = terms.add(Term::Ite(value, yes, other, no, other));
+    let wrong = terms.add(Term::The(string, wrong));
+    terms.refuse_in(context, wrong, "this test says nothing about the type");
+
+    // If no value of the type counts as false, the other branch knows that it is `#nil`.
+    let nil_type = terms.base(Base::Nil);
+    let is_nil = terms.add(Term::Down(nil_type, inside, proof));
+    let conditional = terms.add(Term::Ite(value, yes, nil, no, is_nil));
+    let conditional = terms.add(Term::The(nil_type, conditional));
+    assert_eq!(terms.infer(context, conditional), Ok(nil_type));
+    let wrong = terms.add(Term::Ite(value, yes, is_nil, no, nil));
+    let wrong = terms.add(Term::The(nil_type, wrong));
+    terms.refuse_in(context, wrong, "these types are not equal:");
+    for base in [Base::Bool, Base::Any, Base::None] {
+        let base = terms.base(base);
+        let maybe = terms.add(Term::Nullable(base));
+        let context = terms.assume(maybe);
+        let yes = terms.kernel.store.tested(maybe, value, true).expect("a statement");
+        let no = terms.kernel.store.tested(maybe, value, false).expect("a statement");
+        let wrong = terms.add(Term::Ite(value, yes, nil, no, is_nil));
+        let wrong = terms.add(Term::The(nil_type, wrong));
+        terms.refuse_in(context, wrong, "this test says nothing about the type");
+    }
+
     // A program as an argument of a total function, and in one branch of a conditional
     let program = terms.int_function(Mode::Prog);
     let context = terms.assume(program);

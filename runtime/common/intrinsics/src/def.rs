@@ -276,6 +276,12 @@ impl Def {
         self.has(Traits::COMPILER_ONLY)
     }
 
+    /// See [`Traits::UNSAFE`].
+    #[inline]
+    pub const fn is_unsafe(&self) -> bool {
+        self.has(Traits::UNSAFE)
+    }
+
     /// See [`Traits::COMMUTE`].
     pub const fn is_commutative_binary(&self) -> bool {
         self.has(Traits::COMMUTE)

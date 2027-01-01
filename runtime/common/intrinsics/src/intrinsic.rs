@@ -765,4 +765,6 @@ pub enum Intrinsic {
     /// [`Fault::Unbound`](crate::Fault::Unbound) if undefined (used when referencing exported mutable bindings
     /// across module boundaries). Flagged as [compiler-only](Intrinsic::is_compiler_only).
     #[op("module-ref", 2, COMPILER_ONLY)] ModuleRef,
+    /// `(dummy-unsafe x)`: returns `x`. It is harmless, and exists to test `rg/unsafe` until there is a real unsafe operation.
+    #[op("dummy-unsafe", 1, UNSAFE)] DummyUnsafe,
 }

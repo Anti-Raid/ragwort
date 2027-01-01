@@ -2,6 +2,7 @@
 
 use ragwort_typekernel::{Base, Count, Entry, Level, Mode, Term, TermId};
 
+use super::clauses::Written;
 use super::terms::Code;
 use crate::term::{SignatureExpr, TypeExpr, TypeExprKind};
 use super::{DataForm, Definitions, Elab, Scope, TypeName};
@@ -200,6 +201,7 @@ impl Definitions {
                 }
                 text + ")"
             }
+            Term::App(..) if let Some((vars, signatures)) = self.signatures_back(term) => self.show_clauses(names, vars, &signatures),
             Term::App(_, function, arguments) => {
                 let mut text = self.show_term(names, function);
                 let is_type = matches!(self.kernel.store.get(function), Term::Data(_));
@@ -243,6 +245,7 @@ impl Definitions {
             // A nested one is the same type.
             Term::Nullable(inner) if matches!(self.kernel.store.get(inner), Term::Nullable(_)) => return self.written_back(inner, names),
             Term::Nullable(inner) => TypeExprKind::Nullable(Box::new(self.written_back(inner, names)?)),
+            Term::App(..) if let Some((vars, signatures)) = self.signatures_back(ty) => self.clauses_back(names, vars, &signatures)?,
             Term::App(_, _, arguments) => {
                 let data = self.data_of(ty)?;
                 let mut written = Vec::new();
@@ -255,6 +258,7 @@ impl Definitions {
                 match known.form {
                     DataForm::Struct | DataForm::Enum | DataForm::Symbols => TypeExprKind::Struct(data.checked_sub(self.first_struct)?),
                     DataForm::Record => TypeExprKind::Record(known.variants[0].fields.clone(), written),
+                    DataForm::Clauses => return None,
                     DataForm::Defined | DataForm::Opaque => TypeExprKind::Apply(known.name.clone(), written),
                 }
             }
@@ -294,6 +298,86 @@ impl Definitions {
         names.truncate(outside);
         let params: Option<Vec<TypeExpr>> = params.into_iter().collect();
         Some(SignatureExpr { params: params?, optional: 0, rest: None, ret: Box::new(ret?) })
+    }
+
+    /// Returns the type of a procedure with several numbers of arguments as a program writes it.
+    fn clauses_back(&self, names: &mut Vec<String>, vars: usize, signatures: &[Written]) -> Option<TypeExprKind> {
+        let outside = names.len();
+        for _ in 0..vars {
+            names.push(format!("t{}", names.len()));
+        }
+        let own = names[outside..].to_vec();
+        let mut read = Vec::with_capacity(signatures.len());
+        for signature in signatures {
+            read.push(self.written_signature_back(names, signature));
+        }
+        names.truncate(outside);
+        let read: Option<Vec<SignatureExpr>> = read.into_iter().collect();
+        let mut read = read?;
+        let kind = if read.len() == 1 {
+            TypeExprKind::Fn(read.remove(0))
+        } else {
+            TypeExprKind::CaseFn(read)
+        };
+        if own.is_empty() {
+            return Some(kind);
+        }
+        Some(TypeExprKind::Forall(own, Box::new(TypeExpr { kind, span: Span::default() })))
+    }
+
+    fn written_signature_back(&self, names: &mut Vec<String>, signature: &Written) -> Option<SignatureExpr> {
+        let outside = names.len();
+        let mut params = Vec::with_capacity(signature.params.len());
+        for param in &signature.params {
+            params.push(self.written_back(*param, names));
+            names.push(String::new());
+        }
+        let rest = signature.rest.map(|rest| self.written_back(rest, names));
+        names.resize(outside + signature.depth as usize, String::new());
+        let ret = self.written_back(signature.result, names);
+        names.truncate(outside);
+        let params: Option<Vec<TypeExpr>> = params.into_iter().collect();
+        let rest = match rest {
+            Some(rest) => Some(Box::new(rest?)),
+            None => None,
+        };
+        Some(SignatureExpr { params: params?, optional: signature.optional, rest, ret: Box::new(ret?) })
+    }
+
+    fn show_clauses(&self, names: &mut Vec<String>, vars: usize, signatures: &[Written]) -> String {
+        let outside = names.len();
+        for _ in 0..vars {
+            names.push(format!("t{}", names.len()));
+        }
+        let own = names[outside..].join(" ");
+        let mut shown = Vec::with_capacity(signatures.len());
+        for signature in signatures {
+            let inside = names.len();
+            let mut params = Vec::with_capacity(signature.params.len() + 3);
+            for (index, param) in signature.params.iter().enumerate() {
+                if index + signature.optional == signature.params.len() {
+                    params.push("#:opt".to_string());
+                }
+                params.push(self.show_term(names, *param));
+                names.push(String::new());
+            }
+            if let Some(rest) = signature.rest {
+                params.push(format!("#:rest {}", self.show_term(names, rest)));
+            }
+            names.resize(inside + signature.depth as usize, String::new());
+            shown.push((params.join(" "), self.show_term(names, signature.result)));
+            names.truncate(inside);
+        }
+        names.truncate(outside);
+        let text = match shown.as_slice() {
+            [(params, result)] => format!("(-> ({params}) {result})"),
+            _ => format!("(case-> {})", shown.iter().map(|(params, result)| format!("(({params}) -> {result})")).collect::<Vec<_>>().join(" ")),
+        };
+        if vars == 0 {
+            text
+        } else {
+            format!("(forall ({own}) {text})")
+        }
     }
 
     fn show_function(&self, names: &mut Vec<String>, ty: TermId) -> String {

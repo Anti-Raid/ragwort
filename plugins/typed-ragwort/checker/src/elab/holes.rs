@@ -168,6 +168,10 @@ impl Definitions {
         if let Some(result) = self.as_record(scope, value, wanted)? {
             return Ok(Some(result));
         }
+        self.holes.clone_from(&before);
+        if let Some(result) = self.as_clauses(scope, value, wanted)? {
+            return Ok(Some(result));
+        }
         self.holes = before;
         for index in 0..self.coercions.len() {
             let before = self.holes.clone();
@@ -185,7 +189,7 @@ impl Definitions {
         Ok(None)
     }
 
-    fn widen(&mut self, scope: &Scope, value: Typed, wanted: TermId) -> Elab<Option<Typed>> {
+    pub(super) fn widen(&mut self, scope: &Scope, value: Typed, wanted: TermId) -> Elab<Option<Typed>> {
         let before = self.holes.clone();
         self.unify(scope.context, scope.depth, value.ty, wanted)?;
         let found = self.resolve(value.ty, scope.depth)?;
@@ -280,7 +284,7 @@ impl Definitions {
         let found = self.resolve(value.ty, scope.depth)?;
         let wanted = self.resolve(wanted, scope.depth)?;
         let mut problem = self.problem("mismatch", &[("expected", self.show(scope, wanted)), ("got", self.show(scope, found))], span);
-        if let Some(hint) = self.record_hint(found, wanted, span) {
+        if let Some(hint) = self.record_hint(found, wanted, span).or_else(|| self.clauses_hint(found, wanted, span)) {
             problem.message = format!("{}: {hint}", problem.message);
         } else if let Some(hint) = self.hint(found, wanted) {
             problem.message = format!("{}: {hint}", problem.message);

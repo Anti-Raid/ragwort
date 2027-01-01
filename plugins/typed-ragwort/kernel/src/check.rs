@@ -436,7 +436,15 @@ impl Kernel {
         }
         let statement = self.narrows(typing.ty, ty, value)?;
         self.sort_of(context, statement)?;
-        self.check_erased(context, proof, statement)?;
+        match self.check_erased(context, proof, statement) {
+            // Narrows.notFalse. The proof says which of the two tests was made.
+            Err(refusal) if refusal != Refusal::Limit && self.store.get(typing.ty) == Term::Nullable(ty) => {
+                let statement = self.store.tested(typing.ty, value, true)?;
+                self.sort_of(context, statement)?;
+                self.check_erased(context, proof, statement).map_err(|second| if second == Refusal::Limit { second } else { refusal })?;
+            }
+            checked => checked?,
+        }
         self.rule(Rule::Down)?;
         Ok(Typing { ty, ..typing })
     }
@@ -494,6 +502,8 @@ impl Kernel {
                 let test = self.store.call(function, &[value])?;
                 self.store.gives(test, true)
             }
+            // Narrows.notTrue
+            (Term::Nullable(ty), Term::Base(Base::Nil)) if self.is_always_true(ty) => self.store.tested(from, value, false),
             // Narrows.notNil
             (Term::Nullable(ty), _) if ty == to => {
                 let function = self.store.add(Term::Prim(Prim::IsNil))?;
@@ -504,6 +514,20 @@ impl Kernel {
                 self.store.gives(test, false)
             }
             _ => Err(Refusal::Rule("this test says nothing about the type")),
+        }
+    }
+
+    /// Returns whether no value of this type counts as false. See `AlwaysTrue` in `Rules.lean`.
+    pub fn is_always_true(&self, ty: TermId) -> bool {
+        let mut result = ty;
+        while let Term::Pi(_, _, rest) = self.store.get(result) {
+            result = rest;
+        }
+        match self.store.get(result) {
+            Term::Ret(..) => true,
+            Term::Base(base) => result == ty && base.is_always_true(),
+            Term::App(Mode::Total, function, _) => result == ty && matches!(self.store.get(function), Term::Data(_)),
+            _ => false,
         }
     }
 

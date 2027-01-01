@@ -4575,6 +4575,9 @@ fn the_else_of_an_and_test_runs_once_and_only_when_taken() {
 #[path = "order.rs"]
 mod order;
 
+#[path = "unsafe_code.rs"]
+mod unsafe_code;
+
 #[path = "large.rs"]
 mod large;
 

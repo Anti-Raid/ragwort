@@ -25,6 +25,9 @@ const PROVEN_IN_LEAN: &[&str] = &["call/cc", "call-with-current-continuation", "
 /// The result of the handler is dropped, and then the error is raised again.
 const DROPS_A_RESULT: &[&str] = &["call-with-exception-handler"];
 
+/// Unsafe intrinsics. Their types hold if the program keeps what they ask for, which nothing checks.
+const UNSAFE: &[&str] = &["dummy-unsafe"];
+
 #[test]
 fn each_trusted_type_has_a_reason() {
     let mut types = Types::new();
@@ -38,7 +41,7 @@ fn each_trusted_type_has_a_reason() {
         }
     }
     let mut known = BTreeSet::new();
-    for list in [DEFINED, LOOK_AT_A_VALUE, BASIC_PARTS, PROVEN_IN_LEAN, DROPS_A_RESULT] {
+    for list in [DEFINED, LOOK_AT_A_VALUE, BASIC_PARTS, PROVEN_IN_LEAN, DROPS_A_RESULT, UNSAFE] {
         known.extend(list);
     }
     let missing: Vec<_> = trusted.difference(&known).collect();

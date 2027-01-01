@@ -5,6 +5,7 @@
 //!
 //! This is next to the older `elaborate`, which stays until this one can do the same. So far it only checks the definition files themselves.
 
+mod clauses;
 mod conditions;
 mod enums;
 mod holes;
@@ -188,6 +189,8 @@ enum DataForm {
     /// The kernel's constructor only says how the type behaves. It has a field for each parameter, and no program makes or reads one.
     Opaque,
     Record,
+    /// A procedure with a part for each number of arguments.
+    Clauses,
 }
 
 impl DataForm {
@@ -235,6 +238,8 @@ pub struct Definitions {
     types: HashMap<String, TypeName>,
     data: Vec<DataNames>,
     texts: HashMap<String, String>,
+    /// What can break the types of a program, and how. See [`Definitions::danger`].
+    dangers: HashMap<String, String>,
     /// The type of each kind of literals.
     literals: HashMap<String, TermId>,
     /// The number of kernel types that have only a number.
@@ -275,6 +280,8 @@ pub struct Definitions {
     libraries_depth: u32,
     /// The procedures with a rest parameter, by their names, with their types. See [`Definitions::define_calls`].
     variadic: HashMap<String, SExpr>,
+    /// The data types of procedures with several numbers of arguments.
+    shapes: HashMap<(clauses::Shape, bool), u32>,
     /// The data types of the records, by the sorted names of their fields.
     records: HashMap<Vec<String>, u32>,
 }
@@ -338,6 +345,7 @@ impl Definitions {
             types: HashMap::new(),
             data: Vec::new(),
             texts: HashMap::new(),
+            dangers: HashMap::new(),
             literals: HashMap::new(),
             others: 0,
             common: Vec::new(),
@@ -361,6 +369,7 @@ impl Definitions {
             builtin_names: Vec::new(),
             structs: HashMap::new(),
             variadic: HashMap::new(),
+            shapes: HashMap::new(),
             records: HashMap::new(),
             first_struct: 0,
             libraries_depth: 0,
@@ -384,6 +393,11 @@ impl Definitions {
         self.nesting = 0;
         self.retries = Self::MAX_RETRIES;
         self.conversions = Self::MAX_CONVERSIONS;
+    }
+
+    /// Returns how the library procedure or operation `name` can break the types of a program, if a `danger:` says so. The text goes on after the name.
+    pub fn danger(&self, name: &str) -> Option<&str> {
+        self.dangers.get(name).map(String::as_str)
     }
 
     /// Returns the forms that nothing checks, in order.
@@ -691,6 +705,9 @@ impl Definitions {
                     return Err(Problem { message: "a `hint:` is about two `enum:` or `struct:` types".to_string(), span }.into());
                 };
                 self.hints.push((from, to, text.clone()));
+            }
+            ItemKind::Danger { name, text } => {
+                self.dangers.insert(name.clone(), text.clone());
             }
             ItemKind::Refuse { name, text } => self.bind(name, Name::Refused(text.clone()), span)?,
         }

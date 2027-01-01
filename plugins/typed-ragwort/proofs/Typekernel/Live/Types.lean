@@ -240,6 +240,23 @@ theorem narrows_real {A B x test v : Term} (h : Narrows A B x test v) {P Q : Mea
     cases hQ.unique ⟨l, hP'⟩
     have notNil : ¬ Steps x (lit .nil) := fun hx => by cases bool_eq (typedTest_result (b := true) hx rfl rfl) j
     exact fun n v hv => (hv.resolve_left fun h => notNil h.1).2
+  | notFalse =>
+    obtain ⟨l, hP⟩ := hP
+    obtain ⟨P', hP', rfl⟩ := hP.nullable_inv
+    cases hQ.unique ⟨l, hP'⟩
+    have notNil : ¬ Steps x (lit .nil) := fun hx => by cases bool_eq (typedTest_result (f := .truthy) (b := false) hx rfl rfl) j
+    exact fun n v hv => (hv.resolve_left fun h => notNil h.1).2
+  | notTrue _ always =>
+    obtain ⟨l, hP⟩ := hP
+    obtain ⟨P', hP', rfl⟩ := hP.nullable_inv
+    rw [hQ.base_inv]
+    intro n v hv
+    cases hv with
+    | inl hv => exact ⟨hv.1, _, hv.1, hv.2⟩
+    | inr hv =>
+      obtain ⟨_, known⟩ := Means.known ⟨l, hP'⟩
+      obtain ⟨w, s, hw, shape, yes⟩ := always.truthy known ((Means.mem ⟨l, hP'⟩ known _).mp hv.1)
+      cases bool_eq (typedTest_result (f := .truthy) (b := true) hw shape (congrArg some yes)) j
 
 /-! ## Function types that fit `Any` -/
 

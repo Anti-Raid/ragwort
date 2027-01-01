@@ -32,6 +32,7 @@ use crate::{Error, Expander, Top};
 ///   same name from an earlier one. The module's own definitions and requires shadow all of them.
 /// - `inline_own`: whether the back end inlines calls of the module's own procedures. If not, a form gains nothing from waiting
 ///   for its callees, so the forms compile in source order.
+/// - `no_unsafe`: whether each `(rg/unsafe fast safe)` compiles as `safe`.
 pub struct Source<'a, 'gc> {
     pub name: &'a str,
     pub callable: Callable,
@@ -39,6 +40,7 @@ pub struct Source<'a, 'gc> {
     pub files: &'a [&'a SyntaxSession],
     pub implicit: &'a [Gc<'gc, Module>],
     pub inline_own: bool,
+    pub no_unsafe: bool,
 }
 
 /// A [`load_with`] error, with the index in [`Source::files`] of the file where it occurred. `file` is `None` for an error of
@@ -118,6 +120,7 @@ impl Load {
         }
         let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, resolver, compiler)?;
         expander.builder().set_callable(source.callable);
+        expander.engine.no_unsafe = source.no_unsafe;
         if properties {
             expander.keep_properties();
         }

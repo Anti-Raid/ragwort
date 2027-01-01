@@ -134,7 +134,7 @@ const fn capped(limit: u32) -> CompilerOptions {
 }
 
 /// Loads `text` as `main` with `own`, seeing the libraries.
-fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Outcome {
+pub(super) fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Outcome {
     let implicit: Vec<&Root> = repl.prelude.iter().collect();
     repl.runtime.load_source_with("main", &[("main", text)], &repl.libraries, &implicit, LOAD_FUEL, &own).expect("a load")
 }

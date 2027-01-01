@@ -255,11 +255,6 @@ variable [Decls]
 
 /-! ## Function types and data types -/
 
-/-- The type of a function whose body has the mode `ε`. -/
-inductive FunType (ε : Mode) : Term → Prop where
-  | ret (B r) : FunType ε (node (.ret ε) B r)
-  | pi {π A T} : FunType ε T → FunType ε (pi π A T)
-
 theorem FunType.same {δ ε : Mode} {T : Term} (h : FunType δ T) (h' : FunType ε T) : δ = ε := by
   induction h with
   | ret => cases h'; rfl
@@ -499,12 +494,20 @@ theorem lit_of_shape {w : Term} {l : Lit} (h : w.shape = some (.lit l)) : w = li
   unfold Term.shape at h
   split at h <;> simp_all
 
+theorem AlwaysTrue.subst {A : Term} (h : AlwaysTrue A) (σ : Nat → Term) : AlwaysTrue (A.subst σ) := by
+  cases h with
+  | base h => exact .base h
+  | function h => exact .function (h.subst σ)
+  | data h => exact .data (h.subst σ)
+
 theorem Narrows.subst {A B x test v : Term} (h : Narrows A B x test v) (σ : Nat → Term) :
     Narrows (A.subst σ) (B.subst σ) (x.subst σ) (test.subst σ) (v.subst σ) := by
   cases h with
   | anyBase _ hb => exact .anyBase _ hb
   | base _ ha hb => exact .base _ ha hb
   | notNil => exact .notNil _ _
+  | notFalse => exact .notFalse _ _
+  | notTrue _ h => exact .notTrue _ (h.subst σ)
   | such => rw [inst_subst]; exact .such _ _ _
 
 /-- A value that stands for a literal is that literal. -/

@@ -6,10 +6,10 @@ use ragwort_typekernel::{Base, Count, Ctor, Data, Entry, Lit, Mode, Place, Refus
 
 use super::conditions::Next;
 use super::same_program::Done;
-use super::terms::{ArmSource, Argument, Code};
+use super::terms::{ArmSource, Argument, Branch, Code};
 use super::{DataForm, DataNames, Definitions, Elab, Failure, Name, NativeForm, Scope, TypeName, Typed, VariantNames};
 use crate::builtins::Builtins;
-use crate::term::{self, Binding, FieldDecl, Item, Lambda, Literal, Module, Pattern, Problem, SignatureExpr, Span, TypeDecl, TypeExpr, TypeExprKind, Use, VarId};
+use crate::term::{self, Binding, FieldDecl, Item, Lambda, Literal, Module, Pattern, Problem, Range, SignatureExpr, Span, TypeDecl, TypeExpr, TypeExprKind, Use, VarId};
 use crate::Problems;
 
 /// What a variable of the module is.
@@ -154,20 +154,17 @@ impl Definitions {
                 }
                 self.record_type(names, &types, ty.span)
             }
-            TypeExprKind::Fn(signature) => self.written_signature(scope, signature, ty.span),
+            TypeExprKind::Fn(signature) => self.written_clauses(scope, std::slice::from_ref(signature)),
+            TypeExprKind::CaseFn(signatures) => self.written_clauses(scope, signatures),
             TypeExprKind::Forall(vars, inner) => {
                 let sort = self.sort()?;
                 let mut inside = scope.clone();
                 for var in vars {
                     inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
                 }
-                let mut ty = self.written(&inside, inner)?;
-                for _ in vars {
-                    ty = self.add(Term::Pi(Count::Erased, sort, ty))?;
-                }
-                Ok(ty)
+                let ty = self.written(&inside, inner)?;
+                self.generalized(ty, vars.len(), sort)
             }
-            TypeExprKind::CaseFn(_) => Err(self.unsupported("the type `case->`", ty.span)),
             TypeExprKind::Values(_) => Err(self.unsupported("the type `Values`", ty.span)),
         }
     }
@@ -204,10 +201,8 @@ impl Definitions {
     /// The types of the language that no definition file has yet.
     const LATER: &'static [&'static str] = &["Vector", "FrozenVector", "Table", "FrozenTable", "Box", "Effect", "Coro"];
 
-    fn written_signature(&mut self, scope: &Scope, signature: &SignatureExpr, span: Span) -> Elab<TermId> {
-        if signature.optional > 0 || signature.rest.is_some() {
-            return Err(self.unsupported("a procedure type with `#:opt` or `#:rest`", span));
-        }
+    /// Returns the type of a procedure with only required parameters.
+    pub(super) fn written_signature(&mut self, scope: &Scope, signature: &SignatureExpr) -> Elab<TermId> {
         let mut inside = scope.clone();
         let mut domains = Vec::with_capacity(signature.params.len());
         for param in &signature.params {
@@ -431,7 +426,7 @@ impl Definitions {
     }
 
     /// Returns whether untyped code can use the values of a type. The kernel checks this again in the declaration.
-    fn is_safe(&self, ty: TermId) -> bool {
+    pub(super) fn is_safe(&self, ty: TermId) -> bool {
         match self.kernel.store.get(ty) {
             Term::Base(_) => true,
             Term::Nullable(inner) | Term::Ret(Mode::Prog, inner) => self.is_safe(inner),
@@ -495,14 +490,15 @@ impl Definitions {
     fn type_of_value(&mut self, module: &Module, value: term::TermId) -> Elab<Option<TermId>> {
         let scope = self.scope.clone();
         match module.term(value) {
-            term::Term::Lambda(lambda) => self.type_of_lambda(&scope, lambda, module.span(value)),
+            term::Term::Lambda(lambda) => self.type_of_clauses(&scope, std::slice::from_ref(lambda)),
+            term::Term::CaseLambda(lambdas) => self.type_of_clauses(&scope, lambdas),
             term::Term::The(ty, _) => Ok(Some(self.written(&scope, ty)?)),
             _ => Ok(None),
         }
     }
 
-    fn type_of_lambda(&mut self, scope: &Scope, lambda: &Lambda, span: Span) -> Elab<Option<TermId>> {
-        self.check_form(lambda, span)?;
+    /// Returns the type of a procedure that gets all arguments, and the rest arguments as a list, if it is written.
+    pub(super) fn type_of_lambda(&mut self, scope: &Scope, lambda: &Lambda) -> Elab<Option<TermId>> {
         let (Some(ret), true) = (&lambda.ret, lambda.params.iter().all(|param| param.ty.is_some())) else { return Ok(None) };
         let sort = self.sort()?;
         let mut inside = scope.clone();
@@ -517,20 +513,17 @@ impl Definitions {
             domains.push((Count::Many, ty));
             inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
         }
+        if let Some(rest) = &lambda.rest {
+            let ty = self.rest_type(&inside, rest)?;
+            domains.push((Count::Many, ty));
+            inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
+        }
         let result = self.written(&inside, ret)?;
         let mut ty = self.add(Term::Ret(Mode::Prog, result))?;
         for (count, domain) in domains.into_iter().rev() {
             ty = self.add(Term::Pi(count, domain, ty))?;
         }
         Ok(Some(ty))
-    }
-
-    /// Refuses the forms of procedures that this cannot handle yet.
-    fn check_form(&self, lambda: &Lambda, span: Span) -> Elab<()> {
-        if lambda.rest.is_some() || lambda.params.iter().any(|param| param.default.is_some()) {
-            return Err(self.unsupported("optional and rest parameters", span));
-        }
-        Ok(())
     }
 
     /// Returns the term that runs an item, or nothing if it is untyped code.
@@ -613,6 +606,9 @@ impl Definitions {
                 let Some(ty) = self.global_type(used.global.0) else { return Ok(false) };
                 if used.writes || self.is_open(ty) {
                     return Ok(self.is_any(ty));
+                }
+                if self.is_clauses(ty) {
+                    return Ok(self.guarded_parts(ty).is_empty());
                 }
                 let any = self.add(Term::Base(Base::Any))?;
                 Ok(self.kernel.fits(self.scope.context, ty, any)?.is_some())
@@ -737,8 +733,11 @@ impl Definitions {
                 self.matching(scope, Code::Term(module, *value), &sources, hint, span)
             }
             term::Term::Receive { .. } => Err(self.unsupported("several values", span)),
-            term::Term::CaseLambda(_) => Err(self.unsupported("`case-lambda`", span)),
-            term::Term::Guard { .. } => Err(self.unsupported("`guard`", span)),
+            term::Term::CaseLambda(lambdas) => match lambdas.as_slice() {
+                [lambda] => self.procedure(scope, module, lambda, hint, span),
+                _ => self.clauses(scope, module, lambdas, hint, span),
+            },
+            term::Term::Guard { var, handler, body } => self.guard(scope, module, *var, Code::Term(module, *body), Code::Term(module, *handler), hint),
             term::Term::Assert(..) => Err(self.unsupported("`assert-type`", span)),
             term::Term::Inst(..) => Err(self.unsupported("`inst`", span)),
             term::Term::MakeEffect(_) | term::Term::Perform { .. } | term::Term::Handle { .. } => Err(self.unsupported("effects", span)),
@@ -869,7 +868,7 @@ impl Definitions {
         Ok(Typed { term: parts[0], ty, mode })
     }
 
-    fn constructor_data(&self, name: &str) -> Option<u32> {
+    pub(super) fn constructor_data(&self, name: &str) -> Option<u32> {
         match self.names.get(name) {
             Some(Name::Constructor { data, .. }) => Some(*data),
             _ => None,
@@ -1027,7 +1026,8 @@ impl Definitions {
         for binding in bindings {
             let written = match (&binding.ty, module.term(binding.value)) {
                 (Some(ty), _) | (None, term::Term::The(ty, _)) => Some(self.written(&inside, ty)?),
-                (None, term::Term::Lambda(lambda)) => self.type_of_lambda(&inside, lambda, module.span(binding.value))?,
+                (None, term::Term::Lambda(lambda)) => self.type_of_clauses(&inside, std::slice::from_ref(lambda))?,
+                (None, term::Term::CaseLambda(lambdas)) => self.type_of_clauses(&inside, lambdas)?,
                 _ => None,
             };
             let ty = match written {
@@ -1057,6 +1057,20 @@ impl Definitions {
             ty = self.kernel.store.lower(ty)?.ok_or(Refusal::Rule("the type of this body mentions a variable that is out of scope"))?;
         }
         Ok(Typed { term, ty, mode: Mode::Prog })
+    }
+
+    /// If `body` raises a value, which can be anything, the result is that of `handler`.
+    fn guard(&mut self, scope: &Scope, module: &Module, var: VarId, body: Code<'_>, handler: Code<'_>, hint: Option<TermId>) -> Elab<Typed> {
+        let value = self.infer(scope, body, hint)?;
+        let any = self.add(Term::Base(Base::Any))?;
+        let inside = self.extend_as(scope, &module.vars[var.0 as usize].name, Some(var), Entry::plain(Count::Many, any))?;
+        let below = self.below(hint, scope, 1)?;
+        let handled = self.body(&inside, module, &[var], handler, below)?;
+        let hint = self.below(hint, scope, 0)?;
+        let mut branches = [Branch { scope: scope.clone(), value, span: body.span() }, Branch { scope: inside, value: handled, span: handler.span() }];
+        let result = self.joined(scope, &mut branches, 0, hint)?;
+        let term = self.add(Term::Guard(branches[0].value.term, branches[1].value.term))?;
+        Ok(Typed { term: self.add(Term::The(result, term))?, ty: result, mode: Mode::Prog })
     }
 
     /// A loop is a procedure that calls itself. The first values are outside the scope of its name.
@@ -1124,7 +1138,7 @@ impl Definitions {
         self.wrapped_in_params(domains, mode, value)
     }
 
-    fn wrapped_in_params(&mut self, domains: Vec<(Count, TermId)>, mode: Mode, value: Typed) -> Elab<TermId> {
+    pub(super) fn wrapped_in_params(&mut self, domains: Vec<(Count, TermId)>, mode: Mode, value: Typed) -> Elab<TermId> {
         let mut term = self.add(Term::Body(mode, value.term))?;
         for (count, domain) in domains.into_iter().rev() {
             term = self.add(Term::Lam(count, domain, term))?;
@@ -1153,7 +1167,25 @@ impl Definitions {
     }
 
     fn procedure(&mut self, scope: &Scope, module: &Module, lambda: &Lambda, hint: Option<TermId>, span: Span) -> Elab<Typed> {
-        self.check_form(lambda, span)?;
+        if Range::of_lambda(lambda).is_plain() {
+            self.whole_procedure(scope, module, lambda, hint, span)
+        } else {
+            self.clauses(scope, module, std::slice::from_ref(lambda), hint, span)
+        }
+    }
+
+    /// Returns the type of the list for a rest parameter, whose written type is that of the items.
+    fn rest_type(&mut self, scope: &Scope, rest: &term::Param) -> Elab<TermId> {
+        let item = match &rest.ty {
+            Some(ty) => self.written(scope, ty)?,
+            None => self.add(Term::Base(Base::Any))?,
+        };
+        self.list_of(item)
+    }
+
+    /// Elaborates a procedure that gets all arguments, and the rest arguments as a list.
+    pub(super) fn whole_procedure(&mut self, scope: &Scope, module: &Module, lambda: &Lambda, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let count = lambda.params.len() + usize::from(lambda.rest.is_some());
         let mut wanted = None;
         // Untyped code gets a procedure that takes and gives anything, where nothing else is written.
         let mut default = None;
@@ -1197,18 +1229,19 @@ impl Definitions {
                 expected += 1;
                 rest = next;
             }
-            if expected != lambda.params.len() {
-                let values = [("count", lambda.params.len().to_string()), ("expected", expected.to_string())];
+            if expected != count {
+                let values = [("count", count.to_string()), ("expected", expected.to_string())];
                 return Err(self.problem("lambda-arity", &values, span).into());
             }
         }
-        for param in &lambda.params {
+        for (index, param) in lambda.params.iter().chain(&lambda.rest).enumerate() {
             let (mut domain, mut rest) = (None, None);
             if let Some(Term::Pi(_, ty, next)) = wanted.map(|ty| self.kernel.store.get(ty)) {
                 (domain, rest) = (Some(ty), Some(next));
             }
             let name = &module.vars[param.var.0 as usize].name;
             let ty = match (&param.ty, domain) {
+                (Some(_), _) | (None, None) if index == lambda.params.len() => self.rest_type(&inside, param)?,
                 (Some(ty), _) => self.written(&inside, ty)?,
                 (None, Some(ty)) => self.resolve(ty, inside.depth)?,
                 (None, None) => match default {
@@ -1230,7 +1263,7 @@ impl Definitions {
         if let Some(ret) = &lambda.ret {
             result = Some(self.written(&inside, ret)?);
         }
-        let vars: Vec<VarId> = lambda.params.iter().map(|param| param.var).collect();
+        let vars: Vec<VarId> = lambda.params.iter().chain(&lambda.rest).map(|param| param.var).collect();
         let body = Code::Term(module, lambda.body);
         let mut value = self.body(&inside, module, &vars, body, result)?;
         if let Some(result) = result {
@@ -1253,6 +1286,7 @@ impl Definitions {
     fn waits(&self, module: &Module, argument: term::TermId) -> bool {
         match module.term(argument) {
             term::Term::Lambda(lambda) => lambda.params.iter().any(|param| param.ty.is_none()),
+            term::Term::CaseLambda(lambdas) => lambdas.iter().any(|lambda| lambda.params.iter().any(|param| param.ty.is_none())),
             term::Term::Builtin(id) => matches!(self.names.get(self.builtin_name(*id)), Some(Name::Overload(_))),
             term::Term::Global(global) => self.global_test(global.0).is_some(),
             _ => false,

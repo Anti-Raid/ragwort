@@ -341,7 +341,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
     // No two libraries provide the same name. `scheme` passes on every one, except for those of `scheme/effect` and `scheme/typed`.
     let names = all.join(" ");
     assert_eq!(bare(&mut arena, "everything", &format!("(require (only-in scheme {names}))")), Ok(Ok("#<void>".into())));
-    let typed = ["case-lambda", "define:", "float?", "int?", "lambda", "let", "let*", "letrec", "letrec*", "struct:", "the", "typed-lambda"];
+    let typed = ["case-lambda", "define:", "enum:", "float?", "int?", "lambda", "let", "let*", "letrec", "letrec*", "struct:", "the", "typed-lambda"];
     assert_eq!(separate, [&["effect/cancel", "effect/copy", "handle", "make-effect", "perform"], &typed[..]].concat());
     for name in &separate {
         assert!(bare(&mut arena, "separate", &format!("(require (only-in scheme {name}))")).is_err(), "{name}");

@@ -243,6 +243,140 @@ fn containers_go_between_modules() {
     }
 }
 
+#[test]
+fn procedures_with_several_numbers_of_arguments_go_between_modules() {
+    let mut session = session();
+    let lib = typed(
+        "(provide (all-defined-out))
+         (define: (step [x Int] [by Int 1] [twice Int (* by 2)]) -> Int (+ x by twice))
+         (define: (sum . #^(type Int) xs) -> Int (foldl + 0 xs))
+         (define: [both (case-> ((Int) -> Int) ((Int #:rest Int) -> Int))] (case-lambda ((x) x) ((x . xs) (foldl + x xs))))
+         (define: pick (case-lambda (([x Int]) -> Int x) (([x Int] [s String]) -> String s)))
+         (define: (report [message Any] [level Int 1]) -> Any (+ level 1))
+         (define: (show [message Any] . more) -> Any message)",
+    );
+    let report = session.add("lib", "lib.rg", &lib).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let head = "(require scheme scheme/typed lib)";
+    for source in [
+        "(define: (f) -> Int (+ (step 1) (step 1 2) (step 1 2 3) (sum) (sum 1 2 3) (pick 4)))",
+        "(define: (f [xs (List Int)]) -> (List Int) (append (map step xs) (list (both 1) (both 1 2 3))))",
+        "(define: (f) -> String (pick 1 \"a\"))",
+        "(define (f) (show 1 2 \"a\")) (define: [x Any] show)",
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f) -> Int (step))", "takes 1 or 2 or 3 arguments, got 0"),
+        ("(define: (f) -> Int (sum 1 \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (pick 1 \"a\"))", "expected `Int`, got `String`"),
+        ("(define (f) (report 1 \"a\"))", "untyped code cannot use `report`"),
+        ("(define: (f) -> Any (the (-> (Any) Any) report))", "untyped code could pass it more arguments"),
+    ] {
+        let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+#[test]
+fn guards_of_real_modules() {
+    let mut session = session();
+    for source in [
+        "(define: (f [x Int]) -> Int (guard (e ((int? e) e) ((string? e) (string-length e)) (else 0)) (if (< x 0) (raise x) x)))",
+        "(define: (f [x Int]) -> String (guard (e ((string? e) e)) (raise x)))",
+        "(define: (f [x Int]) -> String (guard (e #:no-traceback ((string? e) e)) (raise x)))",
+        "(define: (f [x Any]) -> Any (guard (e ((error-object? e) (error-object-message e))) (error \"no\" x)))",
+        "(define: (f [v (Vector Int)] [i Int]) -> (Nullable Int) (guard (e (#t #nil)) (vector-ref v i)))",
+        "(define: (f [x Int] [cb (Nullable (-> (Int) Int)) #nil]) -> Int (if cb (cb x) x))",
+        "(define: (f [n (Nullable Int)] [m (Nullable Int)]) -> Int (cond ((and n m) (+ n m)) (n n) (else (or m 0))))",
+        "(define: (f [n (Nullable Int)]) -> Void (when n (vector-set! (vector 1) 0 n)))",
+    ] {
+        let report = session.check("main", "main.rg", &typed(source)).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f [x Int]) -> Int (guard (e (#t e)) x))", "expected `Int`, got `Any`"),
+        ("(define: (f [x Int]) -> Int (guard (e ((string? e) e)) x))", "expected `Int`, got `String`"),
+    ] {
+        let report = session.check("main", "main.rg", &typed(source)).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+/// A failed `vector-ref` puts the vector into its error, so `error-object-irritants` can give a typed vector to code that breaks its type.
+#[test]
+fn dangerous_places_are_reported() {
+    let mut session = session();
+    let catch = "(define (catch thunk) (guard (e (#t (for-each (lambda (x) (vector-set! x 0 \"boom\")) (error-object-irritants e)) 0)) (thunk)))";
+    let give = "can give out a typed vector, table or procedure";
+    for (source, line) in [
+        (format!("{catch} (define: (f) -> Int (let (([v (Vector Int)] (vector 42))) (begin (catch (lambda () (vector-ref v 9))) (vector-ref v 0))))"), format!("`error-object-irritants` {give}")),
+        ("(define: (f [e Error]) -> Any (rg/danger (error-object-irritants e)))".to_string(), format!("`error-object-irritants` {give}")),
+        ("(define: (f [e Error]) -> Any #^(danger) (error-object-irritants e))".to_string(), format!("`error-object-irritants` {give}")),
+        ("(define (f e) (rg/intr error-object-irritants e)) (define: [x Int] 1)".to_string(), format!("`error-object-irritants` {give}")),
+        ("(define f error-object-irritants) (define: [x Int] 1)".to_string(), format!("`error-object-irritants` {give}")),
+    ] {
+        let report = session.check("main", "main.rg", &typed(&source)).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+        assert!(report.dangers.len() == 1 && report.dangers[0].message.contains(&line) && report.dangers[0].place.is_some(), "expected `{line}`:\n{source}\n{report}");
+    }
+    let outside = "write it in `rg/danger`";
+    for (source, message) in [
+        ("(define: (f [e Error]) -> Any (error-object-irritants e))", outside),
+        ("(define: (f [e Error]) -> Any (list (rg/danger 1) (error-object-irritants e)))", outside),
+        // `rg/unsafe` is about memory, and says nothing about types.
+        ("(define: (f [e Error]) -> Any (rg/unsafe (error-object-irritants e) 1))", outside),
+        ("(define: (f [e Error]) -> Any (rg/unsafe 1 (error-object-irritants e)))", outside),
+        // Both versions are typed, and a block turns no check off.
+        ("(define: (f [x Int]) -> Int (rg/unsafe (rg/intr dummy-unsafe x) \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [x Int]) -> Int (rg/unsafe \"a\" x))", "expected `Int`, got `String`"),
+        ("(define: (f [x Int]) -> Int (rg/danger \"a\"))", "expected `Int`, got `String`"),
+        ("(define: (f [x Int]) -> String (rg/unsafe (rg/intr dummy-unsafe x) \"a\"))", "expected `String`, got `Int`"),
+        ("(define: (f [x Int]) -> Int (rg/intr dummy-unsafe x))", "unsafe intrinsic outside of rg/unsafe"),
+    ] {
+        let report = session.check("main", "main.rg", &typed(source)).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+    for source in ["(define (f x) (rg/danger (car x))) (define: [x Int] 1)", "(define: (f [x Int]) -> Int (rg/unsafe (rg/intr dummy-unsafe x) x))"] {
+        let report = session.check("main", "main.rg", &typed(source)).expect("a report");
+        assert!(report.verdict == Verdict::Confirmed && report.dangers.is_empty(), "{report}");
+    }
+}
+
+/// The two versions of an `rg/unsafe` are checked and get a common type as the branches of an `if` do.
+#[test]
+fn unsafe_versions_are_like_the_branches_of_an_if() {
+    let mut session = session();
+    // `RAW` is an unsafe intrinsic that gives `x`, which can only be in the block.
+    for (program, fast, safe, right) in [
+        ("(define: (f [b Bool] [x Int]) -> Int CHOICE)", "RAW", "x", true),
+        ("(define: (f [b Bool] [x Int]) -> Number CHOICE)", "1", "2.5", true),
+        ("(define: (f [b Bool] [x Int]) -> Int CHOICE)", "1", "2.5", false),
+        ("(define: (f [b Bool] [x Int]) -> Any (let ((y CHOICE)) y))", "1", "\"a\"", true),
+        ("(define: (f [b Bool] [x Int]) -> Int (let ((y CHOICE)) y))", "1", "\"a\"", false),
+        ("(define: (f [b Bool] [x Int]) -> (Nullable Int) CHOICE)", "x", "#nil", true),
+        ("(define: (f [b Bool] [x (List Int)]) -> (List Number) CHOICE)", "RAW", "'()", true),
+        ("(define: (f [b Bool] [x (Table Symbol Int)] [y (FrozenTable Symbol Int)]) -> (Nullable Int) (table-ref CHOICE 'a))", "RAW", "y", true),
+        ("(define: (f [b Bool] [x (-> (Int) Int)]) -> Int (CHOICE 5))", "RAW", "(lambda ([y Int]) y)", true),
+        ("(define: (f [b Bool] [x (-> (Int) Int)]) -> Int (CHOICE 5))", "RAW", "(lambda ([y Int]) \"a\")", false),
+        // Everything else inside is checked as usual.
+        ("(define: (f [b Bool] [x Int]) -> Int CHOICE)", "(+ x \"a\")", "x", false),
+        ("(define: (f [b Bool] [x Int]) -> Int CHOICE)", "x", "(string-length x)", false),
+        ("(define: (f [b Bool] [x (Vector Int)]) -> Void CHOICE)", "(vector-set! x 0 \"a\")", "(void)", false),
+    ] {
+        for (form, raw) in [("if b", "x"), ("rg/unsafe", "(rg/intr dummy-unsafe x)")] {
+            let source = program.replace("CHOICE", &format!("({form} {} {safe})", fast.replace("RAW", raw)));
+            let report = session.check("main", "main.rg", &typed(&source)).expect("a report");
+            assert_eq!(report.verdict == Verdict::Confirmed, right, "{source}\n{report}");
+            assert!(right || report.is_wrong(), "{source}\n{report}");
+        }
+    }
+    let generic = "(define-syntax-rule (raw x) (rg/unsafe (rg/intr dummy-unsafe x) x)) (define: (g [xs (List Int)] [s String]) -> String (begin (map (lambda (x) (+ 1 (raw x))) xs) (string-append s (raw s))))";
+    let report = session.check("main", "main.rg", &typed(generic)).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+}
+
 /// A `match` arrives as tests, or as a jump table if it names three variants or more.
 #[test]
 fn enums_go_between_modules() {

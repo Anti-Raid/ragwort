@@ -15,6 +15,7 @@ use ragwort_wasm_engine::Engine;
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::cache::Cache;
+use crate::danger::Dangers;
 use crate::known::{Known, KnownType};
 use crate::translate::{Reader, Translated, Translator};
 
@@ -68,6 +69,8 @@ pub enum Verdict {
 pub struct Report {
     pub file: String,
     pub verdict: Verdict,
+    /// The places with an operation that can break the types of the program. They are no mistakes.
+    pub dangers: Vec<Located>,
 }
 
 impl Report {
@@ -79,6 +82,20 @@ impl Report {
 /// Shows a report as a compiler does, with a line for each problem.
 impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let file = &self.file;
+        self.verdict_line(formatter)?;
+        if !self.dangers.is_empty() {
+            write!(formatter, "\n{file}: the types do not hold if these places break them:")?;
+        }
+        for located in &self.dangers {
+            write!(formatter, "\n{file}:{located}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Report {
+    fn verdict_line(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let file = &self.file;
         match &self.verdict {
             Verdict::Untyped => write!(formatter, "{file}: ok, no typed code"),
@@ -191,7 +208,7 @@ impl Session {
         }
         match self.load(name, file, source, &types)? {
             Ok(()) => Ok(report),
-            Err(problem) => Ok(Report { file: file.to_string(), verdict: Verdict::Wrong(vec![problem]) }),
+            Err(problem) => Ok(Report { file: file.to_string(), verdict: Verdict::Wrong(vec![problem]), dangers: Vec::new() }),
         }
     }
 
@@ -209,11 +226,25 @@ impl Session {
         if self.modules.contains(name) {
             return Err(SessionError(format!("there is another module `{name}`")));
         }
-        let (verdict, types) = match self.expand(name, file, source)? {
-            Ok(expanded) => (self.judge(&expanded, file, source)?, expanded.types),
-            Err(problem) => (Verdict::Wrong(vec![problem]), Vec::new()),
+        let file_name = file.to_string();
+        let expanded = match self.expand(name, file, source)? {
+            Ok(expanded) => expanded,
+            Err(problem) => return Ok((Report { file: file_name, verdict: Verdict::Wrong(vec![problem]), dangers: Vec::new() }, Vec::new())),
         };
-        Ok((Report { file: file.to_string(), verdict }, types))
+        let mut verdict = self.judge(&expanded, file, source)?;
+        let found = Dangers::find(&expanded, file, &self.definitions);
+        let mistakes = Judged::located(found.mistakes, source);
+        if let Verdict::Wrong(problems) = &mut verdict {
+            problems.extend(mistakes);
+        } else if !mistakes.is_empty() {
+            verdict = Verdict::Wrong(mistakes);
+        }
+        let dangers = if matches!(verdict, Verdict::Wrong(_)) {
+            Vec::new()
+        } else {
+            Judged::located(found.places, source)
+        };
+        Ok((Report { file: file_name, verdict, dangers }, expanded.types))
     }
 
     fn expand(&mut self, name: &str, file: &str, source: &str) -> Result<Result<ExpandedModule, Located>, SessionError> {

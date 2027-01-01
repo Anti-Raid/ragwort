@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ragwort_optimizer::{Cache, Compiled, Session};
+use ragwort_optimizer::{Cache, Compiled, Report, Session, Verdict};
 
 const USAGE: &str = "\
 usage: ragwort-optimizer check [--runtime file] [--no-cache] [name=path ...] main.rg
@@ -66,6 +66,7 @@ impl Command {
         let compiled = compiled.map_err(|error| error.to_string())?;
         let mut session = Session::start(&compiled).map_err(|error| error.to_string())?;
         let last = self.modules.len() - 1;
+        let mut reports = Vec::with_capacity(self.modules.len());
         for (index, (name, path)) in self.modules.iter().enumerate() {
             let source = std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
             let report = if index == last {
@@ -74,14 +75,23 @@ impl Command {
                 session.add(name, path, &source)
             };
             let report = report.map_err(|error| format!("{path}: {error}"))?;
-            // A closed pipe is no reason to fail.
-            let _written = writeln!(std::io::stdout(), "{report}");
+            let is_wrong = report.is_wrong();
+            reports.push(report);
             // The modules after a wrong one cannot be expanded, or would give the same mistake again.
-            if report.is_wrong() {
-                return Ok(false);
+            if is_wrong {
+                break;
             }
         }
-        Ok(true)
+        // Without typed code, there are no types to break.
+        let has_types = reports.iter().any(|report| report.verdict != Verdict::Untyped);
+        for report in &mut reports {
+            if !has_types {
+                report.dangers.clear();
+            }
+            // A closed pipe is no reason to fail.
+            let _written = writeln!(std::io::stdout(), "{report}");
+        }
+        Ok(!reports.iter().any(Report::is_wrong))
     }
 }
 

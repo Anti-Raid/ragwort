@@ -712,6 +712,15 @@ impl<'m> Translator<'m> {
         id
     }
 
+    /// Returns the fast and the safe version of an `rg/unsafe`, which the data of a module has as `(if (quote #t) fast safe)`.
+    fn versions(module: &Expanded, value: ExpressionId) -> Option<(ExpressionId, ExpressionId)> {
+        let Expression::If { test, then, other } = module.expression(value) else { return None };
+        match module.expression(*test) {
+            Expression::Quote(datum) if *module.datum(*datum) == Datum::Boolean(true) && module.place(*test).is_none() => Some((*then, *other)),
+            _ => None,
+        }
+    }
+
     fn term(&mut self, id: ExpressionId, around: Span) -> Read<TermId> {
         let span = self.span(id, around);
         self.depth += 1;
@@ -809,6 +818,13 @@ impl<'m> Translator<'m> {
                 let body = self.term(*body, span)?;
                 let var = self.bind(binder);
                 Term::Guard { var, handler: self.term(*handler, span)?, body }
+            }
+            // The host decides which version runs, so the test is a value that says nothing.
+            Expression::Property(property, value) if property.key == "unsafe" && let Some((fast, safe)) = Self::versions(expanded, *value) => {
+                let test = self.module.add(Term::Literal(Literal::Bool(true)), span);
+                let any = TypeExpr { kind: TypeExprKind::Named("Any".to_string()), span };
+                let test = self.module.add(Term::The(any, test), span);
+                Term::If { test, then: self.term(fast, span)?, other: self.term(safe, span)? }
             }
             Expression::Property(property, value) => {
                 let ty = self.written_type(std::slice::from_ref(property), span)?;

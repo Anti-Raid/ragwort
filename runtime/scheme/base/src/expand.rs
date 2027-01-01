@@ -101,6 +101,9 @@ pub enum Macro {
     Receive,
     /// `rg/guard`, which is the core form `guard`, or `guard/no-traceback` with `#:no-traceback`. See [`crate::derived`].
     RgGuard,
+    /// `rg/danger` and `rg/unsafe`, which are the core forms `danger` and `unsafe`. See [`crate::derived`].
+    Danger,
+    Unsafe,
     /// `rg/switch`, which is the core form `switch`. See [`crate::derived`].
     RgSwitch,
     SyntaxRules,
@@ -139,7 +142,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 68] = [
+const KEYWORDS: [(&str, Keyword); 70] = [
     ("define-table-type", Keyword::Form(Form::TableType)),
     ("struct", Keyword::Form(Form::TableType)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -201,6 +204,8 @@ const KEYWORDS: [(&str, Keyword); 68] = [
     ("rg/continue", Keyword::Macro(Macro::Continue)),
     ("rg/receive", Keyword::Macro(Macro::Receive)),
     ("rg/guard", Keyword::Macro(Macro::RgGuard)),
+    ("rg/danger", Keyword::Macro(Macro::Danger)),
+    ("rg/unsafe", Keyword::Macro(Macro::Unsafe)),
     ("rg/switch", Keyword::Macro(Macro::RgSwitch)),
     ("else", Keyword::Aux(Aux::Else)),
     ("=>", Keyword::Aux(Aux::Arrow)),

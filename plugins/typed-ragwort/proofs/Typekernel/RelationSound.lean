@@ -47,6 +47,29 @@ theorem Fits.learn {Γ : Ctx} {σ τ : Nat → Term} (f : Fits Γ σ τ) {test :
 
 theorem down_join {σ : Nat → Term} (B x q : Term) : Join (x.subst σ) ((down B x q).subst σ) := (Join.one (.down (.refl _))).symm
 
+/-- Each value of such a type is one that `if` takes as true. -/
+theorem _root_.Typekernel.AlwaysTrue.truthy {A : Term} (h : AlwaysTrue A) {P : Meaning} (hP : Means A P) {a b : Term} (ha : P a b) :
+    ∃ w s, Steps a w ∧ w.shape = some s ∧ s.truthy = true := by
+  cases h with
+  | @base b hb =>
+    have not_any : b ≠ .any := by rintro rfl; cases hb
+    obtain ⟨l, hl, h, _⟩ := (baseRel_iff not_any).mp ((base_inv hP).mp ha)
+    refine ⟨_, _, h, rfl, ?_⟩
+    cases b <;> cases l <;> first | rfl | (cases hb; done) | (cases hl; done)
+  | function h =>
+    obtain ⟨l, hP⟩ := hP
+    obtain ⟨_, ending⟩ := h.ending
+    obtain ⟨_, _, rfl⟩ := hP.function_inv ending
+    obtain ⟨w, hw, shape⟩ := ((flat_iff.mp ha).1 rfl).1
+    exact ⟨w, _, hw, shape, rfl⟩
+  | data h =>
+    obtain ⟨l, hP⟩ := hP
+    obtain ⟨_, _, _, _, _, mem⟩ := Interp.data_inv (univ_good _) h hP
+    obtain ⟨k, ha⟩ := ha
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, j, _⟩ := (mem k a b).mp ha
+    obtain ⟨w, hw, shape⟩ := j.symm.shape (.refl _) rfl
+    exact ⟨w, _, hw, shape, rfl⟩
+
 /-- If the test really gives this result, then equal terms are equal at the narrower type. -/
 theorem narrows_related {σ τ : Nat → Term} {A B x test v q : Term} (n : Narrows A B x test v) (hx : Related σ τ x x A) (hB : ∃ P, Means (B.subst σ) P ∧ Means (B.subst τ) P)
     (h : baseRel .bool (test.subst σ) (v.subst σ)) (h' : baseRel .bool (test.subst τ) (v.subst τ)) : Related σ τ (down B x q) (down B x q) B := by
@@ -92,6 +115,24 @@ theorem narrows_related {σ τ : Nat → Term} {A B x test v q : Term} (n : Narr
     cases Means.unique ⟨_, hQ⟩ h3
     refine ⟨Q, h3, h4, (nullable_iff.mp hx).resolve_left fun hx => ?_⟩
     cases bool_eq (typedTest_result (f := .isNil) (b := true) hx.1 rfl rfl) ⟨_, test_join (c := false) h, .refl _⟩
+  | notFalse =>
+    obtain ⟨l, h1⟩ := h1
+    obtain ⟨m, h2⟩ := h2
+    obtain ⟨Q, hQ, rfl⟩ := h1.nullable_inv
+    obtain ⟨Q', hQ', e⟩ := h2.nullable_inv
+    obtain ⟨P', h3, h4⟩ := hB
+    cases Means.unique ⟨_, hQ⟩ h3
+    refine ⟨Q, h3, h4, (nullable_iff.mp hx).resolve_left fun hx => ?_⟩
+    cases bool_eq (typedTest_result (f := .truthy) (b := false) hx.1 rfl rfl) ⟨_, test_join (c := true) h, .refl _⟩
+  | notTrue _ always =>
+    obtain ⟨l, h1⟩ := h1
+    obtain ⟨Q, hQ, rfl⟩ := h1.nullable_inv
+    refine ⟨_, Means.base .nil, Means.base .nil, flat_iff.mpr ?_⟩
+    cases nullable_iff.mp hx with
+    | inl hx => exact ⟨.nil, rfl, hx.1, hx.2⟩
+    | inr hx =>
+      obtain ⟨w, s, hw, shape, yes⟩ := (always.subst σ).truthy ⟨_, hQ⟩ hx
+      cases bool_eq (typedTest_result (f := .truthy) (b := true) hw shape (congrArg some yes)) ⟨_, test_join (c := false) h, .refl _⟩
 
 theorem true_part {A y B x : Term} {P Q : Meaning} (hP : Means A P) (hQ : Means B Q) (h : Smaller P y Q x) : Means (partOf A y B x) (flat fun _ _ => True) := by
   obtain ⟨l, hP⟩ := hP
