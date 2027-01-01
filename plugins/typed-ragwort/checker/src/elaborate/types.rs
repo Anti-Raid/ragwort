@@ -181,6 +181,7 @@ impl Structs {
             TypeExprKind::Fn(signature) => self.read_function(store, signature, expr.span),
             TypeExprKind::CaseFn(_) => Err(Failure::missing(expr.span, "the type `case->`")),
             TypeExprKind::Values(_) => Err(Failure::missing(expr.span, "the type `Values`")),
+            TypeExprKind::Record(..) => Err(Failure::missing(expr.span, "the type `Record`")),
             TypeExprKind::Forall(..) => Err(Failure::missing(expr.span, "a generic type")),
             TypeExprKind::Apply(name, arguments) => match (name.as_str(), arguments.as_slice()) {
                 ("List", [item]) => {

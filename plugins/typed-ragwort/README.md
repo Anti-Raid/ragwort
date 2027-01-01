@@ -32,7 +32,7 @@ needed. `main.rg` does not run.
 | Output | Meaning |
 | --- | --- |
 | `main.rg: ok` | The kernel confirmed the types. |
-| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as lists. The next lines say what. |
+| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as vectors. The next lines say what. |
 | `main.rg: ok, no typed code` | Nothing is typed here, and nothing breaks the types of other modules. |
 | `main.rg:3:31: ...` | A mistake, or something that the checker cannot read yet. |
 

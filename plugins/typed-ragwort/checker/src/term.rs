@@ -44,6 +44,8 @@ pub enum TypeExprKind {
     Values(Vec<TypeExpr>),
     Forall(Vec<String>, Box<TypeExpr>),
     Apply(String, Vec<TypeExpr>),
+    /// The names and the types of the fields of a `Record`.
+    Record(Vec<String>, Vec<TypeExpr>),
     /// The struct at this position in [`Module::types`]. A front end that resolves names itself writes this in place of a name.
     Struct(u32),
 }
@@ -54,6 +56,13 @@ pub struct SignatureExpr {
     pub optional: usize,
     pub rest: Option<Box<TypeExpr>>,
     pub ret: Box<TypeExpr>,
+}
+
+impl SignatureExpr {
+    /// Returns all types in the signature.
+    pub fn parts(&self) -> impl Iterator<Item = &TypeExpr> {
+        self.params.iter().chain(self.rest.as_deref()).chain([&*self.ret])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,7 +168,7 @@ pub enum Term {
     Global(GlobalId),
     Builtin(BuiltinId),
     If { test: TermId, then: TermId, other: TermId },
-    /// The value of the test of an `if`, as its second branch. `(and a b)` is `(if a b <the value of a>)`, since it can be `#f`, `#nil` or `#none`.
+    /// Only for the older checkers: the value of the test of an `if`, as its second branch. `(and a b)` is `(if a b <the value of a>)`, since it can be `#f`, `#nil` or `#none`.
     WasFalse(TermId),
     /// At least one term. The last one gives the value.
     Sequence(Vec<TermId>),
@@ -190,7 +199,8 @@ pub struct Variable {
     pub name: String,
     /// Whether a `set!` anywhere names it. Its type then holds for every value that it gets, and no test narrows it.
     pub assigned: bool,
-    /// Whether a front end made the variable and no name of the program means it, as the `t` of `(let ((t a)) (if t t b))` for `(or a b)`.
+    /// Whether a front end made the variable and no name of the program means it, as the `t` of `(let ((t a)) (if t t b))` for `(or a b)`, and of
+    /// `(let ((t a)) (if t b t))` for `(and a b)`.
     pub hidden: bool,
 }
 

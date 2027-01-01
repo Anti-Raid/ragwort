@@ -287,6 +287,7 @@ fn types_can_refer_to_each_other() {
 #[test]
 fn wider_types() {
     wider::run_wider_types();
+    wider::run_nested();
 }
 
 #[test]
@@ -316,6 +317,7 @@ fn each_rule_is_used_by_a_test() {
     used.extend(run_terms());
     used.extend(run_declarations());
     used.extend(wider::run_wider_types());
+    used.extend(wider::run_nested());
     used.extend(wider::run_covariant_types());
     used.extend(wider::run_parts());
     used.extend(wider::run_truthy());

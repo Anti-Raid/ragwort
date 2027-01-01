@@ -23,6 +23,7 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Values` | What tests see of a value, and how many arguments it takes |
 | `Erase` | Removing types and proofs |
 | `Run` | A machine that runs erased programs, with errors, effects and `call/cc` |
+| `LeaveOut` | Conversions to records that are left out of the program that runs |
 | `Modules` | Definitions, and both results for whole modules |
 | `Untyped` | An untyped language, and that all its programs are accepted |
 | `NumberExamples` | Examples with numbers |
@@ -129,11 +130,16 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
   programs. The kernel has no rule of their own for them.
 - Untyped code may use a `(Vector Any)`, a `(Table Any Any)` and a `(FrozenVector Int)`, but no `(Vector Int)` (`anyVector_safe`,
   `anyTable_safe`, `frozenInts_safe`, `ints_refused`). After `(list? x)`, an `Any` is a `(List Any)`, and so on (`narrowed`).
+- A `(Nullable (Nullable A))` is a `(Nullable A)` (the rule `subNested`).
 - A `(List Int)` is a `(List Number)` in programs (`ints_wider`, `Live.similar_widens`). A vector is not (`covariantVector_refused`).
 - An operation of the runtime on basic types, such as `string-append` or `sin`, has one rule. Its signature is trusted (`Prim.host`).
 - Untyped code may copy a struct, and the copy is right for the same types (`Live.copyTable_real`).
 - A proof that `a = b` turns a value of type `P a` into one of type `P b` (the rule `cast`).
 - Total functions do not enter `Any` as total (`total_not_safe`, for functions without parameters).
+- **A conversion of a struct to a record can be left out** (`LeaveOut.same_outcome`). The kernel checks a program that builds the record from fields of the
+  struct, and the program that runs passes the struct itself. Both end in the same way and with the same result, or neither ends. This is for the whole
+  machine, with `set!`, effects and `call/cc`. It has conditions, see below. Without them it is wrong: untyped code would see a field that the record hides
+  (`hidden_field_seen`), and a field that changes would change the record (`changed_field_seen`).
 - The use counts of the rules are exactly those of the erased program (`counted_of_ok`).
 - What is not used at run time does not occur in the erased program (`unused_of_ok`).
 - Total code can tell boxes apart (`sameBoxFn_accepted`), and types and running programs agree about it (`twoBoxes_never_wrong`).
@@ -163,6 +169,12 @@ rely on it**. Not stated here at all:
 - That `equalAt` finds each equality of the rules. It does not, see `CompareExamples`. It then refuses a correct program.
 - How long `equalAt` takes. Without a memory for compared pairs, the time can double with each level of two different terms.
 - Anything about the Rust code, or about the rules that the next section lists.
+- That each accepted program meets the conditions of `LeaveOut.same_outcome` (`LeaveOut.Obeys`): each conversion reads only fields that cannot change, and no
+  untyped operation or `match` gets a record. The rules are made for it: reading a mutable field is not total, and a record type is not open to untyped code.
+  But the proof of `Live.never_wrong` only says that nothing goes wrong, and would have to say this for each step too. The theorem also assumes that an
+  operation of the host gives the same in both runs (`LeaveOut.HostSame`).
+- The same for other conversions: a pair as a list, a list of structs as a list of records, and a procedure on records as one on structs.
+- That the runtime finds a field of a record by its name. In `LeaveOut`, a record has each field at the same place as the struct.
 - That the native vectors, tables, lists and calls of the runtime behave like the definitions here. Tests have to compare them.
 - That an operation of the runtime gives a result of the type in its signature.
 - That the Rust code for numbers gives the results of `Numbers`. On 2026-12-31, 180,000 random cases of all kinds of numbers gave the same, to the

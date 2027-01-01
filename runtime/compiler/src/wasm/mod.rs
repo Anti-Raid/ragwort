@@ -12,6 +12,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_inline::{CaseLocals, FastPaths, Import};
 use ragwort_wasm_layout::{
+    ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, WASM_CASE_CLOSURE, WASM_CASE_CLOSURE_BASE, WASM_CLAUSES,
     INTERPRET_CALLS,
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
     RECORD_RESUME_SHIFT, RECORD_SIZE, RECORD_TAIL, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
@@ -638,11 +639,14 @@ impl Convention {
     }
 
     /// Returns the function that makes the calls of [`Convention::call_procedure`] with `arguments` arguments that are no call of a
-    /// closure of that arity. Its parameters are the procedure and the arguments. It finds the clause of most `case-lambda` procedures itself.
+    /// closure of that arity. Its parameters are the procedure and the arguments. It finds the clause of most `case-lambda` procedures itself, and calls most
+    /// procedures with optional or rest parameters without the runtime.
     pub fn call_helper(&self, arguments: u32) -> Function {
-        let convention = self.with_scratch(arguments + 1);
+        let arity = arguments + 1;
+        let convention = self.with_scratch(arity + 2);
         let locals: Vec<u32> = (1..=arguments).collect();
-        let mut function = Function::new(Scratch::LOCALS);
+        let [addresses, values] = Scratch::LOCALS;
+        let mut function = Function::new([(2, ValType::I64), addresses, values]);
         let mut code = function.instructions();
         if arguments <= PARAMS_MAX {
             let Scratch { address: item, record: slot, link: clauses, value: entry, .. } = convention.scratch;
@@ -652,10 +656,89 @@ impl Convention {
                 code.local_get(local);
             }
             code.local_get(slot).return_call_indirect(convention.table, convention.types.calls[arguments as usize]).end();
+            // The function and the arity of a clause that the search left, or of a plain closure.
+            code.local_get(entry).local_tee(arity).i64_eqz().if_(BlockType::Empty);
+            convention.paths.is_object(&mut code, 0, WASM_CLOSURE);
+            code.if_(BlockType::Empty);
+            convention.paths.object_field(&mut code, 0, WASM_CLOSURE, WASM_CLOSURE_ARITY);
+            code.local_set(arity);
+            convention.paths.object_field(&mut code, 0, WASM_CLOSURE, WASM_CLOSURE_FUNC);
+            code.i32_wrap_i64().local_set(slot).end();
+            code.else_();
+            convention.paths.object_field(&mut code, 0, WASM_CASE_CLOSURE, WASM_CASE_CLOSURE_BASE);
+            code.local_get(item).i64_load(convention.memarg(WASM_CLAUSES.items_offset(), 3)).i64_add().i32_wrap_i64().local_set(slot).end();
+            convention.call_with_optional(&mut code, &locals, arity);
+            convention.call_with_rest(&mut code, &locals, arity);
         }
         convention.call_other(&mut code, 0, &locals);
         code.unreachable().end();
         function
+    }
+
+    /// Calls the procedure in local 0 with `arguments`, if the arity word in local `arity` says that it has optional parameters, no rest list and takes the
+    /// arguments as Wasm parameters. `scratch.record` is the table slot of its function.
+    fn call_with_optional(&self, code: &mut InstructionSink<'_>, arguments: &[u32], arity: u32) {
+        let (target, positional) = (self.scratch.record, self.scratch.address);
+        let count = arguments.len() as u32;
+        code.local_get(arity).i64_const(i64::from(ARITY_REQUIRED_MASK)).i64_gt_u();
+        code.local_get(arity).i64_const(i64::from(ARITY_REQUIRED_MASK)).i64_and().i64_const(i64::from(count)).i64_le_u().i32_and().if_(BlockType::Empty);
+        code.local_get(arity).i64_const(i64::from(ARITY_REQUIRED_MASK)).i64_and();
+        // With a rest list, `ARITY_REST` makes this larger than any count below.
+        code.local_get(arity).i64_const(i64::from(ARITY_OPTIONAL_SHIFT)).i64_shr_u().i64_add().i32_wrap_i64().local_set(positional);
+        for taken in count..=PARAMS_MAX {
+            code.local_get(positional).i32_const(taken as i32).i32_eq().if_(BlockType::Empty);
+            code.local_get(0);
+            for argument in arguments {
+                code.local_get(*argument);
+            }
+            for _ in count..taken {
+                code.i64_const(Value::UNSUPPLIED.to_bits() as i64);
+            }
+            code.local_get(target).return_call_indirect(self.table, self.types.calls[taken as usize]).end();
+        }
+        code.end();
+    }
+
+    /// Calls the procedure in local 0 with `arguments`, if the arity word in local `arity` says that it has required parameters and a rest list, and takes the
+    /// arguments. The local after `arity` is free. `scratch.record` is the table slot of its function.
+    fn call_with_rest(&self, code: &mut InstructionSink<'_>, arguments: &[u32], arity: u32) {
+        let Scratch { address: item, record: target, value: list, .. } = self.scratch;
+        let (head, count) = (arity + 1, arguments.len() as u32);
+        // The list takes one of the parameters.
+        let most = count.min(PARAMS_MAX - 1);
+        code.local_get(arity).i64_const(i64::from(ARITY_REST)).i64_sub().local_tee(arity).i64_const(i64::from(most)).i64_le_u().if_(BlockType::Empty);
+        code.i64_const(Value::NULL.to_bits() as i64).local_set(list);
+        if count > 0 {
+            // The values of the list are read from the stack, where a collection finds them.
+            let mut kept = Vec::with_capacity(arguments.len() + 1);
+            kept.push(0);
+            kept.extend_from_slice(arguments);
+            self.paths.keep(code, &kept);
+            self.window_u32(code, WINDOW_SP);
+            code.local_set(item);
+            code.block(BlockType::Empty).loop_(BlockType::Empty);
+            // The stack holds `count` arguments below `sp` at first, and `item` is above those that are left.
+            self.window_u32(code, WINDOW_SP);
+            code.local_get(item).i32_sub().i32_const(3).i32_shr_u().i64_extend_i32_u().local_get(arity).i64_add().i64_const(i64::from(count)).i64_ge_u().br_if(1);
+            code.local_get(item).i32_const(SLOT as i32).i32_sub().local_tee(item).i64_load(self.memarg(0, 3)).local_set(head);
+            self.paths.cons(code, head, list, &[], None);
+            code.local_set(list);
+            self.raise_on_error(code, list);
+            code.br(0).end().end();
+            code.local_get(list);
+            self.paths.release(code, &kept);
+            code.local_set(list);
+            self.raise_on_error(code, list);
+        }
+        for required in 0..=most {
+            code.local_get(arity).i64_const(i64::from(required)).i64_eq().if_(BlockType::Empty);
+            code.local_get(0);
+            for argument in &arguments[..required as usize] {
+                code.local_get(*argument);
+            }
+            code.local_get(list).local_get(target).return_call_indirect(self.table, self.types.calls[required as usize + 1]).end();
+        }
+        code.end();
     }
 
     /// The part of [`Convention::call_procedure`] after its call of a closure whose arity is the number of arguments.

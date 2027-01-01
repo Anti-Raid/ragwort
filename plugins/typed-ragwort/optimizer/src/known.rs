@@ -112,6 +112,7 @@ impl Known {
             TypeExprKind::Values(items) => TypeExprKind::Values(Self::all_renumbered(items, numbers)?),
             TypeExprKind::Forall(names, body) => TypeExprKind::Forall(names.clone(), Box::new(Self::renumbered(body, numbers)?)),
             TypeExprKind::Apply(name, arguments) => TypeExprKind::Apply(name.clone(), Self::all_renumbered(arguments, numbers)?),
+            TypeExprKind::Record(names, types) => TypeExprKind::Record(names.clone(), Self::all_renumbered(types, numbers)?),
             TypeExprKind::Struct(number) => TypeExprKind::Struct(*numbers.get(number)?),
         };
         Some(TypeExpr { kind, span: ty.span })
@@ -151,7 +152,7 @@ impl Known {
                         Self::parts_of(clause, &mut todo);
                     }
                 }
-                TypeExprKind::Values(items) | TypeExprKind::Apply(_, items) => todo.extend(items),
+                TypeExprKind::Values(items) | TypeExprKind::Apply(_, items) | TypeExprKind::Record(_, items) => todo.extend(items),
                 TypeExprKind::Struct(number) => out.push(*number),
             }
         }

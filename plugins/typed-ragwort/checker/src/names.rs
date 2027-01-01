@@ -66,6 +66,17 @@ impl TypeExpr {
                 }
                 TypeExprKind::Forall(names, Box::new(Self::read(body)?))
             }
+            ("Record", fields) => {
+                let (mut names, mut types) = (Vec::with_capacity(fields.len()), Vec::with_capacity(fields.len()));
+                for field in fields {
+                    let Some([name, ty]) = field.items() else {
+                        return Err(field.problem("expected `[name Type]`"));
+                    };
+                    names.push(name.name("a name")?);
+                    types.push(Self::read(ty)?);
+                }
+                TypeExprKind::Record(names, types)
+            }
             ("forall", _) => return Err(form.problem("expected `(forall (a ...) T)`")),
             (name, args) => TypeExprKind::Apply(name.to_string(), Self::read_all(args)?),
         };
@@ -182,6 +193,7 @@ impl TypeNames {
                 TyKind::CaseFn(resolved)
             }
             TypeExprKind::Values(items) => TyKind::Values(self.all(types, items, scope)?),
+            TypeExprKind::Record(..) => return Err(Self::problem(expr.span, "not supported yet: the type `Record`".to_string())),
             TypeExprKind::Struct(position) => match self.declared.get(*position as usize) {
                 Some(ty) => return Ok(*ty),
                 None => return Err(Self::problem(expr.span, "unknown struct".to_string())),

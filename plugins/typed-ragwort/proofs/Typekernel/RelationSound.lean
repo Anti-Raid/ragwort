@@ -861,6 +861,14 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     obtain ⟨P, hP', rfl⟩ := Interp.nullable_inv hP
     obtain ⟨Q, hQ', rfl⟩ := Interp.nullable_inv hQ
     exact nullable_iff.mpr ((nullable_iff.mp h).imp id (ih σ f P Q ⟨_, hP'⟩ ⟨_, hQ'⟩ a b))
+  | subNested =>
+    refine and_of (fun sem => trivial) ?_
+    intro σ f P Q ⟨_, hP⟩ ⟨_, hQ⟩ a b h
+    obtain ⟨_, inner, rfl⟩ := Interp.nullable_inv hP
+    obtain ⟨_, innermost, rfl⟩ := Interp.nullable_inv inner
+    obtain ⟨_, other, rfl⟩ := Interp.nullable_inv hQ
+    cases Means.unique ⟨_, innermost⟩ ⟨_, other⟩
+    exact (nullable_iff.mp h).elim (fun h => nullable_iff.mpr (.inl h)) id
   | @subLevel _ l m hlm =>
     refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ A B h

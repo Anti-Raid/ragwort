@@ -7,8 +7,11 @@
 
 pub mod builtins;
 pub mod check;
+pub mod elab;
 pub mod elaborate;
 mod front;
+/// The front for [`check`] and [`elaborate`], which goes with them. It has a form of its own for `and`.
+mod old_front;
 mod infer;
 pub mod names;
 pub mod narrow;
@@ -24,6 +27,7 @@ pub use check::{Checked, Config};
 /// The kernel, whose literals and operations the elaborated code has.
 pub use ragwort_typekernel as kernel;
 use check::Checker;
+use elab::{Confirmed, Definitions};
 use elaborate::{Elaborated, Elaborator};
 use front::Front;
 pub use term::{Module, Problem, Span};
@@ -82,6 +86,21 @@ impl Library {
         Checker::new(module, &self.builtins, self.types.clone(), config).check()
     }
 
+    /// Reads a module from its source, for tests.
+    pub fn read(&self, source: &str) -> Result<Module, Problems> {
+        Front::read(source, &self.builtins).map_err(Problems)
+    }
+
+    /// Reads a module for [`Library::check`] and [`Library::elaborate`].
+    pub fn read_old(&self, source: &str) -> Result<Module, Problems> {
+        old_front::Front::read(source, &self.builtins).map_err(Problems)
+    }
+
+    /// Checks a module with the kernel and the definition files. See [`elab`].
+    pub fn confirm(&self, module: &Module, definitions: &Definitions) -> Result<Confirmed, Problems> {
+        definitions.clone().check_module(module, &self.builtins)
+    }
+
     /// Turns a module into a program for the kernel, which has to accept it. See [`elaborate`].
     pub fn elaborate(&self, module: &Module) -> Result<Elaborated, Problems> {
         Elaborator::new(module, &self.builtins, &self.types).elaborate()
@@ -95,11 +114,18 @@ pub fn check_source(source: &str) -> Result<Checked, Problems> {
 
 pub fn check_source_with(source: &str, config: Config) -> Result<Checked, Problems> {
     let library = Library::load().map_err(|problem| Problems(vec![problem]))?;
-    library.check(&Front::read(source, &library.builtins).map_err(Problems)?, config)
+    library.check(&library.read_old(source)?, config)
+}
+
+/// Checks the module `source` with the kernel, as [`elab`] does it.
+pub fn confirm_source(source: &str) -> Result<Confirmed, Problems> {
+    let library = Library::load().map_err(|problem| Problems(vec![problem]))?;
+    let definitions = Definitions::standard().map_err(|problem| Problems(vec![problem]))?;
+    library.confirm(&library.read(source)?, &definitions)
 }
 
 /// Checks the module `source` with the kernel.
 pub fn elaborate_source(source: &str) -> Result<Elaborated, Problems> {
     let library = Library::load().map_err(|problem| Problems(vec![problem]))?;
-    library.elaborate(&Front::read(source, &library.builtins).map_err(Problems)?)
+    library.elaborate(&library.read_old(source)?)
 }

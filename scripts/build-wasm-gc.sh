@@ -52,6 +52,12 @@ finish() {
 #
 # The compiler crate runs only its code generator tests: the hand-assembled convention tests hold values in Rust locals. The
 # skipped test checks that a step's allocations come due, which collections at every call never let happen.
+#
+# With `RAGWORT_STRESS_INLINE=1` compiled code allocates only through the runtime, so that its own allocations start collections
+# too. This is slow, and some tests of the host and of fuel fail in it by design. For single tests, such as:
+#
+#     RAGWORT_STRESS_INLINE=1 RAGWORT_STRESS_EVERY=2 scripts/build-wasm-gc.sh --stress
+#     cargo test -p ragwort --lib a_procedure_lives_while_its_rest_list_is_made
 if [[ "${1:-}" == "--stress" ]]; then
     STRESS_DIR="$ROOT/target/wasm-stress"
     CARGO_TARGET_DIR="$STRESS_DIR" cargo build \

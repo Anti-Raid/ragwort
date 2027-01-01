@@ -30,12 +30,12 @@ pub struct Entry {
 
 impl Entry {
     /// Returns a variable without a known value.
-    pub(crate) fn plain(count: Count, ty: TermId) -> Self {
+    pub fn plain(count: Count, ty: TermId) -> Self {
         Self { count, ty, value: None, late: false, safe: false }
     }
 
     /// Returns a variable that programs can read and assign.
-    pub(crate) fn late(ty: TermId) -> Self {
+    pub fn late(ty: TermId) -> Self {
         Self { count: Count::Many, ty, value: None, late: true, safe: false }
     }
 }
@@ -49,7 +49,7 @@ struct Facts {
 }
 
 /// All terms and contexts of a check. Each is stored once, so comparing two of them is comparing their ids.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Store {
     terms: Vec<Term>,
     facts: Vec<Facts>,

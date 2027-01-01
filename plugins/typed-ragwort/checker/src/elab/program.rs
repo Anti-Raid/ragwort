@@ -1,0 +1,1196 @@
+//! Modules: their structs, variables and definitions, and the terms of the language in them.
+
+use ragwort_typekernel::{Base, Count, Ctor, Data, Entry, Lit, Mode, Place, Refusal, Term, TermId};
+
+use super::conditions::Next;
+use super::same_program::Done;
+use super::terms::{ArmSource, Argument, Code};
+use super::{DataForm, DataNames, Definitions, Elab, Failure, Name, Scope, TypeName, Typed, VariantNames};
+use crate::builtins::Builtins;
+use crate::term::{self, Binding, FieldDecl, Item, Lambda, Literal, Module, Pattern, Problem, SignatureExpr, Span, TypeDecl, TypeExpr, TypeExprKind, Use, VarId};
+use crate::Problems;
+
+/// What a variable of the module is.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Global {
+    /// A variable of the kernel, by its level.
+    Variable(u32),
+    /// The constructor of a struct.
+    Maker(u32),
+    /// The test for a struct.
+    Test(u32),
+}
+
+/// What is known about a module that the kernel accepted.
+#[derive(Debug)]
+pub struct Confirmed {
+    /// The type of each variable of the module, as it is written in programs. Constructors and tests have none here.
+    pub types: Vec<Option<String>>,
+    /// Whether untyped code can read each variable without breaking a type.
+    pub open: Vec<bool>,
+    /// The number of definitions and expressions that were checked.
+    pub items: usize,
+}
+
+impl Definitions {
+    /// A quoted list with more items is made of parts, since the kernel has a limit on nesting.
+    const PART: usize = 100;
+
+    /// Loads the files of ragwort, and the types of all procedures that they do not have yet.
+    pub fn standard() -> Result<Self, Problem> {
+        let mut definitions = Self::new();
+        for (_, source) in Self::FILES {
+            definitions.load(source)?;
+        }
+        definitions.load_signatures(Builtins::SOURCE)?;
+        Ok(definitions)
+    }
+
+    /// Checks a module. These definitions then know its types too, so each module needs its own.
+    pub fn check_module(mut self, module: &Module, builtins: &Builtins) -> Result<Confirmed, Problems> {
+        let libraries = self.scope.depth;
+        let done = self.accept(module, builtins)?;
+        self.check_same(module, libraries, &done).map_err(|problem| Problems(vec![problem]))?;
+        let mut confirmed = Confirmed { types: Vec::new(), open: Vec::new(), items: done.len() };
+        for index in 0..module.globals.len() as u32 {
+            confirmed.types.push(self.global_type(index).map(|ty| self.show(&self.scope, ty)));
+            let used = Use { global: term::GlobalId(index), span: Span::default(), writes: false };
+            confirmed.open.push(self.is_open_to_untyped(&used).unwrap_or(false));
+        }
+        Ok(confirmed)
+    }
+
+    /// Returns the kernel's terms for a module, which the kernel accepted. Nothing has compared them with the source yet.
+    pub(super) fn accept(&mut self, module: &Module, builtins: &Builtins) -> Result<Vec<Done>, Problems> {
+        self.builtin_names = builtins.iter().map(|builtin| builtin.name.clone()).collect();
+        self.globals = vec![None; module.globals.len()];
+        self.holes.clear();
+        let mut problems = Vec::new();
+        let libraries = self.scope.clone();
+        if let Err(failure) = self.declare_structs(module) {
+            problems.push(self.as_problem(failure, Self::first_type(module)));
+            return Err(Problems(problems));
+        }
+        for item in &module.items {
+            let span = Self::span_of(item);
+            if let Err(failure) = self.declare_item(module, item) {
+                problems.push(self.as_problem(failure, span));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Problems(problems));
+        }
+        let mut done = Vec::new();
+        for (index, item) in module.items.iter().enumerate() {
+            let span = Self::span_of(item);
+            self.start_item();
+            match self.program_item(module, item) {
+                Ok(Some(term)) => done.push(Done { item: index, term }),
+                Ok(None) => {}
+                Err(failure) => problems.push(self.as_problem(failure, span)),
+            }
+        }
+        if problems.is_empty() {
+            self.check_boundary(module, &mut problems);
+        }
+        if problems.is_empty() {
+            self.check_items(&libraries, module, &done, &mut problems);
+        }
+        if problems.is_empty() {
+            Ok(done)
+        } else {
+            Err(Problems(problems))
+        }
+    }
+
+    fn first_type(module: &Module) -> Span {
+        match module.types.first() {
+            Some(TypeDecl::Struct { span, .. } | TypeDecl::Enum { span, .. }) => *span,
+            None => Span::default(),
+        }
+    }
+
+    pub(super) fn span_of(item: &Item) -> Span {
+        match item {
+            Item::Define { span, .. }
+            | Item::Untyped { span, .. }
+            | Item::Expr { span, .. }
+            | Item::Host { span, .. }
+            | Item::Import { span, .. }
+            | Item::Missing { span, .. }
+            | Item::Export { span, .. } => *span,
+        }
+    }
+
+    // Types
+
+    /// Returns the type that is written in a module.
+    fn written(&mut self, scope: &Scope, ty: &TypeExpr) -> Elab<TermId> {
+        match &ty.kind {
+            TypeExprKind::Named(name) => self.written_name(scope, name, &[], ty.span),
+            TypeExprKind::Apply(name, arguments) => self.written_name(scope, name, arguments, ty.span),
+            TypeExprKind::Struct(number) => {
+                let Some(TypeDecl::Struct { name, .. }) = self.struct_names.get(*number as usize) else {
+                    return Err(self.unsupported("this type", ty.span));
+                };
+                let name = name.clone();
+                self.written_name(scope, &name, &[], ty.span)
+            }
+            TypeExprKind::Nullable(inner) => {
+                let inner = self.written(scope, inner)?;
+                self.nullable(scope, inner)
+            }
+            TypeExprKind::Record(names, items) => {
+                let mut types = Vec::with_capacity(items.len());
+                for item in items {
+                    types.push(self.written(scope, item)?);
+                }
+                self.record_type(names, &types, ty.span)
+            }
+            TypeExprKind::Fn(signature) => self.written_signature(scope, signature, ty.span),
+            TypeExprKind::Forall(vars, inner) => {
+                let sort = self.sort()?;
+                let mut inside = scope.clone();
+                for var in vars {
+                    inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
+                }
+                let mut ty = self.written(&inside, inner)?;
+                for _ in vars {
+                    ty = self.add(Term::Pi(Count::Erased, sort, ty))?;
+                }
+                Ok(ty)
+            }
+            TypeExprKind::CaseFn(_) => Err(self.unsupported("the type `case->`", ty.span)),
+            TypeExprKind::Values(_) => Err(self.unsupported("the type `Values`", ty.span)),
+        }
+    }
+
+    fn written_name(&mut self, scope: &Scope, name: &str, arguments: &[TypeExpr], span: Span) -> Elab<TermId> {
+        if let Some(variable) = self.local(scope, name)? {
+            return Ok(variable.term);
+        }
+        let found = match self.structs.get(name) {
+            Some(data) => Some(TypeName::Data(*data)),
+            None => self.types.get(name).copied(),
+        };
+        let (function, params) = match found {
+            Some(TypeName::Base(ty)) => (ty, 0),
+            Some(TypeName::Data(data)) => (self.add(Term::Data(data))?, self.data[data as usize].params),
+            _ if Self::LATER.contains(&name) => return Err(self.unsupported(&format!("the type `{name}`"), span)),
+            _ => return Err(self.problem("unknown-type", &[("name", name.to_string())], span).into()),
+        };
+        if arguments.len() != params {
+            let values = [("name", name.to_string()), ("expected", params.to_string()), ("count", arguments.len().to_string())];
+            return Err(self.problem("type-arguments", &values, span).into());
+        }
+        if let Some(TypeName::Base(_)) = found {
+            return Ok(function);
+        }
+        let mut list = Vec::with_capacity(params);
+        for argument in arguments {
+            list.push((Count::Erased, self.written(scope, argument)?));
+        }
+        let list = self.argument_list(&list)?;
+        self.add(Term::App(Mode::Total, function, list))
+    }
+
+    /// The types of the language that no definition file has yet.
+    const LATER: &'static [&'static str] = &["Vector", "FrozenVector", "Table", "FrozenTable", "Box", "Effect", "Coro"];
+
+    fn written_signature(&mut self, scope: &Scope, signature: &SignatureExpr, span: Span) -> Elab<TermId> {
+        if signature.optional > 0 || signature.rest.is_some() {
+            return Err(self.unsupported("a procedure type with `#:opt` or `#:rest`", span));
+        }
+        let mut inside = scope.clone();
+        let mut domains = Vec::with_capacity(signature.params.len());
+        for param in &signature.params {
+            let ty = self.written(&inside, param)?;
+            domains.push(ty);
+            inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
+        }
+        let result = self.written(&inside, &signature.ret)?;
+        let mut ty = self.add(Term::Ret(Mode::Prog, result))?;
+        for domain in domains.into_iter().rev() {
+            ty = self.add(Term::Pi(Count::Many, domain, ty))?;
+        }
+        Ok(ty)
+    }
+
+    // Structs
+
+    fn declare_structs(&mut self, module: &Module) -> Elab<()> {
+        self.struct_names.clone_from(&module.types);
+        for decl in &module.types {
+            if let TypeDecl::Struct { fields, .. } = decl {
+                for field in fields {
+                    self.declare_records(&field.ty)?;
+                }
+            }
+        }
+        let first = self.kernel.next_data();
+        let mut number = first;
+        // Fields can have types that are defined later, so all names come first.
+        for decl in &module.types {
+            match decl {
+                TypeDecl::Struct { name, fields, maker, predicate, span, .. } => {
+                    if self.structs.insert(name.clone(), number).is_some() {
+                        return Err(self.problem("duplicate-type", &[("name", name.clone())], *span).into());
+                    }
+                    let (mut names, mut mutable) = (Vec::new(), Vec::new());
+                    for field in fields {
+                        if names.contains(&field.name) {
+                            return Err(self.problem("duplicate-field", &[("name", field.name.clone())], field.span).into());
+                        }
+                        names.push(field.name.clone());
+                        mutable.push(field.mutable);
+                    }
+                    self.data.push(DataNames { name: name.clone(), form: DataForm::Struct, params: 0, variants: vec![VariantNames { name: name.clone(), native: None, fields: names, mutable }], safe: true });
+                    self.globals[maker.0 as usize] = Some(Global::Maker(number));
+                    self.globals[predicate.0 as usize] = Some(Global::Test(number));
+                    number += 1;
+                }
+                TypeDecl::Enum { span, .. } => return Err(self.unsupported("`enum:`", *span)),
+            }
+        }
+        if number == first {
+            return Ok(());
+        }
+        let mut declared = Vec::new();
+        for decl in &module.types {
+            if let TypeDecl::Struct { fields, .. } = decl {
+                declared.push(self.field_types(fields)?);
+            }
+        }
+        self.find_safe(first, &declared);
+        let sort = self.sort()?;
+        let kind = self.add(Term::Ret(Mode::Total, sort))?;
+        let mut group = Vec::with_capacity(declared.len());
+        for (number, fields) in (first..).zip(declared) {
+            let cells = self.data[number as usize].variants[0].mutable.clone();
+            // Two structs with a mutable field are different ones, so making one is no total term.
+            let mode = if cells.contains(&true) {
+                Mode::Prog
+            } else {
+                Mode::Total
+            };
+            let data = self.add(Term::Data(number))?;
+            let done = self.kernel.store.done();
+            let made = self.add(Term::App(Mode::Total, data, done))?;
+            let fields: Vec<(Count, TermId)> = fields.into_iter().map(|ty| (Count::Many, ty)).collect();
+            let ty = self.kernel.store.function_type(&fields, mode, made)?;
+            let safe = self.data[number as usize].safe;
+            group.push(Data { ty: kind, ctors: vec![Ctor { ty, cells }], positive: Vec::new(), safe, exact: Vec::new(), covariant: Vec::new() });
+        }
+        self.kernel.declare(group)?;
+        Ok(())
+    }
+
+    fn field_types(&mut self, fields: &[FieldDecl]) -> Elab<Vec<TermId>> {
+        // A type in a declaration cannot mention definitions.
+        let scope = Scope { locals: Vec::new(), facts: Vec::new(), context: ragwort_typekernel::Context::EMPTY, depth: 0 };
+        let mut types = Vec::with_capacity(fields.len());
+        for field in fields {
+            types.push(self.written(&scope, &field.ty)?);
+        }
+        Ok(types)
+    }
+
+    /// Finds out which structs untyped code can use. One that contains itself is safe if nothing else speaks against it, so this starts with all of them.
+    fn find_safe(&mut self, first: u32, declared: &[Vec<TermId>]) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (number, fields) in (first as usize..).zip(declared) {
+                if !self.data[number].safe {
+                    continue;
+                }
+                let safe = fields.iter().zip(&self.data[number].variants[0].mutable).all(|(ty, mutable)| {
+                    if *mutable {
+                        self.is_any(*ty)
+                    } else {
+                        self.is_safe(*ty)
+                    }
+                });
+                if !safe {
+                    self.data[number].safe = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn is_any(&self, ty: TermId) -> bool {
+        matches!(self.kernel.store.get(ty), Term::Base(Base::Any))
+    }
+
+    /// Returns whether untyped code can use the values of a type. The kernel checks this again in the declaration.
+    fn is_safe(&self, ty: TermId) -> bool {
+        match self.kernel.store.get(ty) {
+            Term::Base(_) => true,
+            Term::Nullable(inner) | Term::Ret(Mode::Prog, inner) => self.is_safe(inner),
+            Term::Pi(Count::Many, domain, rest) => self.is_any(domain) && self.is_safe(rest),
+            Term::App(_, function, arguments) => {
+                let Term::Data(data) = self.kernel.store.get(function) else { return false };
+                let mut rest = arguments;
+                while let Term::Arg(_, argument, next) = self.kernel.store.get(rest) {
+                    if !self.is_safe(argument) {
+                        return false;
+                    }
+                    rest = next;
+                }
+                self.data[data as usize].safe
+            }
+            _ => false,
+        }
+    }
+
+    // Definitions
+
+    fn declare_global(&mut self, global: term::GlobalId, ty: TermId) -> Elab<()> {
+        self.globals[global.0 as usize] = Some(Global::Variable(self.scope.depth));
+        self.scope.context = self.kernel.extend(self.scope.context, Entry::late(ty))?;
+        self.scope.depth += 1;
+        Ok(())
+    }
+
+    /// Adds the variable of a definition. A type that is not written is a hole until the definition is checked.
+    fn declare_item(&mut self, module: &Module, item: &Item) -> Elab<()> {
+        let scope = self.scope.clone();
+        match item {
+            Item::Define { global, ty, value, .. } => {
+                let ty = match ty {
+                    Some(ty) => Some(self.written(&scope, ty)?),
+                    None => self.type_of_value(module, *value)?,
+                };
+                let ty = match ty {
+                    Some(ty) => ty,
+                    None => self.hole(&scope)?,
+                };
+                self.declare_global(*global, ty)
+            }
+            Item::Import { global, ty, .. } => {
+                let ty = self.written(&scope, ty)?;
+                self.declare_global(*global, ty)
+            }
+            Item::Untyped { global, .. } | Item::Host { global, .. } => {
+                let any = self.add(Term::Base(Base::Any))?;
+                self.declare_global(*global, any)
+            }
+            Item::Expr { .. } | Item::Export { .. } => Ok(()),
+            Item::Missing { name, span } => Err(self.problem("undefined", &[("name", name.clone())], *span).into()),
+        }
+    }
+
+    /// Returns the type that is written on a procedure, if it says everything.
+    fn type_of_value(&mut self, module: &Module, value: term::TermId) -> Elab<Option<TermId>> {
+        let scope = self.scope.clone();
+        match module.term(value) {
+            term::Term::Lambda(lambda) => self.type_of_lambda(&scope, lambda, module.span(value)),
+            term::Term::The(ty, _) => Ok(Some(self.written(&scope, ty)?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn type_of_lambda(&mut self, scope: &Scope, lambda: &Lambda, span: Span) -> Elab<Option<TermId>> {
+        self.check_form(lambda, span)?;
+        let (Some(ret), true) = (&lambda.ret, lambda.params.iter().all(|param| param.ty.is_some())) else { return Ok(None) };
+        let sort = self.sort()?;
+        let mut inside = scope.clone();
+        let mut domains = Vec::new();
+        for var in &lambda.type_vars {
+            domains.push((Count::Erased, sort));
+            inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
+        }
+        for param in &lambda.params {
+            let Some(ty) = &param.ty else { return Ok(None) };
+            let ty = self.written(&inside, ty)?;
+            domains.push((Count::Many, ty));
+            inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
+        }
+        let result = self.written(&inside, ret)?;
+        let mut ty = self.add(Term::Ret(Mode::Prog, result))?;
+        for (count, domain) in domains.into_iter().rev() {
+            ty = self.add(Term::Pi(count, domain, ty))?;
+        }
+        Ok(Some(ty))
+    }
+
+    /// Refuses the forms of procedures that this cannot handle yet.
+    fn check_form(&self, lambda: &Lambda, span: Span) -> Elab<()> {
+        if lambda.rest.is_some() || lambda.params.iter().any(|param| param.default.is_some()) {
+            return Err(self.unsupported("optional and rest parameters", span));
+        }
+        Ok(())
+    }
+
+    /// Returns the term that runs an item, or nothing if it is untyped code.
+    fn program_item(&mut self, module: &Module, item: &Item) -> Elab<Option<TermId>> {
+        let scope = self.scope.clone();
+        match item {
+            Item::Define { global, value, span, .. } => {
+                let Some(Global::Variable(level)) = self.globals[global.0 as usize] else { return Ok(None) };
+                let variable = self.variable(&scope, level)?;
+                let value = self.check(&scope, Code::Term(module, *value), variable.ty)?;
+                let term = self.add(Term::Assign(variable.term, value.term))?;
+                Ok(Some(self.finished(term, scope.depth, *span)?))
+            }
+            Item::Expr { uses, term, span } => {
+                // Untyped code is not checked. It reaches typed code only through values that it can use without breaking a type.
+                let mut open = true;
+                for used in uses {
+                    open &= self.is_open_to_untyped(used)?;
+                }
+                if open {
+                    return Ok(None);
+                }
+                let code = Code::Term(module, *term.as_ref().map_err(|problem| Failure::Problem(problem.clone()))?);
+                let any = self.add(Term::Base(Base::Any))?;
+                let before = self.holes.clone();
+                let value = match self.check(&scope, code, any) {
+                    Err(Failure::Problem(_)) => {
+                        // The value is dropped, since the host gets it.
+                        self.holes = before;
+                        self.nesting = 0;
+                        self.infer(&scope, code, None)?
+                    }
+                    result => result?,
+                };
+                Ok(Some(self.finished(value.term, scope.depth, *span)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lets the kernel check each item below the variables of the module, whose types are all known now.
+    fn check_items(&mut self, libraries: &Scope, module: &Module, items: &[Done], problems: &mut Vec<Problem>) {
+        let mut context = libraries.context;
+        for level in libraries.depth..self.scope.depth {
+            let index = self.scope.depth - 1 - level;
+            let declared = match self.kernel.store.entry(self.scope.context, index) {
+                Some(entry) => self.finished(entry.ty, level, Span::default()),
+                None => continue,
+            };
+            let result = match declared {
+                Ok(ty) => self.kernel.declare_variable(context, ty).map_err(Failure::from),
+                Err(failure) => Err(failure),
+            };
+            match result {
+                Ok(inside) => context = inside,
+                Err(failure) => return problems.push(self.as_problem(failure, Span::default())),
+            }
+        }
+        self.scope.context = context;
+        for done in items {
+            if let Err(refusal) = self.kernel.infer(Place::Runtime, context, done.term) {
+                problems.push(self.as_problem(refusal.into(), Self::span_of(&module.items[done.item])));
+            }
+        }
+    }
+
+    // The boundary to untyped code, which the kernel never sees
+
+    fn global_type(&mut self, global: u32) -> Option<TermId> {
+        let Some(Global::Variable(level)) = self.globals[global as usize] else { return None };
+        let scope = self.scope.clone();
+        let variable = self.variable(&scope, level).ok()?;
+        self.resolve(variable.ty, scope.depth).ok()
+    }
+
+    /// Returns whether untyped code can make this use of a variable without breaking a type.
+    pub(super) fn is_open_to_untyped(&mut self, used: &Use) -> Elab<bool> {
+        match self.globals[used.global.0 as usize] {
+            Some(Global::Variable(_)) => {
+                let Some(ty) = self.global_type(used.global.0) else { return Ok(false) };
+                if used.writes || self.is_open(ty) {
+                    return Ok(self.is_any(ty));
+                }
+                let any = self.add(Term::Base(Base::Any))?;
+                Ok(self.kernel.fits(self.scope.context, ty, any)?.is_some())
+            }
+            Some(Global::Maker(data)) => {
+                let constructor = self.add(Term::Ctor(data, 0))?;
+                let scope = self.scope.clone();
+                let mut rest = self.type_of_constant(&scope, constructor)?;
+                let mut open = !used.writes && self.data[data as usize].safe;
+                while let Term::Pi(_, domain, next) = self.kernel.store.get(rest) {
+                    open &= self.is_any(domain);
+                    rest = next;
+                }
+                Ok(open)
+            }
+            Some(Global::Test(_)) => Ok(!used.writes),
+            None => Ok(false),
+        }
+    }
+
+    /// Refuses untyped definitions that use something that they can break, and exports of nothing.
+    fn check_boundary(&mut self, module: &Module, problems: &mut Vec<Problem>) {
+        for item in &module.items {
+            match item {
+                Item::Untyped { uses, .. } => {
+                    for used in uses {
+                        if !self.is_open_to_untyped(used).unwrap_or(false) {
+                            let name = module.globals[used.global.0 as usize].name.clone();
+                            let key = if used.writes {
+                                "untyped-set"
+                            } else {
+                                "untyped-use"
+                            };
+                            problems.push(self.problem(key, &[("name", name)], used.span));
+                        }
+                    }
+                }
+                Item::Export { global: Err(name), span } => problems.push(self.problem("unknown-export", &[("name", name.clone())], *span)),
+                _ => {}
+            }
+        }
+    }
+
+    // Terms
+
+    pub(super) fn term(&mut self, scope: &Scope, module: &Module, id: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+        let span = module.span(id);
+        match module.term(id) {
+            term::Term::If { test, then, other } => {
+                self.conditional(scope, Code::Term(module, *test), Next::Code(Code::Term(module, *then)), Next::Code(Code::Term(module, *other)), hint)
+            }
+            // Only the older checkers get this.
+            term::Term::WasFalse(_) => Err(self.unsupported("this `and`", span)),
+            term::Term::Sequence(terms) => {
+                let codes: Vec<Code<'_>> = terms.iter().map(|term| Code::Term(module, *term)).collect();
+                self.in_sequence(scope, &codes, hint)
+            }
+            term::Term::Let(bindings, body) => match self.exact_test(scope, module, bindings, *body, hint)? {
+                Some(value) => Ok(value),
+                None => self.let_bindings(scope, module, bindings, *body, hint),
+            },
+            term::Term::Letrec(bindings, body) => self.letrec(scope, module, bindings, *body, hint),
+            term::Term::Loop { name, bindings, body } => self.named_let(scope, module, *name, bindings, *body, hint),
+            term::Term::Literal(literal) => self.literal(scope, literal, span),
+            term::Term::Quoted(items, tail) => self.quoted(scope, module, items, *tail, hint, span),
+            term::Term::Local(var) => {
+                let value = self.local_var(scope, module, *var, hint, span)?;
+                self.instantiated(scope, value, hint)
+            }
+            term::Term::Global(global) => {
+                let value = self.global(scope, module, *global, span)?;
+                self.instantiated(scope, value, hint)
+            }
+            term::Term::Builtin(id) => {
+                let name = self.builtin_name(*id).to_string();
+                self.builtin_value(scope, &name, hint, span)
+            }
+            term::Term::SetLocal(var, value) => {
+                let Some(level) = Self::level_of(scope, *var) else { return Err(self.unknown_variable(module, *var, span)) };
+                let variable = self.variable(scope, level)?;
+                self.assign(scope, variable, Code::Term(module, *value))
+            }
+            term::Term::SetGlobal(global, value) => match self.globals[global.0 as usize] {
+                Some(Global::Variable(level)) => {
+                    let variable = self.variable(scope, level)?;
+                    self.assign(scope, variable, Code::Term(module, *value))
+                }
+                _ => Err(self.unsupported("`set!` on this variable", span)),
+            },
+            term::Term::Lambda(lambda) => self.procedure(scope, module, lambda, hint, span),
+            term::Term::Call(callee, arguments) => self.call(scope, module, *callee, arguments, hint, span),
+            term::Term::The(ty, value) => {
+                let ty = self.written(scope, ty)?;
+                self.check(scope, Code::Term(module, *value), ty)
+            }
+            term::Term::Match { value, arms } => {
+                let mut sources = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let (name, fields) = match &arm.pattern {
+                        Pattern::Wildcard => (None, Vec::new()),
+                        Pattern::Variant(name, vars) => {
+                            let mut fields = Vec::with_capacity(vars.len());
+                            for var in vars {
+                                fields.push((var.map_or(String::new(), |var| module.vars[var.0 as usize].name.clone()), *var));
+                            }
+                            (Some(name.clone()), fields)
+                        }
+                        Pattern::Symbol(_) => return Err(self.unsupported("a symbol as a pattern", arm.span)),
+                    };
+                    sources.push(ArmSource { name, fields, body: Code::Term(module, arm.body), span: arm.span });
+                }
+                self.matching(scope, Code::Term(module, *value), &sources, hint, span)
+            }
+            term::Term::Receive { .. } => Err(self.unsupported("several values", span)),
+            term::Term::CaseLambda(_) => Err(self.unsupported("`case-lambda`", span)),
+            term::Term::Guard { .. } => Err(self.unsupported("`guard`", span)),
+            term::Term::Assert(..) => Err(self.unsupported("`assert-type`", span)),
+            term::Term::Inst(..) => Err(self.unsupported("`inst`", span)),
+            term::Term::MakeEffect(_) | term::Term::Perform { .. } | term::Term::Handle { .. } => Err(self.unsupported("effects", span)),
+        }
+    }
+
+    // Constants
+
+    pub(super) fn literal(&mut self, scope: &Scope, literal: &Literal, span: Span) -> Elab<Typed> {
+        let (kind, value) = match literal {
+            Literal::Int(value) => ("integer", Lit::int(*value)),
+            Literal::BigInt(digits) => ("integer", Some(Lit::Big(self.kernel.store.text_id(digits)?))),
+            Literal::Float(value) => ("float", Some(Lit::Float(value.to_bits()))),
+            Literal::Number(text) => ("number", Some(Lit::Number(self.kernel.store.text_id(text)?))),
+            Literal::Bool(value) => ("boolean", Some(Lit::Bool(*value))),
+            Literal::String(text) => ("string", Some(Lit::String(self.kernel.store.text_id(text)?))),
+            Literal::Nil => ("nil", Some(Lit::Nil)),
+            Literal::None => ("none", Some(Lit::None)),
+            Literal::Void => ("void", Some(Lit::Void)),
+            Literal::Char(character) => ("char", self.other_literal("char", &character.to_string())),
+            Literal::Symbol(name) => ("symbol", self.other_literal("symbol", name)),
+            Literal::Keyword(name) => ("keyword", self.other_literal("keyword", name)),
+            Literal::Null => ("null", Some(Lit::Other(self.null_base(), 0))),
+            Literal::Vector | Literal::Data => ("", None),
+        };
+        let Some(value) = value else { return Err(self.unsupported("this constant", span)) };
+        let own = self.add(Term::Base(value.base()))?;
+        let ty = self.literals.get(kind).copied().unwrap_or(own);
+        let term = self.add(Term::Lit(value))?;
+        self.convert(scope, Typed { term, ty: own, mode: Mode::Total }, ty, span)
+    }
+
+    /// Returns the literal for a symbol, a keyword or a character. The same name has the same number.
+    fn other_literal(&mut self, kind: &str, name: &str) -> Option<Lit> {
+        let Term::Base(Base::Other(number)) = self.kernel.store.get(*self.literals.get(kind)?) else { return None };
+        let next = self.symbols.len() as u32;
+        Some(Lit::Other(number, *self.symbols.entry((number, name.to_string())).or_insert(next)))
+    }
+
+    /// Returns the number of the type of `'()`.
+    pub(super) fn null_base(&self) -> u32 {
+        match self.literals.get("null").map(|ty| self.kernel.store.get(*ty)) {
+            Some(Term::Base(Base::Other(number))) => number,
+            _ => 0,
+        }
+    }
+
+    /// Returns `'()` with the type `Null`. It becomes a list where one is needed.
+    pub(super) fn null(&mut self) -> Elab<Typed> {
+        let number = self.null_base();
+        let term = self.add(Term::Lit(Lit::Other(number, 0)))?;
+        let ty = self.add(Term::Base(Base::Other(number)))?;
+        Ok(Typed { term, ty, mode: Mode::Total })
+    }
+
+    /// A quoted list is a list of its items. With a tail, or where a pair is expected, it is made of pairs.
+    fn quoted(&mut self, scope: &Scope, module: &Module, items: &[term::TermId], tail: Option<term::TermId>, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let hint = self.below(hint, scope, 0)?;
+        let wants_pair = match hint {
+            Some(hint) => {
+                let exposed = self.exposed(scope, hint)?;
+                self.data_of(exposed).is_some() && self.data_of(exposed) == self.constructor_data("MakePair")
+            }
+            None => false,
+        };
+        if let (true, [first, rest @ ..]) = (wants_pair || tail.is_some(), items) {
+            let (mut first_hint, mut rest_hint) = (None, None);
+            if let (true, Some(hint)) = (wants_pair, hint) {
+                let exposed = self.exposed(scope, hint)?;
+                if let Term::App(_, _, params) = self.kernel.store.get(exposed)
+                    && let Term::Arg(_, first, more) = self.kernel.store.get(params)
+                {
+                    first_hint = Some(first);
+                    if let Term::Arg(_, second, _) = self.kernel.store.get(more) {
+                        rest_hint = Some(second);
+                    }
+                }
+            }
+            let first = self.infer(scope, Code::Term(module, *first), first_hint)?;
+            let rest = match (rest, tail) {
+                ([], Some(tail)) => self.infer(scope, Code::Term(module, tail), rest_hint)?,
+                ([], None) => self.null()?,
+                _ => self.quoted(scope, module, rest, tail, rest_hint, span)?,
+            };
+            let function = self.named(scope, "MakePair", span)?;
+            return self.apply(scope, "cons", function, &[Argument::Ready(first, span, None), Argument::Ready(rest, span, None)], hint, span);
+        }
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            values.push(self.infer(scope, Code::Term(module, *item), None)?);
+        }
+        let item = self.item_type(scope, &values, hint)?;
+        let (empty, cons) = (self.named(scope, "'()", span)?, self.named(scope, "Cons", span)?);
+        let mut parts = Vec::new();
+        for part in values.chunks(Self::PART) {
+            let list = self.argument_list(&[(Count::Erased, item)])?;
+            let mut made = self.add(Term::App(Mode::Total, empty.term, list))?;
+            for value in part.iter().rev() {
+                let value = self.convert(scope, *value, item, span)?;
+                let list = self.argument_list(&[(Count::Erased, item), (Count::Many, value.term), (Count::Many, made)])?;
+                made = self.add(Term::App(Mode::Total, cons.term, list))?;
+            }
+            parts.push(made);
+        }
+        let ty = {
+            let list = self.argument_list(&[(Count::Erased, item)])?;
+            let data = self.add(Term::Data(self.constructor_data("Cons").unwrap_or_default()))?;
+            self.add(Term::App(Mode::Total, data, list))?
+        };
+        let mut mode = Mode::Total;
+        while parts.len() > 1 {
+            // The parts are joined in pairs, so the nesting stays small.
+            mode = Mode::Prog;
+            let join = self.joins.first().map(|(_, name)| name.clone()).unwrap_or_default();
+            let Some(Name::Overload(overload)) = self.names.get(&join).cloned() else { return Err(self.unsupported("this long constant", span)) };
+            let mut joined = Vec::with_capacity(parts.len() / 2 + 1);
+            for pair in parts.chunks(2) {
+                joined.push(match pair {
+                    [first, second] => {
+                        let arguments = [first, second].map(|term| Argument::Ready(Typed { term: *term, ty, mode: Mode::Total }, span, None));
+                        self.overloaded(scope, &join, &overload, &arguments, None, span)?.term
+                    }
+                    _ => pair[0],
+                });
+            }
+            parts = joined;
+        }
+        Ok(Typed { term: parts[0], ty, mode })
+    }
+
+    fn constructor_data(&self, name: &str) -> Option<u32> {
+        match self.names.get(name) {
+            Some(Name::Constructor { data, .. }) => Some(*data),
+            _ => None,
+        }
+    }
+
+    /// Returns one type for all items of a quoted list: the expected one, that of the first item, or a common one.
+    fn item_type(&mut self, scope: &Scope, values: &[Typed], hint: Option<TermId>) -> Elab<TermId> {
+        let mut candidates = Vec::new();
+        if let Some(hint) = hint {
+            let exposed = self.exposed(scope, hint)?;
+            let exposed = match self.kernel.store.get(exposed) {
+                Term::Nullable(inner) => self.exposed(scope, inner)?,
+                _ => exposed,
+            };
+            if self.data_of(exposed) == self.constructor_data("Cons")
+                && let Term::App(_, _, params) = self.kernel.store.get(exposed)
+                && let Term::Arg(_, item, _) = self.kernel.store.get(params)
+            {
+                candidates.push(item);
+            }
+        }
+        candidates.extend(values.first().map(|value| value.ty));
+        candidates.extend(self.common.iter().copied());
+        let any = self.add(Term::Base(Base::Any))?;
+        for candidate in candidates {
+            let before = self.holes.clone();
+            let mut fits = true;
+            for value in values {
+                fits = fits && self.try_convert(scope, *value, candidate)?.is_some();
+            }
+            if fits {
+                return self.resolve(candidate, scope.depth);
+            }
+            self.holes = before;
+        }
+        Ok(any)
+    }
+
+    // Variables
+
+    fn level_of(scope: &Scope, var: VarId) -> Option<u32> {
+        scope.locals.iter().rev().find(|local| local.var == Some(var)).map(|local| local.level)
+    }
+
+    fn unknown_variable(&self, module: &Module, var: VarId, span: Span) -> Failure {
+        self.problem("untyped-parameter", &[("name", module.vars[var.0 as usize].name.clone())], span).into()
+    }
+
+    fn local_var(&mut self, scope: &Scope, module: &Module, var: VarId, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let Some(level) = Self::level_of(scope, var) else { return Err(self.unknown_variable(module, var, span)) };
+        let value = self.read(scope, level)?;
+        let (Some(hint), true) = (hint, scope.facts.iter().any(|fact| fact.level == level)) else { return Ok(value) };
+        // The narrower type can be one that does not fit, such as a struct that is no `Any`. The variable still has its own type.
+        let before = self.holes.clone();
+        let fits = self.try_convert(scope, value, hint)?.is_some();
+        self.holes.clone_from(&before);
+        if fits {
+            return Ok(value);
+        }
+        let whole = self.variable(scope, level)?;
+        let fits = self.try_convert(scope, whole, hint)?.is_some();
+        self.holes = before;
+        if fits {
+            Ok(whole)
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn global(&mut self, scope: &Scope, module: &Module, global: term::GlobalId, span: Span) -> Elab<Typed> {
+        let term = match self.globals[global.0 as usize] {
+            Some(Global::Variable(level)) => return self.variable(scope, level),
+            Some(Global::Maker(data)) => self.add(Term::Ctor(data, 0))?,
+            Some(Global::Test(data)) => self.add(Term::IsData(data))?,
+            None => return Err(self.problem("unbound", &[("name", module.globals[global.0 as usize].name.clone())], span).into()),
+        };
+        Ok(Typed { term, ty: self.type_of_constant(scope, term)?, mode: Mode::Total })
+    }
+
+    /// Returns a library procedure as a value. An overloaded one gets the type that is expected.
+    fn builtin_value(&mut self, scope: &Scope, name: &str, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let Some(Name::Overload(overload)) = self.names.get(name).cloned() else {
+            let value = self.named(scope, name, span)?;
+            return self.instantiated(scope, value, hint);
+        };
+        if let Some(hint) = hint {
+            for alternative in &overload.alternatives {
+                let before = self.holes.clone();
+                let value = self.named(scope, alternative, span)?;
+                let value = self.instantiated(scope, value, Some(hint))?;
+                if self.try_convert(scope, value, hint)?.is_some() {
+                    return Ok(value);
+                }
+                self.holes = before;
+            }
+        }
+        if let [only] = overload.alternatives.as_slice() {
+            return self.named(scope, only, span);
+        }
+        Err(self.unsupported(&format!("the overloaded procedure `{name}` as a value"), span))
+    }
+
+    fn assign(&mut self, scope: &Scope, variable: Typed, value: Code<'_>) -> Elab<Typed> {
+        let value = self.check(scope, value, variable.ty)?;
+        let void = self.add(Term::Base(Base::Void))?;
+        Ok(Typed { term: self.add(Term::Assign(variable.term, value.term))?, ty: void, mode: Mode::Prog })
+    }
+
+    /// Returns the value of a binding, as one of the type that is written on it.
+    fn bound_value(&mut self, scope: &Scope, module: &Module, binding: &Binding) -> Elab<Typed> {
+        let code = Code::Term(module, binding.value);
+        let value = match &binding.ty {
+            Some(ty) => {
+                let ty = self.written(scope, ty)?;
+                self.check(scope, code, ty)?
+            }
+            // Each value that a `set!` gives it has to fit too.
+            None if module.vars[binding.var.0 as usize].assigned => {
+                let any = self.add(Term::Base(Base::Any))?;
+                self.check(scope, code, any)?
+            }
+            None => self.infer(scope, code, None)?,
+        };
+        Ok(Typed { term: self.resolve(value.term, scope.depth)?, ty: self.resolve(value.ty, scope.depth)?, mode: value.mode })
+    }
+
+    fn let_bindings(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+        let mut values = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            values.push(self.bound_value(scope, module, binding)?);
+        }
+        let mut inside = scope.clone();
+        let mut bound = Vec::with_capacity(bindings.len());
+        for (index, (binding, value)) in (0..).zip(bindings.iter().zip(values)) {
+            let value = Typed { term: self.kernel.store.shift(value.term, index)?, ty: self.kernel.store.shift(value.ty, index)?, mode: value.mode };
+            let variable = &module.vars[binding.var.0 as usize];
+            let entry = if variable.assigned {
+                Entry::late(value.ty)
+            } else {
+                Self::entry(value)
+            };
+            inside = self.extend_as(&inside, &variable.name, Some(binding.var), entry)?;
+            bound.push((value, variable.assigned));
+        }
+        let hint = self.below(hint, scope, bound.len() as u32)?;
+        let body = self.infer(&inside, Code::Term(module, body), hint)?;
+        self.wrapped(&inside, bound, body)
+    }
+
+    /// The variables exist from the start and get their values in order, as by `letrec*`.
+    fn letrec(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+        let mut inside = scope.clone();
+        let mut types = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let written = match (&binding.ty, module.term(binding.value)) {
+                (Some(ty), _) | (None, term::Term::The(ty, _)) => Some(self.written(&inside, ty)?),
+                (None, term::Term::Lambda(lambda)) => self.type_of_lambda(&inside, lambda, module.span(binding.value))?,
+                _ => None,
+            };
+            let ty = match written {
+                Some(ty) => ty,
+                None if module.vars[binding.var.0 as usize].assigned => self.add(Term::Base(Base::Any))?,
+                None => self.hole(&inside)?,
+            };
+            types.push(ty);
+            inside = self.extend_as(&inside, &module.vars[binding.var.0 as usize].name, Some(binding.var), Entry::late(ty))?;
+        }
+        let void = self.add(Term::Base(Base::Void))?;
+        let mut steps = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let Some(level) = Self::level_of(&inside, binding.var) else { continue };
+            let variable = self.variable(&inside, level)?;
+            steps.push((self.assign(&inside, variable, Code::Term(module, binding.value))?, false));
+            inside = self.extend(&inside, "", Entry::plain(Count::Many, void))?;
+        }
+        let hint = self.below(hint, scope, inside.depth - scope.depth)?;
+        let body = self.infer(&inside, Code::Term(module, body), hint)?;
+        let body = self.wrapped(&inside, steps, body)?;
+        let depth = scope.depth + types.len() as u32;
+        let (mut term, mut ty) = (self.resolve(body.term, depth)?, self.resolve(body.ty, depth)?);
+        for (index, own) in types.into_iter().enumerate().rev() {
+            let own = self.resolve(own, scope.depth + index as u32)?;
+            term = self.add(Term::Declare(own, term))?;
+            ty = self.kernel.store.lower(ty)?.ok_or(Refusal::Rule("the type of this body mentions a variable that is out of scope"))?;
+        }
+        Ok(Typed { term, ty, mode: Mode::Prog })
+    }
+
+    /// A loop is a procedure that calls itself. The first values are outside the scope of its name.
+    fn named_let(&mut self, scope: &Scope, module: &Module, name: VarId, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+        let mut values = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            values.push(self.bound_value(scope, module, binding)?);
+        }
+        let result = match self.below(hint, scope, 0)? {
+            Some(hint) => hint,
+            None => self.hole(scope)?,
+        };
+        let mut params = Vec::with_capacity(bindings.len());
+        for (index, value) in (0..).zip(&values) {
+            params.push((Count::Many, self.kernel.store.shift(value.ty, index)?));
+        }
+        let below = self.shifted_result(result, scope, params.len() as u32)?;
+        let ty = self.kernel.store.function_type(&params, Mode::Prog, below)?;
+        let inside = self.extend_as(scope, &module.vars[name.0 as usize].name, Some(name), Entry::late(ty))?;
+        let vars: Vec<VarId> = bindings.iter().map(|binding| binding.var).collect();
+        let wanted = self.kernel.store.shift(ty, 1)?;
+        let procedure = self.with_params(&inside, module, &vars, Code::Term(module, body), wanted)?;
+        let mut arguments = Vec::with_capacity(values.len());
+        let mut mode = Mode::Prog;
+        for value in values {
+            arguments.push((Count::Many, self.kernel.store.shift(value.term, 1)?));
+            mode = mode.join(value.mode);
+        }
+        let list = self.argument_list(&arguments)?;
+        let itself = self.kernel.store.var(0)?;
+        let call = self.add(Term::App(Mode::Prog, itself, list))?;
+        let procedure = self.resolve(procedure, inside.depth)?;
+        let ty = self.resolve(ty, scope.depth)?;
+        let result = self.resolve(result, scope.depth)?;
+        Ok(Typed { term: self.add(Term::LetRec(ty, procedure, call))?, ty: result, mode })
+    }
+
+    /// Moves a type below more variables. An open hole stays as it is, since it says itself where it stands.
+    fn shifted_result(&mut self, ty: TermId, scope: &Scope, by: u32) -> Elab<TermId> {
+        let ty = self.resolve(ty, scope.depth)?;
+        Ok(self.kernel.store.shift(ty, by)?)
+    }
+
+    // Procedures
+
+    /// Returns a procedure of the type `wanted`, whose parameters are the variables `vars`.
+    fn with_params(&mut self, scope: &Scope, module: &Module, vars: &[VarId], body: Code<'_>, wanted: TermId) -> Elab<TermId> {
+        let mut inside = scope.clone();
+        let mut rest = self.exposed(scope, wanted)?;
+        let mut domains = Vec::with_capacity(vars.len());
+        for var in vars {
+            let Term::Pi(count, domain, next) = self.kernel.store.get(rest) else { return Err(self.lambda_arity(&inside, rest, 0, body.span())) };
+            inside = self.extend_as(&inside, &module.vars[var.0 as usize].name, Some(*var), Entry::plain(count, domain))?;
+            domains.push((count, domain));
+            rest = next;
+        }
+        let Term::Ret(mode, result) = self.kernel.store.get(rest) else { return Err(self.lambda_arity(&inside, rest, 0, body.span())) };
+        let value = self.body(&inside, module, vars, body, Some(result))?;
+        let value = self.convert(&inside, value, result, body.span())?;
+        self.wrapped_in_params(domains, mode, value)
+    }
+
+    fn wrapped_in_params(&mut self, domains: Vec<(Count, TermId)>, mode: Mode, value: Typed) -> Elab<TermId> {
+        let mut term = self.add(Term::Body(mode, value.term))?;
+        for (count, domain) in domains.into_iter().rev() {
+            term = self.add(Term::Lam(count, domain, term))?;
+        }
+        Ok(term)
+    }
+
+    /// Returns the body of a procedure. A parameter that a `set!` names becomes a variable with its value.
+    fn body(&mut self, scope: &Scope, module: &Module, params: &[VarId], body: Code<'_>, hint: Option<TermId>) -> Elab<Typed> {
+        let mut inside = scope.clone();
+        let mut values = Vec::new();
+        for var in params {
+            let variable = &module.vars[var.0 as usize];
+            if let (true, Some(level)) = (variable.assigned, Self::level_of(&inside, *var)) {
+                let value = self.variable(&inside, level)?;
+                inside = self.extend_as(&inside, &variable.name, Some(*var), Entry::late(value.ty))?;
+                values.push((value, true));
+            }
+        }
+        if values.is_empty() {
+            return self.infer(scope, body, hint);
+        }
+        let hint = self.below(hint, scope, values.len() as u32)?;
+        let value = self.infer(&inside, body, hint)?;
+        self.wrapped(&inside, values, value)
+    }
+
+    fn procedure(&mut self, scope: &Scope, module: &Module, lambda: &Lambda, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        self.check_form(lambda, span)?;
+        let mut wanted = None;
+        if let Some(hint) = hint {
+            let mut exposed = self.exposed(scope, hint)?;
+            if let Term::Nullable(inner) = self.kernel.store.get(exposed) {
+                exposed = self.exposed(scope, inner)?;
+            }
+            if matches!(self.kernel.store.get(exposed), Term::Pi(..) | Term::Ret(..)) {
+                wanted = Some(exposed);
+            }
+        }
+        let mut inside = scope.clone();
+        let mut domains = Vec::new();
+        let sort = self.sort()?;
+        for var in &lambda.type_vars {
+            inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
+            domains.push((Count::Erased, sort));
+            if let Some(ty) = wanted {
+                wanted = match self.kernel.store.get(ty) {
+                    Term::Pi(Count::Erased, _, rest) => Some(rest),
+                    _ => None,
+                };
+            }
+        }
+        // A procedure for a generic type is made generic, if it is not already.
+        while let Some(Term::Pi(Count::Erased, domain, rest)) = wanted.map(|ty| self.kernel.store.get(ty)) {
+            if !lambda.type_vars.is_empty() {
+                break;
+            }
+            inside = self.extend(&inside, "", Entry::plain(Count::Erased, domain))?;
+            domains.push((Count::Erased, domain));
+            wanted = Some(rest);
+        }
+        if let Some(ty) = wanted {
+            let mut expected = 0;
+            let mut rest = ty;
+            while let Term::Pi(_, _, next) = self.kernel.store.get(rest) {
+                expected += 1;
+                rest = next;
+            }
+            if expected != lambda.params.len() {
+                let values = [("count", lambda.params.len().to_string()), ("expected", expected.to_string())];
+                return Err(self.problem("lambda-arity", &values, span).into());
+            }
+        }
+        for param in &lambda.params {
+            let (mut domain, mut rest) = (None, None);
+            if let Some(Term::Pi(_, ty, next)) = wanted.map(|ty| self.kernel.store.get(ty)) {
+                (domain, rest) = (Some(ty), Some(next));
+            }
+            let name = &module.vars[param.var.0 as usize].name;
+            let ty = match (&param.ty, domain) {
+                (Some(ty), _) => self.written(&inside, ty)?,
+                (None, Some(ty)) => self.resolve(ty, inside.depth)?,
+                (None, None) => return Err(self.problem("untyped-parameter", &[("name", name.clone())], param.span).into()),
+            };
+            if self.is_open(ty) {
+                return Err(self.problem("untyped-parameter", &[("name", name.clone())], param.span).into());
+            }
+            inside = self.extend_as(&inside, name, Some(param.var), Entry::plain(Count::Many, ty))?;
+            domains.push((Count::Many, ty));
+            wanted = rest;
+        }
+        let (mut ending, mut result) = (None, None);
+        if let Some(Term::Ret(mode, ty)) = wanted.map(|ty| self.kernel.store.get(ty)) {
+            (ending, result) = (Some(mode), Some(ty));
+        }
+        if let Some(ret) = &lambda.ret {
+            result = Some(self.written(&inside, ret)?);
+        }
+        let vars: Vec<VarId> = lambda.params.iter().map(|param| param.var).collect();
+        let body = Code::Term(module, lambda.body);
+        let mut value = self.body(&inside, module, &vars, body, result)?;
+        if let Some(result) = result {
+            value = self.convert(&inside, value, result, body.span())?;
+        }
+        let mode = ending.unwrap_or(value.mode);
+        if !value.mode.fits(mode) {
+            return Err(self.problem("not-total", &[("name", "this procedure".to_string())], span).into());
+        }
+        let mut ty = self.add(Term::Ret(mode, value.ty))?;
+        for (count, domain) in domains.iter().rev() {
+            ty = self.add(Term::Pi(*count, *domain, ty))?;
+        }
+        Ok(Typed { term: self.wrapped_in_params(domains, mode, value)?, ty, mode: Mode::Total })
+    }
+
+    // Calls
+
+    /// Returns whether the type of an argument depends on where it is used, so the other arguments go first.
+    fn waits(&self, module: &Module, argument: term::TermId) -> bool {
+        match module.term(argument) {
+            term::Term::Lambda(lambda) => lambda.params.iter().any(|param| param.ty.is_none()),
+            term::Term::Builtin(id) => matches!(self.names.get(self.builtin_name(*id)), Some(Name::Overload(_))),
+            _ => false,
+        }
+    }
+
+    fn call(&mut self, scope: &Scope, module: &Module, callee: term::TermId, arguments: &[term::TermId], hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        let builtin = match module.term(callee) {
+            term::Term::Builtin(id) => Some(self.builtin_name(*id).to_string()),
+            _ => None,
+        };
+        if let Some(name) = &builtin
+            && let Some(form) = self.special(name).map(str::to_string)
+            && let Some(value) = self.special_call(scope, module, &form, arguments, span)?
+        {
+            return Ok(value);
+        }
+        let mut list = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let code = Code::Term(module, *argument);
+            list.push(if self.waits(module, *argument) {
+                Argument::Later(code)
+            } else {
+                Argument::Ready(self.infer(scope, code, None)?, code.span(), Some(code))
+            });
+        }
+        if let Some(name) = builtin {
+            if let Some(Name::Overload(overload)) = self.names.get(&name).cloned() {
+                return self.overloaded(scope, &name, &overload, &list, hint, span);
+            }
+            if let Some(Name::Inline(inline)) = self.names.get(&name).cloned() {
+                return self.inlined(scope, &name, &inline, &list, hint, span);
+            }
+            let function = self.named(scope, &name, span)?;
+            return self.apply(scope, &name, function, &list, hint, span);
+        }
+        let name = match module.term(callee) {
+            term::Term::Global(global) => module.globals[global.0 as usize].name.as_str(),
+            term::Term::Local(var) => module.vars[var.0 as usize].name.as_str(),
+            _ => "this procedure",
+        };
+        let function = self.infer(scope, Code::Term(module, callee), None)?;
+        self.apply(scope, name, function, &list, hint, span)
+    }
+
+    /// Returns a call of a procedure that the language handles itself, or nothing if these arguments need no special treatment.
+    fn special_call(&mut self, scope: &Scope, module: &Module, form: &str, arguments: &[term::TermId], span: Span) -> Elab<Option<Typed>> {
+        let (table, key, new) = match (form, arguments) {
+            ("field", [table, key]) => (*table, *key, None),
+            ("set-field", [table, key, new]) => (*table, *key, Some(*new)),
+            ("unsupported", _) => return Err(self.unsupported("this procedure", span)),
+            _ => return Ok(None),
+        };
+        let value = self.infer(scope, Code::Term(module, table), None)?;
+        let ty = self.exposed(scope, value.ty)?;
+        let Some(data) = self.data_of(ty).filter(|data| self.data[*data as usize].form != DataForm::Defined) else {
+            return Err(self.unsupported("tables that are no `struct:`", span));
+        };
+        let term::Term::Literal(Literal::Symbol(name)) = module.term(key) else {
+            return Err(self.unsupported("a field whose name is computed", span));
+        };
+        let field = self.field(scope, value, name, span)?;
+        let Some(new) = new else { return Ok(Some(field)) };
+        let names = &self.data[data as usize];
+        let index = names.variants[0].fields.iter().position(|field| field == name).unwrap_or_default();
+        if !names.variants[0].mutable[index] {
+            return Err(self.problem("immutable", &[("name", name.clone()), ("type", names.name.clone())], span).into());
+        }
+        let new = self.check(scope, Code::Term(module, new), field.ty)?;
+        let Term::Field(index, value) = self.kernel.store.get(field.term) else { return Ok(None) };
+        let void = self.add(Term::Base(Base::Void))?;
+        Ok(Some(Typed { term: self.add(Term::SetField(index, value, new.term))?, ty: void, mode: Mode::Prog }))
+    }
+}

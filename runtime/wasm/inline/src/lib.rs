@@ -856,10 +856,14 @@ impl FastPaths {
     /// Sets `locals.slot` to the table slot of the clause that a call of `procedure` with `count` arguments runs, if `procedure` is a `case-lambda` and the
     /// clause takes exactly `count` parameters. Sets it to 0 if the runtime has to answer: for any other procedure, if the first clause that may take the
     /// arguments has optional or rest parameters, and if none of the first [`MAX_CASE_CLAUSES`] clauses takes them.
+    ///
+    /// If a clause with optional or rest parameters ends the search, `locals.entry` is its arity, and its item is at `locals.item` plus the offset of
+    /// the items. Otherwise `locals.entry` is 0.
     pub fn case_target(&self, code: &mut InstructionSink<'_>, procedure: u32, count: u32, locals: CaseLocals) {
         let CaseLocals { slot, item, clauses, entry } = locals;
         // The clauses that are left to look at.
         let left = slot;
+        code.i64_const(0).local_set(entry);
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.is_object(code, procedure, WASM_CASE_CLOSURE);
         code.i32_eqz().br_if(0);
@@ -870,7 +874,7 @@ impl FastPaths {
         Self::item_count(code, self.memarg(0));
         code.local_tee(left).i32_const(MAX_CASE_CLAUSES).local_get(left).i32_const(MAX_CASE_CLAUSES).i32_lt_u().select().local_set(left);
         code.loop_(BlockType::Empty);
-        code.local_get(left).i32_eqz().br_if(1);
+        code.local_get(left).i32_eqz().if_(BlockType::Empty).i64_const(0).local_set(entry).br(2).end();
         code.local_get(item).i64_load(self.memarg(WASM_CLAUSES.items_offset())).local_tee(entry);
         code.i64_const(32).i64_shr_u().i64_const(i64::from(count)).i64_eq().if_(BlockType::Empty);
         self.object_field(code, procedure, WASM_CASE_CLOSURE, WASM_CASE_CLOSURE_BASE);

@@ -1576,12 +1576,12 @@ fn calls_of_closures_of_exact_arity_skip_the_runtime() {
     // A closure through a module variable is unknown, but its arity word matches, so no call asks `gcc_call_target`.
     let exact = agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], prim(Intrinsic::Add, vec![var(2), q(1)]))))], app(slot(0, false), vec![q(41)])));
     assert_eq!(exact.call_targets, 0);
-    // A closure with a rest list, or called with the wrong count, still asks.
+    // Nor does one with a rest list. A call with the wrong count does.
     let listed = agree(|_| {
         let rest = Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(2)], optional: 0, rest: Some(Var(3)), body: Box::new(var(3)), name: None, at: None });
         let_(vec![(1, set_slot(0, rest))], app(slot(0, false), vec![q(1), q(2)]))
     });
-    assert!(listed.call_targets > 0);
+    assert_eq!(listed.call_targets, 0);
     let wrong = agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], var(2))))], app(slot(0, false), vec![q(1), q(2)])));
     assert!(wrong.call_targets > 0);
     // A continuation is no closure.

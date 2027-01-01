@@ -331,6 +331,8 @@ inductive Ok : Judg → Prop where
   | subSuch {Γ A test} : Ok (sub Γ (such A test) A)
   | subSome {Γ A} : Ok (sub Γ A (nullable A))
   | subNullable {Γ A B} : Ok (sub Γ A B) → Ok (sub Γ (nullable A) (nullable B))
+  /-- `#nil` is there only once. Such a type comes from a generic one, as `(nullable a)` with a nullable type for `a`. -/
+  | subNested {Γ A} : Ok (sub Γ (nullable (nullable A)) (nullable A))
   | subLevel {Γ l m} : l ≤ m → Ok (sub Γ (Term.sort (.type l)) (Term.sort (.type m)))
   | subFunction {Γ T T'} : Ok (subTele Γ T T') → Ok (sub Γ T T')
   | subRet {Γ δ ε A B} : δ.fits ε = true → Ok (sub Γ A B) → Ok (subTele Γ (ret δ A) (ret ε B))

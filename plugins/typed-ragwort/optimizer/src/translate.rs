@@ -320,7 +320,7 @@ impl<'m> Translator<'m> {
                     Self::name_in_signature(clause, structs);
                 }
             }
-            TypeExprKind::Values(items) | TypeExprKind::Apply(_, items) => {
+            TypeExprKind::Values(items) | TypeExprKind::Apply(_, items) | TypeExprKind::Record(_, items) => {
                 for item in items {
                     Self::name_structs(item, structs);
                 }

@@ -141,7 +141,7 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Allocation** | Inline bump alloc for `Pair` or `WasmClosure` has no room | live values to spill, then `gc_cons` / `gcc_make_closure` args |
 | **Pause** | Fuel charge drops below `Window.pause_at` | live region values to save, then relative resume index |
 | **Clause** | Dynamic callee isn't a `WasmClosure` (one helper for each number of arguments) | `procedure` (returns the table index of the clause, or `0` -> `gcc_call_target`) |
-| **Call** | Dynamic callee isn't an exact-arity `WasmClosure`, and in non-tail position no clause was found | `procedure`, then arguments |
+| **Call** | Dynamic callee isn't an exact-arity `WasmClosure`, and in non-tail position no clause was found. Makes most calls with [optional and rest parameters](calling-convention-and-control.md#dynamic-call-dispatch) | `procedure`, then arguments |
 | **Host tail call** | Host function replied `HOST_TAIL_CALL` | `procedure` |
 | **Write barrier** | Stored value is a heap object | `owner`, `slot_word_offset`, `value` |
 | **Table read** | Fast inline shaped-table read misses | `table`, `key`, `cell_addr` (returns `BROKEN` if runtime fallback needed) |

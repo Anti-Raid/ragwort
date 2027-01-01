@@ -10,10 +10,12 @@
 //! | `evaluate.rs`, `compare.rs` | `Compare.lean` |
 //! | `poly.rs`, `integer.rs` | `Sums.lean`, `Arithmetic.lean` |
 //! | `prim.rs` | `Prim.ty` in `Rules.lean` |
+//! | `assist.rs` | none: no rule uses it |
 //! | `check.rs`, `program.rs`, `widen.rs`, `declare.rs`, `rule.rs` | `TypedEquality.lean`, `Checker.lean` |
 //!
 //! The Lean proofs do not cover this code. Tests compare the two.
 
+mod assist;
 mod check;
 mod compare;
 mod count;

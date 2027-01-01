@@ -29,7 +29,7 @@ Plain `(define ...)` remains 100% backwards-compatible untyped Scheme with zero 
    - No Typed Racket higher-order contracts, no dynamic-entry check trampolines on Ragwort calls, and no field-type checks on `table-ref` or typed `(S ...)` construction.
    - Enforced statically by **`AnySafe(T)`**, unforgeable typed-struct construction, and an `Any`-only host FFI boundary.
 5. **Linear-time, local, zero-row-polymorphism checking:**
-   - No global constraint solver, no structural subtyping, no arbitrary unions `A | B` (use nominal `enum:` and `T?`), and **no effect rows / effect polymorphism** — algebraic effects use first-class typed handles `(Effect Req Res)` so generic HOFs (`map`, `filter`, `collect`) compose freely with zero function coloring.
+   - No global constraint solver, no structural subtyping except for the immutable fields of a `Record` (only in the new elaborator, see [DEFINITION-FILES.md](DEFINITION-FILES.md)), no arbitrary unions `A | B` (use nominal `enum:` and `T?`), and **no effect rows / effect polymorphism** — algebraic effects use first-class typed handles `(Effect Req Res)` so generic HOFs (`map`, `filter`, `collect`) compose freely with zero function coloring.
 
 ---
 
@@ -51,7 +51,7 @@ T ::= Prim
     | (-> (P1 ... Pn) R)                          -- procedure (optionally with #:opt / #:rest)
     | (case-> ((P1 ...) -> R1) ...)               -- arity-dispatched procedure (`case-lambda`)
     | (Values T1 ... Tn)                          -- multiple return values (n != 1; 1 value is just T)
-    | T?                                          -- nullable: T or Nil  ((T?)? = T?, Nil? = Nil)
+    | (Nullable T)                                -- T or Nil  ((Nullable (Nullable T)) = (Nullable T)). The rules below write T? for it
     | Any                                         -- dynamic top type
     | Never                                       -- bottom type (raise, unhandled effect, loop)
     | a                                           -- rank-1 generic type variable

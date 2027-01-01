@@ -43,8 +43,15 @@ impl Kernel {
             (Term::Base(narrow), Term::Base(wide)) if narrow.within(wide) => self.rule(Rule::SubBase),
             (Term::Base(Base::Nil), Term::Nullable(_)) => self.rule(Rule::SubNil),
             (Term::Sort(Level::Type(low)), Term::Sort(Level::Type(high))) if low <= high => self.rule(Rule::SubLevel),
-            (Term::Nullable(from), Term::Nullable(to)) => {
-                self.sub(context, from, to)?;
+            (Term::Nullable(inner), Term::Nullable(_)) => {
+                let inner = self.exposed(context, inner)?;
+                if let Term::Nullable(_) = self.store.get(inner) {
+                    self.rule(Rule::SubNested)?;
+                    self.sub_through(context, inner)?;
+                    return self.sub(context, inner, to);
+                }
+                let Term::Nullable(wanted) = self.store.get(to) else { return Err(Refusal::Types { found: from, expected: to }) };
+                self.sub(context, inner, wanted)?;
                 self.rule(Rule::SubNullable)
             }
             // A type `Such` can fit in two ways: with its test, or as the type below it.
@@ -139,8 +146,15 @@ impl Kernel {
         let from = self.wide_step(context, from)?;
         let to = self.wide_step(context, to)?;
         match (self.store.get(from), self.store.get(to)) {
-            (Term::Nullable(from), Term::Nullable(to)) => {
-                self.wide(context, from, to)?;
+            (Term::Nullable(inner), Term::Nullable(wanted)) => {
+                let inner = self.exposed(context, inner)?;
+                if let Term::Nullable(_) = self.store.get(inner) {
+                    self.rule(Rule::SubNested)?;
+                    self.rule(Rule::WideSub)?;
+                    self.wide_through(context, inner)?;
+                    return self.wide(context, inner, to);
+                }
+                self.wide(context, inner, wanted)?;
                 self.rule(Rule::WideNullable)
             }
             (_, Term::Nullable(inner)) if Refusal::optional(self.wide(context, from, inner))?.is_some() => {

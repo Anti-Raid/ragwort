@@ -11,6 +11,7 @@ import Typekernel.Modules
 import Typekernel.Untyped
 import Typekernel.Erase
 import Typekernel.Run
+import Typekernel.LeaveOut
 import Typekernel.Safety
 import Typekernel.Attacks
 import Typekernel.Examples

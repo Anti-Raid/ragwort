@@ -414,6 +414,7 @@ Subtyping is used only where the program has an `up`:
 A ≤ A                Never ≤ A                Type ℓ ≤ Type ℓ'  if ℓ ≤ ℓ'
 Nat ≤ Int ≤ BigInt ≤ Number                   Float ≤ Number
 A ≤ A?               Nil ≤ A?                 A? ≤ B?  if A ≤ B
+A?? ≤ A?             from a generic A? whose A is nullable itself
 {x : T | b} ≤ T      so D.C p̄ ≤ D p̄, and symbol enum ≤ Symbol (section 5a)
 Null ≤ (List A)     (Pair A B) ≤ (List C)  if A ≤ C, B ≤ (List C)
 D p̄ ≤ D q̄            if pᵢ ≤ qᵢ where D is covariant in that parameter, and pᵢ ≡ qᵢ otherwise. See (Widen)
@@ -593,59 +594,8 @@ is not.
 
 ### The definition files
 
-**Agreed on 2027-01-02** after a review that the user passed on: lists needed no change in the kernel, but eight new kinds of steps and about 960 lines in `checker/src/elaborate`. The user wants "to avoid hardcoding
-where possible too (using the type defs where possible)", and "as much elaborator work as possible to be done in these def files (maybe even errors?)". So a new elaborator, `checker/src/elab`, works
-on the types of the kernel and knows only the forms of the language. Everything about a library is in `plugins/typed-ragwort/definitions`. The old elaborator and the old checker stay until the new one
-can do what they can, and nothing is deleted without asking.
-
-A definition file is a typed module with some more forms:
-
-```text
-(library name)                                the items below are about this library
-(enum: (D a ...) C (C [field T] ...) ...)     a data type. The kernel checks it
-(total: (name [a ...] [x T] ...) -> T body)   a definition that always ends. The kernel checks it, and types can compute with it
-(define: (name [a ...] [x T] ...) -> T body)  a definition for the type of a library procedure. The kernel checks it, and the runtime has its own version
-(narrow: (test x) result (name ...) -> T body)  in the branch of an `if` where the test gave `result`, x is the value of this definition, which also gets that as a proof. `(down x)` is x
-                                              as a narrower type that the kernel knows from the test itself
-(coerce: (name ...) -> T body)                a value of the type of x can stand where a T is needed. One for each pair of types, and no chains. Parameters after x are procedures that convert
-                                              the parts, and the elaborator makes them
-(overload: name alternative ... #:fold #:else "message")
-                                              the first alternative that fits. With `#:fold`, more arguments are taken two at a time, from the left
-(primitive: name T)                           trusted: an operation of the runtime
-(primitive-each: name [T A B ...] type #:else "message")
-                                              an overload of one primitive for each of the types
-(test: name T)                                trusted: a test that takes any value, and is true only for values of the type T
-(kernel: name operation ...)                  an operation that the kernel knows
-(primitive-type: Name kernel-name #:literal kind)
-(runtime-form: D [C '()] [C pair])            trusted: which native values the constructors are. Quoted data and rest arguments use this too
-(common-type: T)                              a type to try where two types have to become one
-(special: name form)                          a procedure that the language itself handles, such as `table-ref` with the name of a field
-(hint: (S a ...) (T b ...) "message")         a help for a type mismatch. In messages, {1} is the type of the first argument, {bad} that of the first one that fits nowhere
-(refuse: name "message")
-(message: key "text with {values}")           the text of an error of the language itself
-```
-
-What is trusted besides the forms marked above: a step of `coerce:` or `narrow:` changes nothing at run time, and the library procedure of a `define:` has the type of its definition. Tests have to
-compare both with the runtime.
-
-Names that no file has yet come from `builtins.rgt`, each as a `primitive:` or a `test:`.
-
-**Only planned so far** (user, 2027-01-02: "for now can we continue planning"). What was read and measured for it:
-
-- *What stays in Rust:* the forms of the language (`if`, `let`, `letrec`, `lambda`, calls, `match`, `set!`, loops), and four searches: for the types that a generic call leaves open, for the alternative of an
-  overload, for a conversion, and for what a test says about a variable. None of them names a type or a procedure of a library. `same_program` stays too, on the kernel's terms.
-- *Errors:* every text is in a file. Rust gives the key and the values, and a test checks that each key has a text with the right values. The two checkers have about 80 texts now.
-- *The 403 names of `builtins.rgt`:* 116 plain primitives, 32 tests, 46 generic ones, 59 with optional or rest arguments, 29 on numbers whose types only Rust knows today, 78 without a type, 38 that need vectors,
-  tables, boxes, coroutines or several values, and 5 others. Optional arguments become an overload, and a rest argument is one parameter that is a list.
-- *Definitions are checked by a test, and not in each run.* The files belong to the program, so they cannot change after that.
-- *Cost:* 2,000 procedures with five calls each take the kernel 72 ms without library entries in front of them, and about 130 ms with 50 or with 300. So the entries can all be loaded, always in the same order.
-- *Long lists:* the limit on nesting refuses a quoted list of 300 items. With a limit of 100,000 and a large stack, 3,000 items take 3.4 ms, and 30,000 are still too many.
-- *Shown with the kernel as it is:* both narrowings of a list, a pair as a list, a test that is defined by another test, and that a fact works neither in the other branch nor for another list. The definition of a
-  conversion that gets the conversions of the parts is accepted, but using one inside of another is not shown yet.
-
-Order: (1) the reader of the files, with a test that the kernel accepts each definition. (2) `core`, `number` and `list`, compared with the runtime. (3) Calls, generic calls, overloads and conversions.
-(4) `if`, narrowing, loops, `struct:`. (5) `same_program`. (6) All test programs through the old elaborator and the new one, then the optimizer uses the new one. (7) Enums, generic procedures of programs,
-vectors, tables and effects, each as a file and with as little Rust as possible.
+Planned on 2027-01-01, in a file of its own: [DEFINITION-FILES.md](DEFINITION-FILES.md). A new elaborator, `checker/src/elab`, works on the types of the kernel and knows only the forms of the language. Types,
+overloads, narrowing, conversions and the texts of errors are in files. The plan also covers generic types of any rank, dependent types, and records.
 
 ### The first elaborator
 

@@ -521,11 +521,22 @@ impl<'a> Front<'a> {
 
     /// Makes `(let ((t value)) (if t t other))`. `other` is lowered already, so `t` cannot hide a name of it.
     fn value_or(&mut self, value: TermId, other: TermId, span: Span) -> TermId {
+        let (var, [test, kept]) = self.hidden_variable(span);
+        let body = self.if_term(test, kept, other, span);
+        self.module.add(Term::Let(vec![Binding { var, ty: None, value }], body), span)
+    }
+
+    /// Returns a variable that no name means, and two terms that read it.
+    fn hidden_variable(&mut self, span: Span) -> (VarId, [TermId; 2]) {
         let var = self.module.local("t");
         self.module.vars[var.0 as usize].hidden = true;
-        let test = self.module.add(Term::Local(var), span);
-        let then = self.module.add(Term::Local(var), span);
-        let body = self.if_term(test, then, other, span);
+        (var, [(); 2].map(|()| self.module.add(Term::Local(var), span)))
+    }
+
+    /// Makes `(let ((t value)) (if t then t))`, as the expander does.
+    fn value_and(&mut self, value: TermId, then: TermId, span: Span) -> TermId {
+        let (var, [test, kept]) = self.hidden_variable(span);
+        let body = self.if_term(test, then, kept, span);
         self.module.add(Term::Let(vec![Binding { var, ty: None, value }], body), span)
     }
 
@@ -565,9 +576,8 @@ impl<'a> Front<'a> {
             ("and", [tests @ .., last]) => {
                 let mut result = self.term(last)?;
                 for test in tests.iter().rev() {
-                    let test = self.term(test)?;
-                    let other = self.module.add(Term::WasFalse(test), span);
-                    result = self.if_term(test, result, other, span);
+                    let value = self.term(test)?;
+                    result = self.value_and(value, result, span);
                 }
                 return Ok(Some(result));
             }

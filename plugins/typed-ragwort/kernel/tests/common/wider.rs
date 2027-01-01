@@ -410,6 +410,25 @@ pub fn run_parts() -> HashSet<Rule> {
     terms.kernel.used_rules().clone()
 }
 
+/// Checks types with more than one `nullable`, and returns the rules.
+pub fn run_nested() -> HashSet<Rule> {
+    let mut terms = Terms::new();
+    let (int, any, string) = (terms.base(Base::Int), terms.base(Base::Any), terms.base(Base::String));
+    let once = terms.add(Term::Nullable(int));
+    let twice = terms.add(Term::Nullable(once));
+    let thrice = terms.add(Term::Nullable(twice));
+    let other = terms.add(Term::Nullable(string));
+    for (from, to, right) in
+        [(twice, once, true), (thrice, once, true), (once, twice, true), (twice, thrice, true), (thrice, twice, true), (twice, any, true), (twice, int, false), (once, int, false), (twice, other, false)]
+    {
+        let context = terms.assume(from);
+        let value = terms.var(0);
+        let wider = terms.add(Term::Up(to, value));
+        assert_eq!(terms.infer(context, wider).is_ok(), right, "{from:?} as {to:?}");
+    }
+    terms.kernel.used_rules().clone()
+}
+
 /// Checks an `if` whose test is no `Bool`, and returns the rules.
 pub fn run_truthy() -> HashSet<Rule> {
     let mut terms = Terms::new();

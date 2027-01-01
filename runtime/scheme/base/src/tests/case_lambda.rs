@@ -246,6 +246,80 @@ fn procedures_of_a_large_module_call_each_other() {
     assert_eq!(lite::on_both(&text), "(1201 3 603)");
 }
 
+/// Compiled code makes the list of a rest parameter and fills in optional ones itself. Each procedure gives a list of its parameters.
+#[test]
+fn every_shape_of_parameters_takes_every_number_of_arguments() {
+    let mut procedures = String::new();
+    let mut expected = Vec::new();
+    for required in 0..=7 {
+        for optional in 0..=7 - required {
+            for rest in [false, true] {
+                let names: Vec<String> = (0..required).map(|index| format!("r{index}")).collect();
+                let options: Vec<String> = (0..optional).map(|index| format!("o{index}")).collect();
+                let mut params = names.join(" ");
+                for option in &options {
+                    params.push_str(&format!(" ({option} '{option})"));
+                }
+                let mut given = names.clone();
+                given.extend(options.iter().cloned());
+                if rest {
+                    params.push_str(if required + optional == 0 { "" } else { " . rest" });
+                    given.push("rest".to_string());
+                }
+                let params = if rest && required + optional == 0 { "rest".to_string() } else { format!("({params})") };
+                let body = format!("(list {})", given.join(" "));
+                // As a procedure of its own, and as the second clause of one whose first clause takes eight arguments.
+                procedures.push_str(&format!("(add! (lambda {params} {body}))"));
+                if optional == 0 {
+                    procedures.push_str(&format!("(add! (case-lambda ((a b c d e f g h) 'eight) ({params} {body})))"));
+                }
+                for copy in 0..if optional == 0 { 2 } else { 1 } {
+                    let mut results = Vec::new();
+                    for count in 0..=8usize {
+                        let fits = count >= required && (rest || count <= required + optional);
+                        let mut items: Vec<String> = (0..count.min(required + optional)).map(|index| (index + 1).to_string()).collect();
+                        items.extend(options.iter().skip(count.saturating_sub(required)).cloned());
+                        if rest {
+                            let listed: Vec<String> = (required + optional..count).map(|index| (index + 1).to_string()).collect();
+                            items.push(format!("({})", listed.join(" ")));
+                        }
+                        results.push(match (copy, count, fits) {
+                            (1, 8, _) => "eight".to_string(),
+                            (_, _, true) => format!("({})", items.join(" ")),
+                            _ => "arity".to_string(),
+                        });
+                    }
+                    expected.push(format!("({})", results.join(" ")));
+                }
+            }
+        }
+    }
+    let mut calls = String::new();
+    let mut arguments = String::new();
+    for count in 0..=8 {
+        calls.push_str(&format!("(tried (lambda () (let ((result (f{arguments}))) result)))"));
+        arguments.push_str(&format!(" {}", count + 1));
+    }
+    let text = format!(
+        "(define procedures '()) (define (add! f) (set! procedures (cons f procedures)))
+         (define (tried thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         {procedures}
+         (map (lambda (f) (list {calls})) (reverse procedures))"
+    );
+    assert_eq!(lite::on_both(&text), format!("({})", expected.join(" ")));
+}
+
+/// A collection in the middle of a call finds the arguments that are not in the list yet, and the part of the list that is made.
+#[test]
+fn arguments_live_through_collections_while_their_list_is_made() {
+    let text = "(define f #f) (set! f (lambda (first . rest) (cons first rest)))
+        (define (fresh n) (list n (number->string n)))
+        (define (go n wrong) (if (= n 0) wrong (let ((all (f (fresh n) (fresh 1) (fresh 2) (fresh 3) (fresh 4) (fresh 5))))
+          (go (- n 1) (if (equal? all (list (fresh n) '(1 \"1\") '(2 \"2\") '(3 \"3\") '(4 \"4\") '(5 \"5\"))) wrong (+ wrong 1))))))
+        (go 30000 0)";
+    assert_eq!(lite::written(&mut arena_of(6 << 20), "main", text, &CompilerOptions::DEFAULT), "0");
+}
+
 /// These procedures have a clause for two arguments, so that a call through a variable makes no list.
 #[test]
 fn arithmetic_through_a_variable_gives_what_a_direct_call_gives() {

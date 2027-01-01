@@ -117,6 +117,7 @@ theorem Ok.inTypes {M : Module} {j : Judg} (h : Ok M j) : Ok M j.inTypes := by
   case subSuch => apply Ok.subSuch <;> assumption
   case subSome => apply Ok.subSome <;> assumption
   case subNullable => apply Ok.subNullable <;> assumption
+  case subNested => apply Ok.subNested <;> assumption
   case subLevel => apply Ok.subLevel <;> assumption
   case subFunction => apply Ok.subFunction <;> assumption
   case subRet => apply Ok.subRet <;> assumption

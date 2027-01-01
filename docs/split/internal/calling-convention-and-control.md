@@ -256,17 +256,25 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
    If it is a `WasmCaseClosure`, a shared helper looks at its first 8 clauses, in order. A clause with `arity == count` gives the table index `table_base + rel_func_idx`. The helper leaves the call to the slow path at the first clause that has optional or rest parameters and may take `count` arguments, since the first clause that fits must win.
 
    In non-tail position, the caller first reads the item with this table index in the list at `Window.natives`. If that item is not `0`, the caller needs no continuation record: it spills its live values, invokes the native variant with `call_indirect`, and goes on with the result. If the variant raises, the caller writes its record then and raises into it, so guards and tracebacks see the same frame as for any other call.
-2. **Slow path (`gcc_call_target(procedure, count) -> i32`):**
+2. **Optional and rest parameters** (when `count <= params_max`): the module's shared call helper reads the arity of the closure, or of the clause that ended the search in step 1, and calls the function itself in two cases:
+
+   | Arity | If | Passed after `this` |
+   | --- | --- | --- |
+   | optional parameters, no rest list | `required <= count <= required + optional <= params_max` | the arguments, then `Value::UNSUPPLIED` for each missing one |
+   | rest list, no optional parameters | `required <= count` and `required < params_max` | the first `required` arguments, then a list of the others |
+
+   While it makes the list, the procedure and the arguments are on the stack, where a collection finds them.
+3. **Slow path (`gcc_call_target(procedure, count) -> i32`), for everything else:**
    - `>= 0`: table index of a fixed-arity non-listed closure (or matching `WasmCaseClosure` clause).
    - `-1`: continuation called with 1 argument -> call `gcc_throw`.
    - `-3`: needs `Apply` (optional params, listed closure, or continuation called with != 1 arg) -> cons arguments into a list, call `gcc_apply(procedure, list)`, and return into the resulting apply record.
    - `-2`: call refused (not a procedure / wrong arity) -> call `gcc_raise_fault(-1)`.
-3. **Calls with `count > params_max`:** Skip `gcc_call_target` and go straight to `gcc_apply`.
-4. **Inside `Apply`:** Calls `gcc_apply_target(procedure, list) -> i64` in a loop:
+4. **Calls with `count > params_max`:** Skip `gcc_call_target` and go straight to `gcc_apply`.
+5. **Inside `Apply`:** Calls `gcc_apply_target(procedure, list) -> i64` in a loop:
    - `>= 0`: `func_idx | (positional << 32) | (listed << 40)` (`Apply` unpacks positional args, pads missing optionals with `Value::UNSUPPLIED`, passes the remaining list if `listed`, and tail-calls `func_idx`).
    - `-1`: throws to continuation (single element directly, or 0/2+ elements as `VALUES`).
    - `-2`: raises refused fault via `gcc_raise_fault(-1)`.
-5. **`WasmCaseClosure`:** Stores `(table_base, clauses: Member<WasmClauses>)` plus upvalues. `WasmClauses` is a constant holding `(rel_func_idx, arity)` entries in declaration order; the inline check, `gcc_call_target` and `gcc_apply_target` pick the first matching clause and add `table_base`. (`table_base` also identifies which compiled form owns the closure for form GC.)
+6. **`WasmCaseClosure`:** Stores `(table_base, clauses: Member<WasmClauses>)` plus upvalues. `WasmClauses` is a constant holding `(rel_func_idx, arity)` entries in declaration order; the inline check, `gcc_call_target` and `gcc_apply_target` pick the first matching clause and add `table_base`. (`table_base` also identifies which compiled form owns the closure for form GC.)
 
 ---
 

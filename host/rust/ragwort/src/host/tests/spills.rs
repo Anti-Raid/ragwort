@@ -28,6 +28,23 @@ const VERDICT: &str = "(if (rg/intr eq? (rg/intr weak/upgrade w) keep)
                            (if (rg/intr eq? (rg/intr weak/upgrade g) #nil) 1 3)
                            2)";
 
+/// Nothing but the call holds the procedure while the list of its rest parameter is made. Each one is made between two vectors that are garbage, so that it shares no
+/// line of memory with something that is alive. Only a stress build made with `RAGWORT_STRESS_INLINE` can fail here. The loop allocates little else than the lists, so
+/// that many collections start while one is made.
+#[test]
+fn a_procedure_lives_while_its_rest_list_is_made() {
+    let source = "(require scheme)
+        (define made (make-vector 3000 #f))
+        (define make #f)
+        (set! make (lambda (n) (let ((held (list n))) (lambda (first . rest) (if (= (length rest) 5) (- (car held) first) 1)))))
+        (define (fill i) (if (< i 3000) (begin (make-vector 64 0) (vector-set! made i (make i)) (make-vector 64 0) (fill (+ i 1))) #f))
+        (define (take i) (let ((f (vector-ref made i))) (vector-set! made i #f) f))
+        (define (go i wrong) (if (= i 3000) wrong (go (+ i 1) (if (eq? ((take i) i 1 2 3 4 5) 0) wrong (+ wrong 1)))))
+        (define (rounds n wrong) (if (= n 0) wrong (begin (fill 0) (rounds (- n 1) (+ wrong (go 0 0))))))
+        (rounds 3 0)";
+    assert_eq!(Loader::scheme(HEAP).number(source), 0);
+}
+
 #[test]
 fn a_call_that_allocates_past_the_arena_collects() {
     // About 64 MiB of pairs in an arena of 8 MiB: the call collects many times, and the value live across it stays.

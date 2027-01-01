@@ -4,7 +4,7 @@ use super::Comparison;
 use crate::builtins::Builtins;
 use crate::elaborate::code::{Code, CodeId, Expr, ListTest};
 use crate::elaborate::{Elaborated, Elaborator};
-use crate::front::Front;
+use crate::old_front::Front;
 use crate::ty::Types;
 
 /// Every form that the elaborator knows, with two parts of the same type wherever that is possible. The kernel cannot tell those apart.

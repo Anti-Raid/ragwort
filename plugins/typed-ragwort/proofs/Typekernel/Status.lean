@@ -10,6 +10,7 @@ import Typekernel.Terms
 import Typekernel.Machine
 import Typekernel.Examples
 import Typekernel.Functions
+import Typekernel.LeaveOut
 import Typekernel.Limits
 import Typekernel.LocalState
 import Typekernel.NumberExamples
@@ -66,6 +67,7 @@ def proven : List Name :=
    ``Core.LocalState.same_outcome, ``Core.LocalState.pure_accepted, ``Core.LocalState.imperative_accepted,
    ``Core.Ok.inTypes, ``Core.dependent_ok, ``Core.three_sized, ``Core.first_accepted, ``Core.first_never_wrong,
    ``poly_value, ``same_literal, ``Core.sameSum_counts, ``Core.Sized.lengths_ok, ``Core.Sized.append_accepted, ``Core.Sized.append_never_wrong,
+   ``LeaveOut.same_outcome, ``LeaveOut.toRecord_out, ``LeaveOut.hidden_field_seen, ``LeaveOut.changed_field_seen,
    ``Core.Checker.infer, ``Core.Checker.check, ``Core.Script.never_wrong]
 
 /-- Promises without a proof. Nothing may rely on them. -/

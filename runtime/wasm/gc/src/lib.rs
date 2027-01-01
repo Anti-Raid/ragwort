@@ -733,8 +733,17 @@ pub fn unused_memory() -> u32 {
 /// Returns the byte address of a `u64` that is 1 while a major collection marks, else 0 (`0` if uninitialized).
 /// Compiled code skips `gcc_write_barrier` when it is 0 and the card is already dirty. Stable until `gch_init` or `gch_reset`.
 pub fn marking_addr() -> u32 {
+    #[cfg(feature = "stress")]
+    if option_env!("RAGWORT_STRESS_INLINE").is_some() {
+        return &raw const ALWAYS_MARKING as usize as u32;
+    }
     with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
 }
+
+/// What [`marking_addr`] points at in a stress build made with `RAGWORT_STRESS_INLINE`. Compiled code then allocates only through the runtime, where each
+/// allocation can start a collection. The host reads the word too, so tests of what it does between two collections fail in such a build.
+#[cfg(feature = "stress")]
+static ALWAYS_MARKING: u64 = 1;
 
 /// Returns the byte address of the bump-allocation window (`cursor`, `end`, `young`, three `u32`s on wasm32; `0` if
 /// uninitialized). Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate fixed-size

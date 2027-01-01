@@ -32,7 +32,7 @@ pub(crate) enum Question {
 /// - `widen.rs`: when a value fits a wider type, and what untyped code may see.
 /// - `declare.rs`: the rules for declarations of data types.
 /// - `evaluate.rs`: evaluation of total terms in types.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Kernel {
     pub store: Store,
     pub(crate) module: Module,

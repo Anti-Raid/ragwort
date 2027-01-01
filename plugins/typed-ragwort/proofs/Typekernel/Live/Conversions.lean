@@ -153,6 +153,15 @@ theorem fitting {M : Module} (hM : Ready M) {j : Judg} (h : Ok M j) : Promise j 
     obtain ⟨P, hP', rfl⟩ := hP.nullable_inv
     obtain ⟨Q, hQ', rfl⟩ := hQ.nullable_inv
     exact hv.imp id fun hv => ⟨wider h f ⟨_, hP'⟩ ⟨_, hQ'⟩ hv.1, ih σ f P Q ⟨_, hP'⟩ ⟨_, hQ'⟩ n a v hn hv.1 hv.2⟩
+  | subNested =>
+    intro σ f P Q hP hQ n a v hn _ hv
+    obtain ⟨_, hP⟩ := hP
+    obtain ⟨_, hQ⟩ := hQ
+    obtain ⟨_, inner, rfl⟩ := hP.nullable_inv
+    obtain ⟨_, innermost, rfl⟩ := inner.nullable_inv
+    obtain ⟨_, other, rfl⟩ := hQ.nullable_inv
+    cases Means.unique ⟨_, innermost⟩ ⟨_, other⟩
+    exact hv.elim .inl fun hv => hv.2
   | @subLevel _ l m hlm =>
     intro σ f P Q hP hQ n a v _ _ hv
     obtain ⟨_, hP⟩ := hP

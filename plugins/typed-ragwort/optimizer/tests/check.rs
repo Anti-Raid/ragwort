@@ -125,7 +125,7 @@ const LIBRARY: &str = "(require scheme scheme/typed)
 (define: (pass [n Any]) -> Any n)
 (define: start 0)
 (define: [limit Int] 10)
-(define: (listed [xs (List Int)]) -> Int (length xs))
+(define: (sized [xs (Vector Int)]) -> Int (vector-length xs))
 (define (plain x) x)
 (define-syntax-rule (scaled p) (scale p 2))";
 
@@ -134,8 +134,8 @@ fn types_go_between_modules() {
     let mut session = session();
     let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
     assert!(matches!(report.verdict, Verdict::Unconfirmed(_)), "{report}");
-    let without_lists = LIBRARY.replace("(define: (listed [xs (List Int)]) -> Int (length xs))", "");
-    let report = session.add("lib2", "lib2.rg", &without_lists).expect("a report");
+    let without_vectors = LIBRARY.replace("(define: (sized [xs (Vector Int)]) -> Int (vector-length xs))", "");
+    let report = session.add("lib2", "lib2.rg", &without_vectors).expect("a report");
     assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
     let head = "(require scheme scheme/typed lib2)";
     for source in [
@@ -167,7 +167,7 @@ fn types_go_between_modules() {
     // No `Any` is a `Point`, which has a typed field that can change. The kernel's part of the checker does not know such tests yet.
     reports(&mut session, &format!("{head} (define: (f [v Any]) -> Int (if (Point? v) v.x 0))"), &["main.rg: ok, but the kernel could not confirm it"]);
     // The module `lib` is only checked by the checker, whose types come from what is written.
-    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int (inc (listed '(1 2))))", &["main.rg: ok, but the kernel could not confirm it"]);
+    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int (inc (sized (vector 1 2))))", &["main.rg: ok, but the kernel could not confirm it"]);
     reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int start)", &["the type of `start` is not known here: write it in the module `lib`"]);
 }
 

@@ -9,7 +9,7 @@ use crate::term::{Problem, Span, TypeExpr};
 use crate::ty::{Kinds, Limit, Prim, Scheme, TyKind, TyVarId, TypeId, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BuiltinId(u32);
+pub struct BuiltinId(pub(crate) u32);
 
 /// A procedure whose result type depends on its arguments in a way that no signature says. Its signature is its type where it is used
 /// as a value.
