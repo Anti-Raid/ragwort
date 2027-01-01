@@ -600,6 +600,11 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         }
     }
 
+    /// Returns whether no code assigns the variable in `slot` after its definition. That is known once [`ModuleBuilder::settle`] has been called.
+    pub fn is_fixed(&self, slot: u32) -> bool {
+        self.builder.settled && !self.builder.assigned.contains(&slot)
+    }
+
     /// Returns the template of the module's procedure in variable `slot` for a call with `args` arguments.
     ///
     /// Returns `None` if the variable is assigned, if its form is not compiled yet, or if its template loses traceback entries. See
@@ -899,8 +904,10 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     }
 
     /// Adds to `out` the forms other than `form` that define the module variables that `core` reads, each once. A driver compiles
-    /// those first, so that `core`'s calls of their procedures can be inlined. Charges [`GRAPH_WORK`] for each node of `core`.
-    pub fn forms_read(&self, mc: &Mutation<'gc>, form: u32, core: &Core<'gc>, out: &mut Vec<u32>) -> Result<(), CompileError> {
+    /// those first, so that `core`'s calls of their procedures can be inlined. Returns whether `core` also reads a variable that `form` defines, as a
+    /// procedure that calls itself does. Charges [`GRAPH_WORK`] for each node of `core`.
+    pub fn forms_read(&self, mc: &Mutation<'gc>, form: u32, core: &Core<'gc>, out: &mut Vec<u32>) -> Result<bool, CompileError> {
+        let mut reads_own = false;
         let mut seen: HashSet<u32> = out.iter().copied().collect();
         let mut todo = vec![core];
         while let Some(core) = todo.pop() {
@@ -909,15 +916,16 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
                 _ => None,
             };
-            if let Some(&defining) = slot.and_then(|slot| self.defined_by.get(slot as usize))
-                && defining != form
-                && seen.insert(defining)
-            {
-                out.push(defining);
+            if let Some(&defining) = slot.and_then(|slot| self.defined_by.get(slot as usize)) {
+                if defining == form {
+                    reads_own = true;
+                } else if seen.insert(defining) {
+                    out.push(defining);
+                }
             }
             core.parts(&mut todo);
         }
-        Ok(())
+        Ok(reads_own)
     }
 
     /// Returns whether `core` reads a variable defined as a frozen constant table, for a driver that defers only those forms until

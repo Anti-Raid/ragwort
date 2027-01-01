@@ -27,6 +27,7 @@ use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::floats::{FloatRun, Input, Integers, Lazy, Operand, Step};
 use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
+use super::known::Callee;
 use super::locals::{Locals, NONE};
 use super::views::{Use, Views};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
@@ -1198,7 +1199,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
         if let Some((callee, positional)) = self.plan.known.direct(self.index, f, args.len()) {
             self.push_arguments(code, f, args, positional);
-            code.return_call(self.plan.regions[callee as usize][&0]);
+            code.return_call(match callee {
+                Callee::Own(function) => self.plan.regions[function as usize][&0],
+                Callee::Earlier(callee) => self.plan.own_base + callee.entry,
+            });
             return;
         }
         let mut locals = Vec::with_capacity(args.len());
@@ -1228,7 +1232,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some((callee, positional)) = self.plan.known.native_call(self.index, inst) else {
             return Err(CompileError::InvalidIrFound("a call that splits no block"));
         };
-        let Some(native) = self.plan.natives[callee as usize] else { return Err(CompileError::InvalidIrFound("a native call of a function with no native variant")) };
+        let native = match callee {
+            Callee::Own(function) => self.plan.natives[function as usize],
+            Callee::Earlier(callee) => callee.native.map(|native| self.plan.own_base + native),
+        };
+        let Some(native) = native else { return Err(CompileError::InvalidIrFound("a native call of a function with no native variant")) };
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Err(CompileError::InvalidIrFound("a native call that is no call")) };
         let result = self.wide;
         // The callee may collect, and the values that this function still needs are only in its locals.

@@ -397,6 +397,9 @@ fn copies_share_the_continuations_that_the_body_holds() {
          "((#t #t first continuation-used) (#t #f first continuation-used) (#f #t first continuation-used) (#f #f first continuation-used))"),
         ("(all (lambda () (handle (perform Name 0) ((Name _ k) (let* ((f (perform Flip 0)) (r (k f))) (list r (kind-of (effect/copy k))))))))",
          "((#t continuation-used) (#f continuation-used))"),
+        // The first use is in an inner body that was copied along and has ended since.
+        ("(all (lambda () (handle (perform Name 0) ((Name _ k) (let ((r (handle (k (perform Flip 0)) ((Put _ j) 'put)))) (list r (kind-of (k 'again))))))))",
+         "((#t continuation-used) (#f continuation-used))"),
         // Used before the copy, so by both.
         ("(all (lambda () (handle (perform Name 0) ((Name _ k) (let* ((r (k 1)) (f (perform Flip 0))) (list f (kind-of (k 2))))))))",
          "((#t continuation-used) (#f continuation-used))"),
@@ -431,6 +434,22 @@ fn a_waiting_copy_keeps_what_its_stack_holds() {
     let expected = "((3 \"3\") (2 \"2\") (1 \"1\") second)";
     assert_eq!(written(&mut lite_arena(12 << 20), "main", &program, &LITE), expected);
     assert_eq!(written(&mut arena_of(12 << 20), "main", &program, &CompilerOptions::DEFAULT), expected);
+}
+
+/// A `k` that was made after the copy belongs to one branch, so nothing is copied when it is called.
+#[test]
+fn effects_of_a_copied_body_copy_nothing_more() {
+    let mut repl = arena();
+    let mut fuel = Vec::new();
+    for effects in [1, 101] {
+        fuel.push(repl.fuel_to_load(&format!(
+            "{EFFECTS} {FLIP} (define (go n) (if (= n 0) 0 (begin (perform Ask 0) (go (- n 1)))))
+             (define (deep n) (if (= n 0) (go {effects}) (+ 1 (deep (- n 1)))))
+             (all (lambda () (perform Flip 0) (handle (deep 10000) ((Ask _ k) (k 1)))))"
+        )));
+    }
+    // 200 copies of 10,000 frames would cost more than 5,000 units.
+    assert!(fuel[1] - fuel[0] < 2000, "{fuel:?}");
 }
 
 #[test]

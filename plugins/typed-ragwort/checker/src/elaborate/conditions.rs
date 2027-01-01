@@ -8,9 +8,9 @@ use ragwort_typekernel::{Base, Refusal, TermId as Type};
 
 use crate::builtins::Operation;
 use crate::term::{Literal, Span, Term, TermId, VarId};
-use crate::ty::TyKind;
+use crate::ty::{Prim, TyKind};
 
-use super::code::{CodeId, Expr};
+use super::code::{CodeId, Expr, ListTest};
 use super::terms::Want;
 use super::types::{Shape, Structs};
 use super::{Elaborator, Global, Step};
@@ -24,6 +24,8 @@ pub(super) struct Fact {
     ty: Type,
     /// The variable for the proof.
     proof: VarId,
+    /// The test, if it was one of a list.
+    list_test: Option<ListTest>,
 }
 
 /// Where a program goes on after a test.
@@ -136,7 +138,7 @@ impl Elaborator<'_> {
         self.note_test(var, value);
         let tested = self.local(var, span)?;
         let proof = self.code.new_var(None, false);
-        let (yes, no) = self.facts_of(tested, proof);
+        let (yes, no) = self.facts_of(tested, proof)?;
         let known = self.facts.len();
         self.facts.extend(yes);
         let then = self.visit(then, want)?;
@@ -273,7 +275,7 @@ impl Elaborator<'_> {
             Parts::Simple => {
                 let code = self.visit(test, Want::Infer)?;
                 let proof = self.code.new_var(None, false);
-                let (yes, no) = self.facts_of(code, proof);
+                let (yes, no) = self.facts_of(code, proof)?;
                 let known = self.facts.len();
                 self.facts.extend(yes);
                 let then = self.branch(then, want, span)?;
@@ -292,21 +294,33 @@ impl Elaborator<'_> {
     }
 
     /// Returns what a test says if it is true, and if it is false.
-    fn facts_of(&self, test: CodeId, proof: VarId) -> (Option<Fact>, Option<Fact>) {
-        match self.code.expr(test) {
-            Expr::IsBase { value, narrow, .. } => (self.fact(*value, *narrow, proof), None),
-            Expr::IsStruct { value, narrow, .. } => (self.fact(*value, *narrow, proof), None),
-            Expr::IsNil { value } => match self.shape(self.code.ty(*value)) {
-                Shape::Nullable(inner) => (None, self.fact(*value, inner, proof)),
+    fn facts_of(&mut self, test: CodeId, proof: VarId) -> Step<(Option<Fact>, Option<Fact>)> {
+        Ok(match self.code.expr(test).clone() {
+            Expr::IsBase { value, narrow, .. } | Expr::IsStruct { value, narrow, .. } | Expr::IsPair { value, narrow, .. } => (self.fact(value, narrow, proof), None),
+            Expr::IsNil { value } => match self.shape(self.code.ty(value)) {
+                Shape::Nullable(inner) => (None, self.fact(value, inner, proof)),
                 _ => (None, None),
             },
+            Expr::TestList { value, test } => {
+                let list = self.code.ty(value);
+                let Shape::List(item) = self.shape(list) else { return Ok((None, None)) };
+                let (null, pair) = (self.base(Structs::base_of(Prim::Null))?, Structs::pair(&mut self.kernel.store, item, list)?);
+                let (mut empty, mut other) = (self.fact(value, null, proof), self.fact(value, pair, proof));
+                for fact in [&mut empty, &mut other].into_iter().flatten() {
+                    fact.list_test = Some(test);
+                }
+                match test {
+                    ListTest::Null => (empty, other),
+                    ListTest::Pair => (other, empty),
+                }
+            }
             // A variable that holds the result of a test tells the same.
-            Expr::Local(var) => match self.tests.get(var) {
-                Some(test) => self.facts_of(*test, proof),
+            Expr::Local(var) => match self.tests.get(&var) {
+                Some(test) => self.facts_of(*test, proof)?,
                 None => (None, None),
             },
             _ => (None, None),
-        }
+        })
     }
 
     /// Returns the fact that the variable in `value` has the type `ty`, if that is narrower than what is known.
@@ -315,7 +329,7 @@ impl Elaborator<'_> {
             return None;
         }
         let mut inner = value;
-        while let Expr::Widen(code) | Expr::Narrow { value: code, .. } = self.code.expr(inner) {
+        while let Expr::Widen(code) | Expr::Narrow { value: code, .. } | Expr::NarrowList { value: code, .. } = self.code.expr(inner) {
             inner = *code;
         }
         let Expr::Local(var) = self.code.expr(inner) else { return None };
@@ -326,7 +340,7 @@ impl Elaborator<'_> {
         if known == ty || !self.structs.fits(&self.kernel.store, ty, known) {
             return None;
         }
-        Some(Fact { var: *var, value, ty, proof })
+        Some(Fact { var: *var, value, ty, proof, list_test: None })
     }
 
     fn fact_about(&self, var: VarId) -> Option<Fact> {
@@ -336,7 +350,11 @@ impl Elaborator<'_> {
     /// Returns the code for a variable, as one of the narrowest type that is known where it stands.
     pub(super) fn narrowed(&mut self, var: VarId, span: Span) -> Option<CodeId> {
         let fact = self.fact_about(var)?;
-        Some(self.code.add(Expr::Narrow { value: fact.value, proof: fact.proof }, fact.ty, span))
+        let expr = match fact.list_test {
+            Some(test) => Expr::NarrowList { value: fact.value, proof: fact.proof, test },
+            None => Expr::Narrow { value: fact.value, proof: fact.proof },
+        };
+        Some(self.code.add(expr, fact.ty, span))
     }
 
     /// Returns whether running the code always gives the same value without an effect, as far as the kernel sees it. Only such code can be the subject of a proof.
@@ -344,21 +362,27 @@ impl Elaborator<'_> {
         match self.code.expr(code) {
             Expr::Literal(_) => true,
             Expr::Local(var) => self.code.is_fixed(*var),
-            Expr::IsBase { value, .. } | Expr::IsNil { value } | Expr::IsStruct { value, .. } => self.is_total(*value),
+            Expr::IsBase { value, .. } | Expr::IsNil { value } | Expr::IsStruct { value, .. } | Expr::IsPair { value, .. } | Expr::TestList { value, .. } | Expr::NarrowList { value, .. } => {
+                self.is_total(*value)
+            }
             Expr::Widen(value) => match self.shape(self.code.ty(code)) {
                 Shape::Base(_) => self.is_total(*value),
                 Shape::Nullable(inner) => matches!(self.shape(inner), Shape::Base(_)) && self.is_total(*value),
                 _ => false,
             },
-            // An `Any` does not say what the fields of a struct hold, so using it as one is a program for the kernel.
-            Expr::Narrow { value, .. } => !matches!(self.shape(self.code.ty(code)), Shape::Struct(_)) && self.is_total(*value),
+            // An `Any` does not say what the fields of a struct or a pair hold, so using it as one is a program for the kernel.
+            Expr::Narrow { value, .. } => {
+                let has_fields = matches!(self.shape(self.code.ty(code)), Shape::Struct(_) | Shape::List(_) | Shape::Pair(..));
+                let was_any = self.shape(self.code.ty(*value)) == Shape::Base(Base::Any);
+                !(has_fields && was_any) && self.is_total(*value)
+            }
             _ => false,
         }
     }
 
     /// Notes that a variable holds the result of a test, whose facts then hold where the variable is true.
     pub(super) fn note_test(&mut self, var: VarId, value: CodeId) {
-        let is_test = matches!(self.code.expr(value), Expr::IsBase { .. } | Expr::IsNil { .. } | Expr::IsStruct { .. });
+        let is_test = matches!(self.code.expr(value), Expr::IsBase { .. } | Expr::IsNil { .. } | Expr::IsStruct { .. } | Expr::IsPair { .. } | Expr::TestList { .. });
         if is_test && self.code.is_fixed(var) && self.is_total(value) {
             self.tests.insert(var, value);
         }

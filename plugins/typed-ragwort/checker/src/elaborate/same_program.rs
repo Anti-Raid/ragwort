@@ -10,17 +10,19 @@
 //! - A test made of `and`, `or`, `not` and `if` may be several `if`s. A branch may be in a procedure without arguments that several places call.
 //! - Arithmetic has two arguments at a time. `>`, `<=` and `>=` are made of `<` and `=`.
 //! - A named `let` is a procedure that calls itself.
+//! - A library procedure that is used as a value is a procedure that calls it with its arguments in the same order.
 
 use std::collections::{HashMap, HashSet};
 
 use ragwort_typekernel::{Base, Lit, NumOp, NumRow, Term as KernelTerm};
 
-use crate::builtins::Builtins;
+use crate::builtins::{BuiltinId, Builtins};
 use crate::term::{Binding, FieldDecl, GlobalId, Item, Lambda, Literal, Module, Span, Term, TermId, TypeDecl, VarId};
 use crate::ty::Prim;
 
 use super::Elaborated;
-use super::code::{CodeId, Expr};
+use super::code::{CodeId, Expr, ListTest};
+use super::types::{Shape, Structs};
 
 /// Where the two programs differ.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +35,13 @@ type Same = Result<(), Difference>;
 enum Use {
     Needed,
     Dropped,
+}
+
+/// An argument in the source, or the parameter that stands for it where a library procedure is used as a value.
+#[derive(Clone, Copy, Debug)]
+enum Arg {
+    Term(TermId),
+    Var(VarId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,7 +127,7 @@ impl<'a> Comparison<'a> {
 
     /// Returns the code without its casts.
     fn bare(&self, mut code: CodeId) -> CodeId {
-        while let Expr::Widen(inner) | Expr::Narrow { value: inner, .. } = self.done.code.expr(code) {
+        while let Expr::Widen(inner) | Expr::Convert(inner) | Expr::Narrow { value: inner, .. } | Expr::NarrowList { value: inner, .. } = self.done.code.expr(code) {
             code = *inner;
         }
         code
@@ -251,6 +260,21 @@ impl<'a> Comparison<'a> {
         self.run(term, Use::Needed, code)
     }
 
+    fn arg(&mut self, arg: Arg, code: CodeId, place: TermId) -> Same {
+        match arg {
+            Arg::Term(term) => self.value(term, code),
+            Arg::Var(var) => self.require(self.is_var(code, var), place),
+        }
+    }
+
+    fn args(&mut self, args: &[Arg], codes: &[CodeId], place: TermId) -> Same {
+        self.require(args.len() == codes.len(), place)?;
+        for (arg, code) in args.iter().zip(codes) {
+            self.arg(*arg, *code, place)?;
+        }
+        Ok(())
+    }
+
     fn values(&mut self, terms: &[TermId], codes: &[CodeId], place: TermId) -> Same {
         self.require(terms.len() == codes.len(), place)?;
         for (term, code) in terms.iter().zip(codes) {
@@ -358,6 +382,17 @@ impl<'a> Comparison<'a> {
                 self.value(*value, *new)
             }
             (Term::Lambda(lambda), Expr::Lambda { params, body }) => self.lambda(lambda, params, *body, term),
+            (Term::Builtin(id), Expr::Lambda { params, body }) => {
+                let distinct: HashSet<VarId> = params.iter().copied().collect();
+                self.require(distinct.len() == params.len() && params.iter().all(|param| self.is_made(*param)), term)?;
+                let args: Vec<Arg> = params.iter().map(|param| Arg::Var(*param)).collect();
+                self.call_builtin(term, *id, &args, self.bare(*body))
+            }
+            (Term::Quoted(items, None), Expr::Items { items: found, tail: None }) => self.values(items, found, term),
+            (Term::Quoted(items, Some(tail)), _) => {
+                let [first] = items.as_slice() else { return Err(self.differ(term)) };
+                self.cons(term, Arg::Term(*first), Arg::Term(*tail), code)
+            }
             (Term::The(_, value), _) => self.value(*value, code),
             (Term::Call(callee, args), _) => self.call(term, *callee, args, used, code),
             _ => Err(self.differ(term)),
@@ -415,8 +450,7 @@ impl<'a> Comparison<'a> {
     /// Returns whether `key` is the name of the field `index` in the struct that `value` is.
     fn is_field(&self, value: CodeId, key: TermId, index: u32) -> bool {
         let store = &self.done.kernel.store;
-        let KernelTerm::App(_, kind, _) = store.get(self.done.code.ty(value)) else { return false };
-        let (KernelTerm::Data(number), Term::Literal(Literal::Symbol(name))) = (store.get(kind), self.module.term(key)) else { return false };
+        let (Shape::Struct(number), Term::Literal(Literal::Symbol(name))) = (Structs::shape(store, self.done.code.ty(value)), self.module.term(key)) else { return false };
         let Some(TypeDecl::Struct { fields, .. }) = self.module.types.get(number as usize) else { return false };
         fields.get(index as usize).is_some_and(|field: &FieldDecl| field.name == *name)
     }
@@ -426,15 +460,10 @@ impl<'a> Comparison<'a> {
     fn call(&mut self, term: TermId, callee: TermId, args: &[TermId], used: Use, code: CodeId) -> Same {
         let (module, done) = (self.module, self.done);
         match (module.term(callee), done.code.expr(code)) {
-            (Term::Builtin(id), Expr::Builtin { id: found, args: codes }) => {
-                self.require(id == found, term)?;
-                self.values(args, codes, term)
+            (Term::Builtin(id), _) => {
+                let args: Vec<Arg> = args.iter().map(|arg| Arg::Term(*arg)).collect();
+                self.call_builtin(term, *id, &args, code)
             }
-            (Term::Builtin(id), Expr::IsBase { id: found, value, .. }) => {
-                self.require(id == found, term)?;
-                self.values(args, &[*value], term)
-            }
-            (Term::Builtin(id), _) => self.builtin(term, &self.builtins.get(*id).name, args, code),
             (Term::Global(global), Expr::Make { kind, fields }) => {
                 self.require(self.made_by(*global) == Some(*kind), term)?;
                 self.values(args, fields, term)
@@ -456,23 +485,78 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    /// Compares a call of a library procedure that has code of its own.
-    fn builtin(&mut self, term: TermId, name: &str, args: &[TermId], code: CodeId) -> Same {
+    /// Compares a call of a library procedure. `term` is the place to report.
+    fn call_builtin(&mut self, term: TermId, id: BuiltinId, args: &[Arg], code: CodeId) -> Same {
+        let (done, builtins) = (self.done, self.builtins);
+        let name = builtins.get(id).name.as_str();
+        match done.code.expr(code) {
+            Expr::Builtin { id: found, args: codes } | Expr::Generic { id: found, args: codes, .. } => {
+                self.require(id == *found, term)?;
+                self.args(args, codes, term)
+            }
+            Expr::IsBase { id: found, value, .. } => {
+                self.require(id == *found, term)?;
+                self.args(args, &[*value], term)
+            }
+            Expr::IsPair { id: found, list, value, .. } => {
+                self.require(id == *found && *list == (name == "list?"), term)?;
+                self.args(args, &[*value], term)
+            }
+            _ => self.builtin(term, name, args, code),
+        }
+    }
+
+    /// Compares `(cons first rest)`, which makes a pair or a list.
+    fn cons(&mut self, term: TermId, first: Arg, rest: Arg, code: CodeId) -> Same {
         let done = self.done;
+        let (found, found_rest) = match done.code.expr(code) {
+            Expr::Pair { first, rest } => (*first, *rest),
+            Expr::Items { items, tail: Some(tail) } if items.len() == 1 => (items[0], *tail),
+            _ => return Err(self.differ(term)),
+        };
+        self.arg(first, found, term)?;
+        self.arg(rest, found_rest, term)
+    }
+
+    /// Returns the letters between `c` and `r` in `car`, `cdr` and their combinations.
+    fn halves(name: &str) -> Option<&str> {
+        let letters = name.strip_prefix('c')?.strip_suffix('r')?;
+        if letters.is_empty() || !letters.bytes().all(|letter| matches!(letter, b'a' | b'd')) {
+            return None;
+        }
+        Some(letters)
+    }
+
+    /// Compares a call of a library procedure that has code of its own.
+    fn builtin(&mut self, term: TermId, name: &str, args: &[Arg], code: CodeId) -> Same {
+        let done = self.done;
+        if let (Some(letters), [arg]) = (Self::halves(name), args) {
+            let mut code = code;
+            // The last letter is the first step.
+            for letter in letters.bytes() {
+                let Expr::Half { value, rest } = done.code.expr(self.bare(code)) else { return Err(self.differ(term)) };
+                self.require(*rest == (letter == b'd'), term)?;
+                code = *value;
+            }
+            return self.arg(*arg, code, term);
+        }
         match (name, args, done.code.expr(code)) {
-            ("nil?", [arg], Expr::IsNil { value }) => self.value(*arg, *value),
+            ("null?", [arg], Expr::TestList { value, test: ListTest::Null }) | ("pair?", [arg], Expr::TestList { value, test: ListTest::Pair }) => self.arg(*arg, *value, term),
+            ("cons", [first, rest], _) => self.cons(term, *first, *rest, code),
+            ("list", _, Expr::Items { items, tail: None }) => self.args(args, items, term),
+            ("nil?", [arg], Expr::IsNil { value }) => self.arg(*arg, *value, term),
             ("not", [arg], Expr::If { test, then, other, .. }) => {
                 self.require(self.is_bool(*then, false) && self.is_bool(*other, true), term)?;
-                self.value(*arg, *test)
+                self.arg(*arg, *test, term)
             }
-            ("table-ref", [table, key], Expr::Field { value, index }) => {
+            ("table-ref", [table, Arg::Term(key)], Expr::Field { value, index }) => {
                 self.require(self.is_field(*value, *key, *index), term)?;
-                self.value(*table, *value)
+                self.arg(*table, *value, term)
             }
-            ("table-set!", [table, key, new], Expr::SetField { value, index, new: found }) => {
+            ("table-set!", [table, Arg::Term(key), new], Expr::SetField { value, index, new: found }) => {
                 self.require(self.is_field(*value, *key, *index), term)?;
-                self.value(*table, *value)?;
-                self.value(*new, *found)
+                self.arg(*table, *value, term)?;
+                self.arg(*new, *found, term)
             }
             ("+", ..) => self.arithmetic(term, NumOp::Add, args, code),
             ("-", ..) => self.arithmetic(term, NumOp::Sub, args, code),
@@ -480,14 +564,14 @@ impl<'a> Comparison<'a> {
             ("/", ..) => self.arithmetic(term, NumOp::Div, args, code),
             ("=", [left, right], Expr::Number { op: NumOp::Equal, left: first, right: second, .. })
             | ("<", [left, right], Expr::Number { op: NumOp::Less, left: first, right: second, .. }) => {
-                self.value(*left, *first)?;
-                self.value(*right, *second)
+                self.arg(*left, *first, term)?;
+                self.arg(*right, *second, term)
             }
             (">" | "<=" | ">=", [left, right], Expr::Let { var: first, value: first_value, body }) => {
                 let Expr::Let { var: second, value: second_value, body } = done.code.expr(self.bare(*body)) else { return Err(self.differ(term)) };
                 self.require(self.is_made(*first) && self.is_made(*second), term)?;
-                self.value(*left, *first_value)?;
-                self.value(*right, *second_value)?;
+                self.arg(*left, *first_value, term)?;
+                self.arg(*right, *second_value, term)?;
                 let body = self.bare(*body);
                 let same = match name {
                     ">" => self.compares(body, NumOp::Less, *second, *first),
@@ -527,7 +611,7 @@ impl<'a> Comparison<'a> {
     }
 
     /// Compares a sum of any number of arguments with steps that take two.
-    fn arithmetic(&mut self, term: TermId, op: NumOp, args: &[TermId], code: CodeId) -> Same {
+    fn arithmetic(&mut self, term: TermId, op: NumOp, args: &[Arg], code: CodeId) -> Same {
         let done = self.done;
         let is_sum = matches!(op, NumOp::Add | NumOp::Mul);
         match args {
@@ -535,7 +619,7 @@ impl<'a> Comparison<'a> {
                 let start = i64::from(op == NumOp::Mul);
                 self.require(is_sum && matches!(done.code.expr(code), Expr::Literal(Lit::Int(found)) if *found == start), term)
             }
-            [only] if is_sum => self.value(*only, code),
+            [only] if is_sum => self.arg(*only, code, term),
             [only] => {
                 let Expr::Number { op: found, row, left, right } = done.code.expr(code) else { return Err(self.differ(term)) };
                 // `(- 0.0 x)` is `0.0` for `0.0`, and `(- x)` is `-0.0`.
@@ -548,17 +632,17 @@ impl<'a> Comparison<'a> {
                     _ => Lit::Int(0),
                 };
                 self.require(*found == op && matches!(done.code.expr(self.bare(*left)), Expr::Literal(found) if *found == start), term)?;
-                self.value(*only, *right)
+                self.arg(*only, *right, term)
             }
             [first, rest @ ..] => {
                 let mut code = code;
                 for arg in rest.iter().rev() {
                     let Expr::Number { op: found, left, right, .. } = done.code.expr(self.bare(code)) else { return Err(self.differ(term)) };
                     self.require(*found == op, term)?;
-                    self.value(*arg, *right)?;
+                    self.arg(*arg, *right, term)?;
                     code = *left;
                 }
-                self.value(*first, code)
+                self.arg(*first, code, term)
             }
         }
     }

@@ -275,6 +275,10 @@ impl Module {
         id
     }
 
+    pub fn terms(&self) -> impl Iterator<Item = &Term> {
+        self.terms.iter().map(|(term, _)| term)
+    }
+
     pub fn term(&self, id: TermId) -> &Term {
         &self.terms[id.0 as usize].0
     }

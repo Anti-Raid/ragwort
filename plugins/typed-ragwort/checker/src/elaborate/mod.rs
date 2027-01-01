@@ -4,8 +4,8 @@
 //! [`same_program`] then checks that the typed program still does what the source says, which the kernel cannot know. So a mistake in the elaborator can make a right
 //! program fail, but a wrong one passes only if two parts are wrong in the same way.
 //!
-//! It covers a part of the language so far: procedures with a fixed number of arguments, local variables, `if`, `set!`, named `let`, numbers, `struct:`, and library
-//! procedures on basic types. Anything else is reported as not supported yet, and [`check`](crate::check) is the checker for the whole language until then.
+//! It covers a part of the language so far: procedures with a fixed number of arguments, local variables, `if`, `set!`, named `let`, numbers, lists, `struct:`, and library
+//! procedures on all of these. Anything else is reported as not supported yet, and [`check`](crate::check) is the checker for the whole language until then.
 
 pub mod code;
 mod conditions;
@@ -20,16 +20,26 @@ use std::collections::{HashMap, HashSet};
 use ragwort_typekernel::{Base, Context, Kernel, Limits, Lit, Place, Refusal, TermId as Type};
 
 use crate::builtins::{BuiltinId, Builtins};
+use crate::check::{Checker, Instances};
 use crate::term::{FieldDecl, GlobalId, Item, Lambda, Module, Problem, Span, Term, TermId, TypeDecl, TypeExpr, Use, VarId};
 use crate::ty::Types;
-use crate::Problems;
+use crate::{Config, Problems};
 
 use code::{Code, CodeId, Expr};
 use conditions::Fact;
 use same_program::{Comparison, Difference};
 use terms::Want;
-use types::{Shape, Structs};
+use types::{HostSignature, Shape, Structs};
 pub use types::{Field, Struct};
+
+/// Returns whether a call of a library procedure of this type relies on a signature with a list or a type variable, for some number of arguments. The tests need a reason for each.
+pub fn elaborated_as_trusted(types: &Types, scheme: &crate::ty::Scheme) -> bool {
+    let mut kernel = Kernel::new(Limits::default());
+    (0..8).any(|count| {
+        let is_basic = HostSignature::of(types, scheme, count).is_some() && scheme.is_mono();
+        !is_basic && types::GenericSignature::of(types, scheme, count).is_some_and(|signature| matches!(signature.kernel_type(&mut kernel.store, types), Ok(Some(_))))
+    })
+}
 
 /// Why a part of a program was not elaborated.
 #[derive(Clone, Debug)]
@@ -125,6 +135,8 @@ pub struct Elaborator<'m> {
     builtins: &'m Builtins,
     /// The types of the library procedures.
     types: &'m Types,
+    /// What the type variables of library procedures stand for in each call, if the module calls one that has some. The checker found them, and the kernel checks each use.
+    instances: Option<Instances>,
     kernel: Kernel,
     structs: Structs,
     code: Code,
@@ -145,8 +157,8 @@ pub struct Elaborator<'m> {
     /// The loops whose result is dropped, so that they return `#<void>`, and those of them that turned out to need their result.
     dropped_loops: HashSet<VarId>,
     used_loops: HashSet<VarId>,
-    /// The kernel's numbers for the library procedures that the module uses, with their numbers of arguments.
-    hosts: HashMap<(BuiltinId, usize), u32>,
+    /// The kernel's numbers for the library procedures on basic types that the module uses, with the types of each use.
+    hosts: HashMap<(BuiltinId, HostSignature), u32>,
 }
 
 impl<'m> Elaborator<'m> {
@@ -167,6 +179,7 @@ impl<'m> Elaborator<'m> {
             module,
             builtins,
             types,
+            instances: Self::instances(module, builtins, types),
             kernel: Kernel::new(Limits::default()),
             structs: Structs::default(),
             code,
@@ -185,8 +198,22 @@ impl<'m> Elaborator<'m> {
         }
     }
 
+    fn instances(module: &'m Module, builtins: &'m Builtins, types: &'m Types) -> Option<Instances> {
+        for term in module.terms() {
+            if let Term::Builtin(id) = term {
+                let builtin = builtins.get(*id);
+                if builtin.operation.is_none() && builtin.test.is_none() && !builtin.scheme.is_mono() {
+                    return Some(Checker::new(module, builtins, types.clone(), Config::default()).instances());
+                }
+            }
+        }
+        None
+    }
+
     /// Elaborates the module, and lets the kernel check the result.
     pub fn elaborate(mut self) -> Result<Elaborated, Problems> {
+        let declared = Structs::declare_lists(&mut self.kernel).map_err(Failure::from);
+        self.note(declared, Span::default());
         self.declare_structs();
         for item in &self.module.items {
             let (result, span) = (self.declare_item(item), Self::span_of(item));

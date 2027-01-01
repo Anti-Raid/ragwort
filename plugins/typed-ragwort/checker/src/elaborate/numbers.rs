@@ -2,11 +2,12 @@
 
 use ragwort_typekernel::{Base, Lit, NumOp, NumRow};
 
-use crate::term::{Span, TermId};
+use crate::builtins::{BuiltinId, Operation};
+use crate::term::Span;
 
 use super::code::{CodeId, Expr};
-use super::terms::Want;
-use super::types::Shape;
+use super::terms::{Arg, Want};
+use super::types::{HostSignature, Shape};
 use super::{Elaborator, Failure, Step};
 
 impl Elaborator<'_> {
@@ -20,10 +21,10 @@ impl Elaborator<'_> {
     }
 
     /// Elaborates arguments that have to be numbers, and returns the operation for all of them.
-    fn number_args(&mut self, name: &str, args: &[TermId]) -> Step<(Vec<CodeId>, NumRow)> {
+    fn number_args(&mut self, name: &str, args: &[Arg]) -> Step<(Vec<CodeId>, NumRow)> {
         let (mut codes, mut row) = (Vec::with_capacity(args.len()), None);
         for arg in args {
-            let code = self.visit(*arg, Want::Infer)?;
+            let code = self.visit_arg(*arg, Want::Infer)?;
             let ty = self.code.ty(code);
             let own = match self.shape(ty) {
                 Shape::Base(Base::BigInt) => NumRow::Exact,
@@ -34,8 +35,8 @@ impl Elaborator<'_> {
                     codes.push(code);
                     continue;
                 }
-                Shape::Base(Base::Any) => return Err(Failure::missing(self.module.span(*arg), "arithmetic on `Any`")),
-                _ => return Err(Failure::problem(self.module.span(*arg), format!("`{name}` takes numbers, got `{}`", self.show(ty)))),
+                Shape::Base(Base::Any) => return Err(Failure::missing(self.arg_span(*arg), "arithmetic on `Any`")),
+                _ => return Err(Failure::problem(self.arg_span(*arg), format!("`{name}` takes numbers, got `{}`", self.show(ty)))),
             };
             row = Some(match row {
                 Some(row) => Self::row_of(row, own),
@@ -47,8 +48,25 @@ impl Elaborator<'_> {
         Ok((codes, row.unwrap_or(NumRow::Exact)))
     }
 
+    /// Elaborates another procedure on numbers, such as `quotient` or `even?`. Returns nothing if `operation` is none.
+    pub(super) fn on_numbers(&mut self, id: BuiltinId, operation: Operation, args: &[Arg], span: Span) -> Step<Option<CodeId>> {
+        if HostSignature::of_numbers(operation, Base::Number, args.len()).is_none() {
+            return Ok(None);
+        }
+        let name = &self.builtins.get(id).name;
+        let (codes, row) = self.number_args(name, args)?;
+        let Some(signature) = HostSignature::of_numbers(operation, row.base(), args.len()) else { return Ok(None) };
+        let number = self.base(row.base())?;
+        let mut args = Vec::with_capacity(codes.len());
+        for code in codes {
+            args.push(self.widen(code, number)?);
+        }
+        let ty = self.base(signature.result)?;
+        Ok(Some(self.code.add(Expr::Builtin { id, args }, ty, span)))
+    }
+
     /// Elaborates `+`, `-`, `*` and `/`.
-    pub(super) fn numbers(&mut self, op: NumOp, name: &str, args: &[TermId], span: Span) -> Step<CodeId> {
+    pub(super) fn numbers(&mut self, op: NumOp, name: &str, args: &[Arg], span: Span) -> Step<CodeId> {
         let (codes, mut row) = self.number_args(name, args)?;
         let is_sum = matches!(op, NumOp::Add | NumOp::Mul);
         let mut codes = codes.into_iter();
@@ -90,7 +108,7 @@ impl Elaborator<'_> {
     }
 
     /// Elaborates a comparison of two numbers, or returns nothing for another test.
-    pub(super) fn comparison(&mut self, name: &str, args: &[TermId], span: Span) -> Step<Option<CodeId>> {
+    pub(super) fn comparison(&mut self, name: &str, args: &[Arg], span: Span) -> Step<Option<CodeId>> {
         if !matches!(name, "=" | "<" | ">" | "<=" | ">=") {
             return Ok(None);
         }

@@ -20,7 +20,7 @@ use wasm_encoder::{
 };
 
 use super::flow::{Flow, Resume, Stop, UNREACHED};
-use super::known::Known;
+use super::known::{Callee, Code, Defined, Known};
 use super::{
     Constants, FIRST_TYPED_HOST, Handover, HostImports, INIT_TYPE, INTRINSIC_ROOM, INTRINSIC_TYPE, Imported, Needs, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
@@ -108,6 +108,8 @@ pub struct Builder {
     intrinsics: Imported,
     /// See [`Plan::framed`].
     framed: HashSet<u32>,
+    /// The procedures that the forms so far store in module variables.
+    defined: HashMap<u32, Defined>,
 }
 
 impl Default for Builder {
@@ -139,6 +141,7 @@ impl Builder {
             helpers: BTreeMap::new(),
             intrinsics: Imported::default(),
             framed: HashSet::new(),
+            defined: HashMap::new(),
         }
     }
 
@@ -170,11 +173,13 @@ impl Builder {
     /// the forms together call more intrinsics than a module has room for.
     #[cfg(test)]
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
-        let (form, constants, _) = self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false })?;
+        let (form, constants, _) = self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false }, HashSet::new())?;
         Ok((form, constants))
     }
 
     /// Like [`Builder::add`], for a program that needs the intrinsics `needs`, also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
+    /// `fixed` are the module variables of the program that no code assigns. All forms with such variables must belong to one Ragwort module.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_with_hosts<'gc>(
         &mut self,
         mc: &Mutation<'gc>,
@@ -183,6 +188,7 @@ impl Builder {
         origins: &ir::Origins<'gc>,
         init: &str,
         HostImports { hosts, only_used }: HostImports,
+        fixed: HashSet<u32>,
     ) -> Result<(LinkedForm, Vec<Value<'gc>>, Vec<Handover<'gc>>), CompileError> {
         if !self.has_room(needs) {
             return Err(CompileError::TooLarge);
@@ -196,7 +202,7 @@ impl Builder {
         }
         // A native function makes no call, so its flow is the same whatever its calls are. It is native only if that flow is
         // one region with no loop, which the flows of its callers depend on.
-        let mut known = Known::of(mc, program)?;
+        let mut known = Known::of(mc, program, &fixed, &self.defined)?;
         let mut found: Vec<Option<Flow>> = (0..program.functions.len()).map(|_| None).collect();
         for (index, function) in program.functions.iter().enumerate() {
             if known.may_be_native(index) {
@@ -263,6 +269,7 @@ impl Builder {
             program: roots + 1,
             cells: roots + 2,
             table: taken.table,
+            own_base,
             known,
             natives: Vec::new(),
             native_slots: vec![None; program.functions.len()],
@@ -346,7 +353,7 @@ impl Builder {
         }
         for (index, function) in program.functions.iter().enumerate() {
             for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
-                if let Some((callee, _)) = plan.known.native_call(index, inst) {
+                if let Some((Callee::Own(callee), _)) = plan.known.native_call(index, inst) {
                     called[callee as usize] = true;
                 }
             }
@@ -638,6 +645,11 @@ impl Builder {
             self.typed_types = extra_types;
         }
 
+        let mut codes = Vec::with_capacity(program.functions.len());
+        for (regions, native) in plan.regions.iter().zip(&plan.natives) {
+            codes.push(Code { entry: regions[&0] - own_base, native: native.map(|native| native - own_base) });
+        }
+        self.defined.extend(plan.known.defined(&codes));
         self.raise = Some(plan.raise - own_base);
         self.framed = plan.framed;
         self.intrinsics = intrinsics;

@@ -115,7 +115,13 @@ impl Checker<'_> {
                 }
                 match builtin.operation {
                     Some(operation) => self.operation(operation, builtin, args, want, span),
-                    None => self.call_scheme(&builtin.name, &builtin.scheme, args, want, span),
+                    None => {
+                        self.arguments.clear();
+                        let ty = self.call_scheme(&builtin.name, &builtin.scheme, args, want, span)?;
+                        // The calls in the arguments ended before this one.
+                        self.instances.insert(callee, std::mem::take(&mut self.arguments));
+                        Ok(ty)
+                    }
                 }
             }
             Term::Global(global) => match self.global(*global, module.span(callee)) {
@@ -345,6 +351,10 @@ impl Checker<'_> {
         for Later { param, actual, span } in later {
             let param = self.types.replace(param, &solved)?;
             self.expect(span, param, actual)?;
+        }
+        self.arguments.clear();
+        for (var, _) in &solution.vars {
+            self.arguments.push(solved.get(var).copied().unwrap_or(Types::NEVER));
         }
         self.types.replace(signature.ret, &solved)
     }

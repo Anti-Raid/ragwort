@@ -414,6 +414,8 @@ struct Plan {
     /// The module's variables that hold closures of functions with no native variant. A call of one skips the search for a variant. It is only a hint:
     /// a variable may be assigned again.
     framed: HashSet<u32>,
+    /// The index of the module's first own function, from which [`known::Code`] counts.
+    own_base: u32,
     /// The table slot of the native variant of each function that has one and that a closure can have, from the table base.
     native_slots: Vec<Option<u32>>,
     /// The Wasm function index of the module's raise helper ([`raise_function`]), which raise sites outside a guard
@@ -608,7 +610,7 @@ fn compile_with_hosts<'gc>(
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
 ) -> Result<Compiled<'gc>, CompileError> {
     let mut builder = Builder::new();
-    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, origins, "init", HostImports { hosts, only_used: true })?;
+    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, origins, "init", HostImports { hosts, only_used: true }, HashSet::new())?;
     let linked = builder.finish();
     Ok(Compiled { bytes: linked.bytes, constants, table_size: linked.table_size, root: form.root, slots: form.slots, cells: form.cells, init: None, handovers })
 }
@@ -680,12 +682,13 @@ fn next_form<'gc>(
     program: &l5::Program<'_, 'gc>,
     names: &ir::Origins<'gc>,
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+    fixed: HashSet<u32>,
     open: &mut OpenModule,
 ) -> Result<Compiled<'gc>, CompileError> {
     let builder = &mut open.builder;
     let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
     let init = format!("init{number}");
-    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, names, &init, HostImports { hosts, only_used: false })?;
+    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, names, &init, HostImports { hosts, only_used: false }, fixed)?;
     Ok(Compiled {
         bytes: Vec::new(),
         constants,
@@ -709,6 +712,23 @@ impl OpenModule {
     }
 }
 
+/// Returns the module variables that `program` reads or writes and that no code assigns after their definition.
+fn fixed_slots<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, unit: Option<&module::Unit<'_, 'gc>>) -> Result<HashSet<u32>, CompileError> {
+    let mut fixed = HashSet::new();
+    let Some(unit) = unit else { return Ok(fixed) };
+    for block in program.functions.iter().flat_map(|function| function.blocks.iter()) {
+        mc.spend_work(block.insts.len() as u64 + 1)?;
+        for inst in block.insts.iter() {
+            if let l5::Inst::Prim { prim: Prim::Slot(_, slot), .. } = inst
+                && unit.is_fixed(*slot)
+            {
+                fixed.insert(*slot);
+            }
+        }
+    }
+    Ok(fixed)
+}
+
 /// Adds `program` to `open` as its next form, and returns the form's program value and its handovers.
 pub(crate) fn add_form<'gc>(
     mc: &Mutation<'gc>,
@@ -718,7 +738,7 @@ pub(crate) fn add_form<'gc>(
     open: &mut OpenModule,
 ) -> Result<(Value<'gc>, Vec<Handover<'gc>>), CompileError> {
     let cell = open.next_cell(mc, program)?;
-    let mut form = next_form(mc, program, names, hosts, open)?;
+    let mut form = next_form(mc, program, names, hosts, HashSet::new(), open)?;
     let handovers = std::mem::take(&mut form.handovers);
     Ok((form.to_shared_value(mc, cell)?, handovers))
 }
@@ -762,7 +782,7 @@ pub fn compile_form<'id, 'gc>(
     let mut cell = None;
     let mut compiled = if let Some(module) = into {
         cell = Some(module.next_cell(mc, &program)?);
-        next_form(mc, &program, names, hosts, module)?
+        next_form(mc, &program, names, hosts, fixed_slots(mc, &program, unit)?, module)?
     } else {
         compile_with_hosts(mc, &program, names, hosts)?
     };

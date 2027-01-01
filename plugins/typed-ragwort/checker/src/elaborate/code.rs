@@ -9,6 +9,15 @@ use crate::term::{GlobalId, Span, VarId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeId(u32);
 
+/// A test of a list. Both tell whether it is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListTest {
+    /// `null?`
+    Null,
+    /// `pair?`
+    Pair,
+}
+
 /// A step of a program. Each one has a type, see [`Code::ty`]. The parts run in the order in which they are listed.
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -32,6 +41,13 @@ pub enum Expr {
     Number { op: NumOp, row: NumRow, left: CodeId, right: CodeId },
     /// A library procedure on values of basic types.
     Builtin { id: BuiltinId, args: Vec<CodeId> },
+    /// A library procedure that is generic or has lists. `types` is what its type variables stand for.
+    Generic { id: BuiltinId, types: Vec<Type>, args: Vec<CodeId> },
+    /// A list with these items, followed by those of `tail`.
+    Items { items: Vec<CodeId>, tail: Option<CodeId> },
+    Pair { first: CodeId, rest: CodeId },
+    /// `car`, or `cdr` if `rest` is set, of a pair or a list. An empty list raises an error.
+    Half { value: CodeId, rest: bool },
     /// Makes a struct from a value for each field.
     Make { kind: u32, fields: Vec<CodeId> },
     Field { value: CodeId, index: u32 },
@@ -42,12 +58,20 @@ pub enum Expr {
     IsStruct { kind: u32, value: CodeId, narrow: Type },
     /// Tests with a library procedure whether an `Any` is of the basic type `base`. `narrow` is that type.
     IsBase { id: BuiltinId, base: Base, value: CodeId, narrow: Type },
+    /// Tests with a library procedure whether an `Any` is a pair, or a list if `list` is set. `narrow` is that type.
+    IsPair { id: BuiltinId, list: bool, value: CodeId, narrow: Type },
+    /// Tests a value whose type is a list.
+    TestList { value: CodeId, test: ListTest },
     /// Tests whether a value of a type that allows `#nil` is `#nil`.
     IsNil { value: CodeId },
     /// The same value as one of a narrower type. `proof` proves that `value` passed a test for it.
     Narrow { value: CodeId, proof: VarId },
+    /// The list `value` as a pair or as `#<null>`. `proof` proves what `test` gave for it.
+    NarrowList { value: CodeId, proof: VarId, test: ListTest },
     /// The same value as one of a wider type.
     Widen(CodeId),
+    /// The same value as a list, for `#<null>` or a pair. For the kernel this makes a new value, which looks the same at run time.
+    Convert(CodeId),
 }
 
 #[derive(Clone, Debug)]

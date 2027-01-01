@@ -58,6 +58,23 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --locked --workspace
 
+  typed-ragwort:
+    needs: runtime
+    # A workspace of its own, which the job above does not build. The Lean proofs are not checked here.
+    name: test typed ragwort
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime
+          path: assets
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked --workspace --all-targets
+        working-directory: plugins/typed-ragwort
+      - run: cargo test --locked --workspace --no-fail-fast
+        working-directory: plugins/typed-ragwort
+
   fuzz:
     name: fuzz the gc
     runs-on: ubuntu-latest

@@ -1,3 +1,5 @@
+use ragwort::host::CompilerOptions;
+
 use super::*;
 
 /// Runs the forms of `text` and returns the displayed form of the value that one of them raises.
@@ -158,6 +160,90 @@ fn a_call_of_an_unknown_procedure_runs_the_same_clause_on_both_tiers() {
     ] {
         assert!(written.contains(expected), "{expected}\n{written}");
     }
+}
+
+/// Compiled code calls a top-level procedure of its module directly if no code assigns the variable. `BIG` is code that is too long to be inlined.
+#[test]
+fn calls_of_top_level_procedures_find_what_the_variable_holds() {
+    let text = "
+        (define (kind thunk) (guard (e (#t (if (error-object? e) (list (error-object-kind e) (error-object-message e)) (list 'raised e)))) (thunk)))
+        ; Defined before and after its caller, and called with too few and too many arguments.
+        (define (early x) BIG)
+        (define (caller x) (list (early x) (late x) (kind (lambda () (early))) (kind (lambda () (late x x)))))
+        (define (late x) (+ 1 BIG))
+        ; Assigned by a later form, in a procedure that runs later still.
+        (define (changed x) BIG)
+        (define (calls-changed x) (list (changed x)))
+        (define (change!) (set! changed (lambda (x) (list 'new x))))
+        ; Clauses, optional and rest parameters, and more than six parameters.
+        (define clauses (case-lambda ((x) BIG) ((x y) (list 'two BIG y)) ((x y z . more) (list 'more BIG more))))
+        (define (optional x (y (list 'default x))) (list BIG y))
+        (define (seven a b c d e f x) (list a b c d e f BIG))
+        (define (shapes) (list (clauses 1) (clauses 1 2) (clauses 1 2 3) (clauses 1 2 3 4) (kind (lambda () (clauses))) (optional 1) (optional 1 2) (seven 1 2 3 4 5 6 7)))
+        ; Recursion, also between two procedures, and in tail position.
+        (define (sum n x) (if (= n 0) x (+ BIG (sum (- n 1) x))))
+        (define (ev? n x) (if (= n 0) (list #t BIG) (od? (- n 1) x)))
+        (define (od? n x) (if (= n 0) (list #f BIG) (ev? (- n 1) x)))
+        ; Several values, a raise from inside, and a procedure that the form makes around a variable.
+        (define (two x) (values x BIG))
+        (define (fails x) (if (> BIG 0) (raise (list 'bad x)) x))
+        (define counter (let ((n 10)) (lambda (x) (set! n (+ n 1)) (list n BIG))))
+        (define (uses x) (list (call-with-values (lambda () (two x)) list) (kind (lambda () (+ 1 (fails x)))) (kind (lambda () (+ 1 (two x)))) (counter x) (counter x)))
+        ; One that is not always the same procedure, and one that is no procedure.
+        (define either (if (pair? (list 1)) (lambda (x) (list 'first BIG)) (lambda (x) (list 'second BIG))))
+        (define nothing (list 1))
+        (define (others x) (list (either x) (kind (lambda () (nothing x)))))
+        (define before (list (calls-changed 1) (caller 1)))
+        (change!)
+        (list before (calls-changed 1) (shapes) (sum 100 2) (ev? 10001 3) (ev? 10000 3) (uses 4) (others 5))".replace("BIG", BIG);
+    let arity = "(arity \"wrong number of arguments\")";
+    let expected = format!(
+        "(((2) (2 3 {arity} {arity})) ((new 1)) (2 (two 2 2) (more 2 ()) (more 2 (4)) {arity} (2 (default 1)) (2 2) (1 2 3 4 5 6 8)) 302 (#f 4) (#t 4) \
+         ((4 5) (raised (bad 4)) (value-count \"wrong number of values\") (11 5) (12 5)) ((first 6) (not-procedure \"not a procedure\")))"
+    );
+    assert_eq!(lite::on_both(&text), expected);
+    // A call that runs before the definition.
+    let early = format!("(define (caller x) (late x)) (define found (guard (e (#t (error-object-kind e))) (caller 1))) (define (late x) {BIG}) (list found (caller 1))");
+    assert_eq!(lite::on_both(&early), "(unbound 2)");
+    // A procedure that calls itself finds what the variable holds by then.
+    let recursive = format!("(define (self n x) (if (= n 0) (list 'old {BIG}) (self (- n 1) x))) (define old self) (define before (old 2 1)) (set! self (lambda (n x) (list 'new n))) (list before (old 2 1))");
+    assert_eq!(lite::on_both(&recursive), "((old 2) (new 1))");
+    // Without inlining of its own procedures, a module's forms compile before it is known that a later one assigns the variable.
+    let assigned = format!("(define (f x) {BIG}) (define (caller x) (list (f x))) (define before (caller 1)) (set! f (lambda (x) 'new)) (list before (caller 1))");
+    let options = CompilerOptions { own_inline_limit: Some(0), ..CompilerOptions::DEFAULT };
+    assert_eq!(lite::written(&mut arena(), "main", &assigned, &options), "((2) (new))");
+    assert_eq!(lite::on_both(&assigned), "((2) (new))");
+}
+
+/// A continuation that goes back into the definition stores another closure of the same code. Its callers use the variables of the new one.
+#[test]
+fn a_definition_that_runs_again_gives_its_callers_the_new_closure() {
+    let text = format!(
+        "(define again #f) (define turns 0)
+         (define made (let ((n (call/cc (lambda (k) (set! again k) 1)))) (lambda (x) (list n {BIG}))))
+         (define (caller x) (list 'called (made x)))
+         (define first (caller 1))
+         (set! turns (+ turns 1))
+         (if (< turns 3) (again (* turns 10)) #f)
+         (list first turns)"
+    );
+    // A continuation ends with its form, so the forms after the definition do not run again.
+    assert_eq!(lite::on_both(&text), lite::on_both(&text.replace("(define (caller x) (list 'called (made x)))", "(define caller #f) (set! caller (lambda (x) (list 'called (made x))))")));
+}
+
+/// Code for a procedure of one parameter `x` that no pass inlines. It gives `x + 1`.
+const BIG: &str = "(let ((a (+ x 1))) (let ((b (if (< a 5) (* a 3) (- a 2)))) (let ((c (if (< b 9) (+ b a) (- b a)))) (let ((d (if (= c 7) (* c 2) (+ c 1)))) (let ((e (if (< d a) (+ d b) (- d c)))) (if (< e 0) (- 0 e) (+ e x)))))))";
+
+/// A module whose code fills several Wasm modules. A procedure is called directly only from the one that it is in.
+#[test]
+fn procedures_of_a_large_module_call_each_other() {
+    let mut text = String::new();
+    for index in 0..600 {
+        let next = if index == 0 { "x".to_string() } else { format!("(p{} x)", index - 1) };
+        text.push_str(&format!("(define (p{index} x) (let ((more {next})) (+ more {BIG})))\n"));
+    }
+    text.push_str("(list (p599 1) (p0 1) (p300 1))");
+    assert_eq!(lite::on_both(&text), "(1201 3 603)");
 }
 
 /// These procedures have a clause for two arguments, so that a call through a variable makes no list.

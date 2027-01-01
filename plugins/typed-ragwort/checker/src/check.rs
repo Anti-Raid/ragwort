@@ -116,11 +116,20 @@ pub(crate) struct Checker<'m> {
     /// A call of a loop from this index on is a tail call.
     tail_loops: usize,
     type_vars: Vec<(TyVarId, String)>,
+    /// The types that the variables of the last generic call stand for, and those of each call of a library procedure, by the term for the procedure.
+    pub(crate) arguments: Vec<TypeId>,
+    pub(crate) instances: HashMap<TermId, Vec<TypeId>>,
     pub(crate) var_names: HashMap<TyVarId, String>,
     depth: usize,
     /// Where the checker is, for the problem that a limit causes.
     at: Span,
     problems: Vec<Problem>,
+}
+
+/// See [`Checker::instances`].
+pub(crate) struct Instances {
+    pub types: Types,
+    pub calls: HashMap<TermId, Vec<TypeId>>,
 }
 
 impl<'m> Checker<'m> {
@@ -144,11 +153,19 @@ impl<'m> Checker<'m> {
             loops: Vec::new(),
             tail_loops: 0,
             type_vars: Vec::new(),
+            arguments: Vec::new(),
+            instances: HashMap::new(),
             var_names: HashMap::new(),
             depth: 0,
             at: Span::default(),
             problems: Vec::new(),
         }
+    }
+
+    /// Returns what the type variables of the library procedures stand for in each call. In a wrong module, some calls can be missing or wrong, so whoever uses this has to check it.
+    pub(crate) fn instances(mut self) -> Instances {
+        let _limit = self.check_module();
+        Instances { types: self.types, calls: self.instances }
     }
 
     pub fn check(mut self) -> Result<Checked, Problems> {

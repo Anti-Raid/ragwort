@@ -6,8 +6,8 @@ use crate::builtins::{BuiltinId, Operation};
 use crate::term::{Binding, GlobalId, Lambda, Literal, Span, Term, TermId, VarId};
 use crate::ty::{Prim, TyKind};
 
-use super::code::{CodeId, Expr};
-use super::types::{HostSignature, Shape, Structs};
+use super::code::{CodeId, Expr, ListTest};
+use super::types::{GenericSignature, HostSignature, Shape, Structs, Variables};
 use super::{Elaborator, Failure, Global, Step};
 
 /// What is known about the type of a term from where it stands.
@@ -17,6 +17,13 @@ pub(super) enum Want {
     Check(Type),
     /// The value is dropped. The code for the term has the type `Void`.
     Drop,
+}
+
+/// An argument of a call. One that has its code already comes from a procedure that is used as a value.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Arg {
+    Term(TermId),
+    Code(CodeId),
 }
 
 impl Elaborator<'_> {
@@ -105,6 +112,12 @@ impl Elaborator<'_> {
         if from == to {
             return Ok(code);
         }
+        // Going back from a narrower type needs no step.
+        if let Expr::Narrow { value, .. } | Expr::NarrowList { value, .. } = self.code.expr(code)
+            && self.code.ty(*value) == to
+        {
+            return Ok(*value);
+        }
         let span = self.code.span(code);
         if !self.structs.fits(&self.kernel.store, from, to) {
             let mut message = format!("type mismatch: expected `{}`, got `{}`", self.show(to), self.show(from));
@@ -113,7 +126,13 @@ impl Elaborator<'_> {
             }
             return Err(Failure::problem(span, message));
         }
-        Ok(self.code.add(Expr::Widen(code), to, span))
+        if self.structs.is_up(&self.kernel.store, from, to) {
+            return Ok(self.code.add(Expr::Widen(code), to, span));
+        }
+        if self.structs.converts(&self.kernel.store, from, to) {
+            return Ok(self.code.add(Expr::Convert(code), to, span));
+        }
+        Err(Failure::missing(span, &format!("a `{}` as a `{}`", self.show(from), self.show(to))))
     }
 
     pub(super) fn then(&mut self, first: CodeId, second: CodeId, span: Span) -> CodeId {
@@ -279,7 +298,7 @@ impl Elaborator<'_> {
                 self.local(*var, span)
             }
             Term::Global(global) => self.global(*global, span),
-            Term::Builtin(id) => Err(Failure::missing(span, &format!("the library procedure `{}` as a value", self.builtins.get(*id).name))),
+            Term::Builtin(id) => self.builtin_value(term, *id, want, span),
             Term::SetLocal(var, value) => {
                 let Some(ty) = self.code.var_type(*var) else {
                     let name = &module.vars[var.0 as usize].name;
@@ -304,7 +323,7 @@ impl Elaborator<'_> {
                 let ty = self.structs.read(&mut self.kernel.store, ty)?;
                 self.visit(*value, Want::Check(ty))
             }
-            Term::Quoted(..) => Err(Failure::missing(span, "a quoted list")),
+            Term::Quoted(items, tail) => self.quoted(items, *tail, want, span),
             Term::Receive { .. } => Err(Failure::missing(span, "several values")),
             Term::CaseLambda(_) => Err(Failure::missing(span, "`case-lambda`")),
             Term::Guard { .. } => Err(Failure::missing(span, "`guard`")),
@@ -389,7 +408,10 @@ impl Elaborator<'_> {
     fn call(&mut self, callee: TermId, args: &[TermId], want: Want, span: Span) -> Step<CodeId> {
         let module = self.module;
         match module.term(callee) {
-            Term::Builtin(id) => return self.call_builtin(*id, args, span),
+            Term::Builtin(id) => {
+                let args: Vec<Arg> = args.iter().map(|arg| Arg::Term(*arg)).collect();
+                return self.call_builtin(callee, *id, &args, want, span);
+            }
             Term::Global(global) => match self.globals[global.0 as usize] {
                 Global::Maker(kind) => {
                     let mut types = Vec::new();
@@ -403,7 +425,8 @@ impl Elaborator<'_> {
                 }
                 Global::Test(kind) => {
                     let name = &module.globals[global.0 as usize].name;
-                    let value = self.tested(name, args, span)?;
+                    let args: Vec<Arg> = args.iter().map(|arg| Arg::Term(*arg)).collect();
+                    let value = self.tested(name, &args, span)?;
                     let value = self.tested_any(value)?;
                     let narrow = self.structs.struct_type(&mut self.kernel.store, kind)?;
                     let ty = self.base(Base::Bool)?;
@@ -438,9 +461,9 @@ impl Elaborator<'_> {
     }
 
     /// Elaborates the argument of a test, which can have any type.
-    fn tested(&mut self, name: &str, args: &[TermId], span: Span) -> Step<CodeId> {
+    fn tested(&mut self, name: &str, args: &[Arg], span: Span) -> Step<CodeId> {
         match args {
-            [arg] => self.infer(*arg),
+            [arg] => self.visit_arg(*arg, Want::Infer),
             _ => Err(Failure::problem(span, format!("`{name}` takes 1 arguments, got {}", args.len()))),
         }
     }
@@ -454,6 +477,20 @@ impl Elaborator<'_> {
         self.widen(value, any)
     }
 
+    pub(super) fn visit_arg(&mut self, arg: Arg, want: Want) -> Step<CodeId> {
+        match arg {
+            Arg::Term(term) => self.visit(term, want),
+            Arg::Code(code) => self.fit(code, want),
+        }
+    }
+
+    pub(super) fn arg_span(&self, arg: Arg) -> Span {
+        match arg {
+            Arg::Term(term) => self.module.span(term),
+            Arg::Code(code) => self.code.span(code),
+        }
+    }
+
     fn args(&mut self, name: &str, params: &[Type], args: &[TermId], span: Span) -> Step<Vec<CodeId>> {
         if params.len() != args.len() {
             return Err(Failure::problem(span, format!("`{name}` takes {} arguments, got {}", params.len(), args.len())));
@@ -465,7 +502,8 @@ impl Elaborator<'_> {
         Ok(codes)
     }
 
-    fn call_builtin(&mut self, id: BuiltinId, args: &[TermId], span: Span) -> Step<CodeId> {
+    /// Elaborates a call of the library procedure that `callee` names.
+    fn call_builtin(&mut self, callee: TermId, id: BuiltinId, args: &[Arg], want: Want, span: Span) -> Step<CodeId> {
         let builtins = self.builtins;
         let builtin = builtins.get(id);
         if builtin.untyped_only {
@@ -480,23 +518,35 @@ impl Elaborator<'_> {
             if base == Base::Nil && matches!(self.shape(self.code.ty(value)), Shape::Nullable(_)) {
                 return Ok(self.code.add(Expr::IsNil { value }, ty, span));
             }
+            if builtin.name == "null?" {
+                if matches!(self.shape(self.code.ty(value)), Shape::List(_)) {
+                    return Ok(self.code.add(Expr::TestList { value, test: ListTest::Null }, ty, span));
+                }
+                self.refuse_nullable_list(value)?;
+            }
             let value = self.tested_any(value)?;
             let narrow = self.base(base)?;
             return Ok(self.code.add(Expr::IsBase { id, base, value, narrow }, ty, span));
         }
+        if matches!(builtin.name.as_str(), "pair?" | "list?") {
+            return self.pair_test(id, args, span);
+        }
         match builtin.operation {
+            Some(Operation::Cons) if args.len() == 2 => return self.cons(args[0], args[1], want, span),
+            Some(Operation::List) => return self.list(args, want, span),
+            Some(Operation::PairAccess) if args.len() == 1 => return self.halves(&builtin.name, args[0], span),
             Some(Operation::NumberTest) if args.len() == 2 => {
                 if let Some(code) = self.comparison(&builtin.name, args, span)? {
                     return Ok(code);
                 }
             }
             Some(Operation::Not) if args.len() == 1 => {
-                let test = self.infer(args[0])?;
+                let test = self.visit_arg(args[0], Want::Infer)?;
                 let (no, yes) = (self.literal(Lit::Bool(false), span)?, self.literal(Lit::Bool(true), span)?);
                 return self.branches(test, None, no, yes, span);
             }
             Some(Operation::TableRef) if args.len() == 2 => {
-                let table = self.infer(args[0])?;
+                let table = self.visit_arg(args[0], Want::Infer)?;
                 if let Shape::Struct(kind) = self.shape(self.code.ty(table)) {
                     let (index, ty, _) = self.field(kind, args[1])?;
                     return Ok(self.code.add(Expr::Field { value: table, index }, ty, span));
@@ -504,7 +554,7 @@ impl Elaborator<'_> {
                 return Err(Failure::missing(span, "tables that are no `struct:`"));
             }
             Some(Operation::TableSet) if args.len() == 3 => {
-                let table = self.infer(args[0])?;
+                let table = self.visit_arg(args[0], Want::Infer)?;
                 let Shape::Struct(kind) = self.shape(self.code.ty(table)) else {
                     return Err(Failure::missing(span, "tables that are no `struct:`"));
                 };
@@ -512,38 +562,227 @@ impl Elaborator<'_> {
                 if !mutable {
                     let owner = &self.structs.list[kind as usize];
                     let message = format!("cannot mutate immutable field `'{}` of struct `{}`", owner.fields[index as usize].name, owner.name);
-                    return Err(Failure::problem(self.module.span(args[1]), message));
+                    return Err(Failure::problem(self.arg_span(args[1]), message));
                 }
-                let new = self.visit(args[2], Want::Check(ty))?;
+                let new = self.visit_arg(args[2], Want::Check(ty))?;
                 let void = self.base(Base::Void)?;
                 return Ok(self.code.add(Expr::SetField { value: table, index, new }, void, span));
             }
             _ => {}
         }
-        // The signatures of these procedures leave something out, such as the number of values.
-        let is_special = builtin.operation.is_some_and(|operation| !matches!(operation, Operation::Arithmetic | Operation::NumberTest | Operation::Divide));
-        let TyKind::Fn(signature) = self.types.kind(builtin.scheme.body) else {
-            return Err(Failure::missing(span, &format!("the library procedure `{}`", builtin.name)));
-        };
-        if !signature.takes(args.len()) {
+        if let TyKind::Fn(signature) = self.types.kind(builtin.scheme.body)
+            && !signature.takes(args.len())
+        {
             return Err(Failure::problem(span, format!("`{}` takes {} arguments, got {}", builtin.name, signature.arity(), args.len())));
         }
-        let found = HostSignature::of(self.types, &builtin.scheme, args.len());
-        let Some(host) = found.filter(|_| !is_special) else {
-            return Err(Failure::missing(span, &format!("the library procedure `{}`", builtin.name)));
-        };
-        let mut params = Vec::with_capacity(args.len());
-        for base in host.params {
-            params.push(self.base(base)?);
+        if let Some(operation) = builtin.operation {
+            return match self.on_numbers(id, operation, args, span)? {
+                Some(code) => Ok(code),
+                // The signatures of these procedures leave something out, such as the number of values.
+                None => Err(Failure::missing(span, &format!("the library procedure `{}`", builtin.name))),
+            };
         }
-        let args = self.args(&builtin.name, &params, args, span)?;
+        let Some(host) = HostSignature::of(self.types, &builtin.scheme, args.len()) else {
+            return self.call_generic(callee, id, args, span);
+        };
+        let mut codes = Vec::with_capacity(args.len());
+        for (arg, base) in args.iter().zip(host.params) {
+            let param = self.base(base)?;
+            codes.push(self.visit_arg(*arg, Want::Check(param))?);
+        }
         let ty = self.base(host.result)?;
-        Ok(self.code.add(Expr::Builtin { id, args }, ty, span))
+        Ok(self.code.add(Expr::Builtin { id, args: codes }, ty, span))
+    }
+
+    /// Elaborates a call of a library procedure that is generic or has lists.
+    fn call_generic(&mut self, callee: TermId, id: BuiltinId, args: &[Arg], span: Span) -> Step<CodeId> {
+        let builtin = self.builtins.get(id);
+        let missing = Failure::missing(span, &format!("the library procedure `{}`", builtin.name));
+        let Some(signature) = GenericSignature::of(self.types, &builtin.scheme, args.len()) else { return Err(missing) };
+        let (mut types, mut known) = (Vec::with_capacity(signature.variables.len()), std::collections::HashMap::new());
+        if !signature.variables.is_empty() {
+            let Some(instances) = &self.instances else { return Err(missing) };
+            let Some(found) = instances.calls.get(&callee).filter(|found| found.len() == signature.variables.len()) else { return Err(missing) };
+            for (variable, ty) in signature.variables.iter().zip(found) {
+                let Some(ty) = GenericSignature::translate(&mut self.kernel.store, &instances.types, *ty, Variables::Known(&known), 0)? else { return Err(missing) };
+                types.push(ty);
+                // No type of a call has a variable of the procedure in it, so the order says nothing.
+                known.insert(*variable, ty);
+            }
+        }
+        let mut codes = Vec::with_capacity(args.len());
+        for (arg, param) in args.iter().zip(&signature.params) {
+            let Some(param) = GenericSignature::translate(&mut self.kernel.store, self.types, *param, Variables::Known(&known), 0)? else { return Err(missing) };
+            codes.push(self.visit_arg(*arg, Want::Check(param))?);
+        }
+        let Some(ty) = GenericSignature::translate(&mut self.kernel.store, self.types, signature.result, Variables::Known(&known), 0)? else { return Err(missing) };
+        Ok(self.code.add(Expr::Generic { id, types, args: codes }, ty, span))
+    }
+
+    /// Makes a procedure of the expected type that calls the library procedure, as in `(foldl + 0 xs)`.
+    fn builtin_value(&mut self, term: TermId, id: BuiltinId, want: Want, span: Span) -> Step<CodeId> {
+        let Shape::Function(params, result) = self.expected_shape(want) else {
+            return Err(Failure::missing(span, &format!("the library procedure `{}` as a value", self.builtins.get(id).name)));
+        };
+        let (mut vars, mut args) = (Vec::with_capacity(params.len()), Vec::with_capacity(params.len()));
+        for param in &params {
+            let var = self.code.new_var(None, false);
+            self.code.bind(var, *param);
+            vars.push(var);
+            args.push(Arg::Code(self.code.add(Expr::Local(var), *param, span)));
+        }
+        let body = self.call_builtin(term, id, &args, Want::Check(result), span)?;
+        let body = self.widen(body, result)?;
+        let ty = Structs::function(&mut self.kernel.store, &params, result)?;
+        Ok(self.code.add(Expr::Lambda { params: vars, body }, ty, span))
+    }
+
+    // Lists
+
+    /// Returns what is expected of a value, apart from `#nil`.
+    fn expected_shape(&self, want: Want) -> Shape {
+        match want {
+            Want::Check(ty) => match self.shape(ty) {
+                Shape::Nullable(inner) => self.shape(inner),
+                shape => shape,
+            },
+            _ => Shape::Unknown,
+        }
+    }
+
+    /// Refuses a test that would say more about the value than an `Any` can show, such as `(pair? xs)` where `xs` is a list or `#nil`.
+    fn refuse_nullable_list(&self, value: CodeId) -> Step<()> {
+        if let Shape::Nullable(inner) = self.shape(self.code.ty(value))
+            && matches!(self.shape(inner), Shape::List(_) | Shape::Pair(..))
+        {
+            return Err(Failure::missing(self.code.span(value), "this test for a list that can be `#nil`: test with `nil?` first"));
+        }
+        Ok(())
+    }
+
+    fn pair_test(&mut self, id: BuiltinId, args: &[Arg], span: Span) -> Step<CodeId> {
+        let name = &self.builtins.get(id).name;
+        let value = self.tested(name, args, span)?;
+        let ty = self.base(Base::Bool)?;
+        let list = name == "list?";
+        if matches!(self.shape(self.code.ty(value)), Shape::List(_)) {
+            if list {
+                return Err(Failure::missing(span, "`list?` for a list"));
+            }
+            return Ok(self.code.add(Expr::TestList { value, test: ListTest::Pair }, ty, span));
+        }
+        self.refuse_nullable_list(value)?;
+        let value = self.tested_any(value)?;
+        let any = self.base(Base::Any)?;
+        let narrow = if list {
+            Structs::list(&mut self.kernel.store, any)?
+        } else {
+            Structs::pair(&mut self.kernel.store, any, any)?
+        };
+        Ok(self.code.add(Expr::IsPair { id, list, value, narrow }, ty, span))
+    }
+
+    fn cons(&mut self, first: Arg, rest: Arg, want: Want, span: Span) -> Step<CodeId> {
+        let (first_type, rest_type) = match self.expected_shape(want) {
+            Shape::List(item) => {
+                let first = self.visit_arg(first, Want::Check(item))?;
+                let list = Structs::list(&mut self.kernel.store, item)?;
+                let rest = self.visit_arg(rest, Want::Check(list))?;
+                return Ok(self.code.add(Expr::Items { items: vec![first], tail: Some(rest) }, list, span));
+            }
+            Shape::Pair(first, rest) => (Want::Check(first), Want::Check(rest)),
+            Shape::Base(Base::Any) => {
+                let any = self.base(Base::Any)?;
+                (Want::Check(any), Want::Check(any))
+            }
+            _ => (Want::Infer, Want::Infer),
+        };
+        let (mut first, mut rest) = (self.visit_arg(first, first_type)?, self.visit_arg(rest, rest_type)?);
+        // A long chain of `cons` has one short type this way.
+        if matches!(first_type, Want::Infer)
+            && let Some(item) = self.structs.list_item(&mut self.kernel.store, self.code.ty(rest))?
+            && let Some(item) = self.structs.join(&mut self.kernel.store, self.code.ty(first), item)?
+        {
+            let list = Structs::list(&mut self.kernel.store, item)?;
+            first = self.widen(first, item)?;
+            rest = self.widen(rest, list)?;
+        }
+        let ty = Structs::pair(&mut self.kernel.store, self.code.ty(first), self.code.ty(rest))?;
+        Ok(self.code.add(Expr::Pair { first, rest }, ty, span))
+    }
+
+    fn list(&mut self, args: &[Arg], want: Want, span: Span) -> Step<CodeId> {
+        let expected = match self.expected_shape(want) {
+            Shape::List(item) => Want::Check(item),
+            _ => Want::Infer,
+        };
+        let mut items = Vec::with_capacity(args.len());
+        for arg in args {
+            items.push(self.visit_arg(*arg, expected)?);
+        }
+        let item = match expected {
+            Want::Check(item) => item,
+            _ => {
+                let mut item = self.base(Base::Never)?;
+                for code in &items {
+                    let ty = self.code.ty(*code);
+                    item = match self.structs.join(&mut self.kernel.store, item, ty)? {
+                        Some(joined) => joined,
+                        None => {
+                            let message = format!("cannot join list elements `{}` and `{}`", self.show(item), self.show(ty));
+                            return Err(Failure::problem(self.code.span(*code), message));
+                        }
+                    };
+                }
+                item
+            }
+        };
+        self.items(items, item, span)
+    }
+
+    fn items(&mut self, items: Vec<CodeId>, item: Type, span: Span) -> Step<CodeId> {
+        let mut widened = Vec::with_capacity(items.len());
+        for code in items {
+            widened.push(self.widen(code, item)?);
+        }
+        let ty = Structs::list(&mut self.kernel.store, item)?;
+        Ok(self.code.add(Expr::Items { items: widened, tail: None }, ty, span))
+    }
+
+    fn quoted(&mut self, terms: &[TermId], tail: Option<TermId>, want: Want, span: Span) -> Step<CodeId> {
+        if let Some(tail) = tail {
+            let [first] = terms else { return Err(Failure::missing(span, "a quoted list that does not end in `()`")) };
+            return self.cons(Arg::Term(*first), Arg::Term(tail), want, span);
+        }
+        let args: Vec<Arg> = terms.iter().map(|term| Arg::Term(*term)).collect();
+        self.list(&args, want, span)
+    }
+
+    /// Elaborates `car`, `cdr` and their combinations.
+    fn halves(&mut self, name: &str, arg: Arg, span: Span) -> Step<CodeId> {
+        let mut code = self.visit_arg(arg, Want::Infer)?;
+        for letter in name[1..name.len() - 1].bytes().rev() {
+            let (rest, whole) = (letter == b'd', self.code.ty(code));
+            let ty = match self.shape(whole) {
+                Shape::Pair(_, ty) if rest => ty,
+                Shape::Pair(ty, _) => ty,
+                Shape::List(_) if rest => whole,
+                Shape::List(item) => item,
+                Shape::Base(Base::Never) => return Err(Failure::missing(span, "a part of a value that never exists")),
+                _ => {
+                    let message = format!("type mismatch: `{name}` expected `(Pair A B)` or `(List T)`, got `{}`", self.show(whole));
+                    return Err(Failure::problem(self.arg_span(arg), message));
+                }
+            };
+            code = self.code.add(Expr::Half { value: code, rest }, ty, span);
+        }
+        Ok(code)
     }
 
     /// Returns the number and the type of the field that the constant `key` names, and whether it can change.
-    fn field(&mut self, kind: u32, key: TermId) -> Step<(u32, Type, bool)> {
-        let span = self.module.span(key);
+    fn field(&mut self, kind: u32, key: Arg) -> Step<(u32, Type, bool)> {
+        let span = self.arg_span(key);
+        let Arg::Term(key) = key else { return Err(Failure::missing(span, "a field whose name is computed")) };
         let Term::Literal(Literal::Symbol(name)) = self.module.term(key) else {
             return Err(Failure::missing(span, "a field whose name is computed"));
         };

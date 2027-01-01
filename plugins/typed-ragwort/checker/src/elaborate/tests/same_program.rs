@@ -2,13 +2,13 @@ use ragwort_typekernel::{Lit, NumOp};
 
 use super::Comparison;
 use crate::builtins::Builtins;
-use crate::elaborate::code::{Code, CodeId, Expr};
+use crate::elaborate::code::{Code, CodeId, Expr, ListTest};
 use crate::elaborate::{Elaborated, Elaborator};
 use crate::front::Front;
 use crate::ty::Types;
 
 /// Every form that the elaborator knows, with two parts of the same type wherever that is possible. The kernel cannot tell those apart.
-const PROGRAMS: [&str; 11] = [
+const PROGRAMS: [&str; 15] = [
     "(define: (f [a Bool?] [b Bool?] [c Bool]) -> Bool? (if (and (and c #nil) a) a (and a (and c b))))",
     "(define: (use [x Any]) -> Void (void)) (define: (f [n Int]) -> Void (let loop ((i 0) (j 1)) (if (< i n) (begin (use (loop 9 i)) (loop j i)) 5)) (use n))",
     "(define: (g [x Int] [y Int]) -> Int (- x y)) (define: (f [a Int] [b Int]) -> Int (g (g a b) 7)) (f 1 2)",
@@ -20,6 +20,10 @@ const PROGRAMS: [&str; 11] = [
     "(define: [total Int] 0) (define: [other Int] 0) (define: (f [n Int]) -> Void (let loop ((i 0) (s n)) (when (< i n) (set! total (+ total s)) (loop (+ i 1) i))) (set! other 5))",
     "(define: (f [x Int?] [n Int]) -> Int (define (up [k Int]) -> Int (down (* k 2 3))) (define (down [k Int]) -> Int (if (< k n) (up k) k)) (let ((y (up n)) (z 4)) (set! n z) (if (nil? x) y (+ x z))))",
     "(define: (f [s Symbol] [t Symbol]) -> Any (f 'a 'b) (f t s) (string-append \"a\" \"b\") (let ((g (lambda ([x Any]) (x 1 2.5)))) (g #t)) 12345678901234567890)",
+    "(define: (f [xs (List Int)] [ys (List Int)]) -> (List Int) (if (null? xs) (append ys xs) (if (pair? ys) (cons (car ys) (cdr xs)) (list (cadr xs) (car xs) (car (cddr xs))))))",
+    "(define: (f [xs (List Int)] [ys (List Int)]) -> Int (foldl - (foldl + 0 xs) (map (lambda (x y) (- x y)) (cons 1 ys) '(3 4 5))))",
+    "(define: (f [p (Pair Int Int)] [q (Pair Int Int)]) -> (Pair Int Int) (let ((r (cons (car p) (cdr q)))) (if (< (car r) (cdr r)) (cons (cdr r) (car r)) '(1 . 2))))",
+    "(define: (f [v Any] [w Any]) -> Any (cond ((list? v) (reverse v)) ((pair? w) (cdr w)) ((pair? v) (car v)) ((null? w) '(a (b c) ())) (else (list v w))))",
 ];
 
 impl Code {
@@ -75,6 +79,34 @@ impl Code {
                 wrong.push(Expr::Letrec { bindings, body });
             }
             Expr::IsStruct { kind, value, narrow } => wrong.push(Expr::IsStruct { kind: 1 - kind, value, narrow }),
+            Expr::IsPair { id, list, value, narrow } => wrong.push(Expr::IsPair { id, list: !list, value, narrow }),
+            Expr::TestList { value, test } => {
+                let test = match test {
+                    ListTest::Null => ListTest::Pair,
+                    ListTest::Pair => ListTest::Null,
+                };
+                wrong.push(Expr::TestList { value, test });
+            }
+            Expr::Generic { id, types, mut args } if args.len() > 1 => {
+                args.reverse();
+                wrong.push(Expr::Generic { id, types, args });
+            }
+            Expr::Items { mut items, tail } => {
+                let all = items.clone();
+                if let Some(last) = items.pop() {
+                    wrong.push(Expr::Items { items, tail });
+                    if all.len() > 1 {
+                        wrong.push(Expr::Items { items: all.into_iter().rev().collect(), tail });
+                    }
+                    wrong.push(Expr::Items { items: vec![last, last, last, last], tail });
+                }
+            }
+            Expr::Pair { first, rest } => wrong.push(Expr::Pair { first: rest, rest: first }),
+            Expr::Half { value, rest } => {
+                wrong.push(Expr::Half { value, rest: !rest });
+                // This leaves out a step.
+                wrong.push(Expr::Widen(value));
+            }
             _ => {}
         }
         // Any other step in its place is wrong too, unless it does the same.
@@ -90,7 +122,7 @@ impl Code {
     fn text(&self, mut code: CodeId) -> String {
         loop {
             code = match self.expr(code) {
-                Expr::Widen(inner) | Expr::Narrow { value: inner, .. } => *inner,
+                Expr::Widen(inner) | Expr::Convert(inner) | Expr::Narrow { value: inner, .. } | Expr::NarrowList { value: inner, .. } => *inner,
                 Expr::Then { first, second } if matches!(self.expr(*second), Expr::Literal(Lit::Void)) => *first,
                 Expr::Call { callee, args } if args.is_empty() => match self.branch(*callee) {
                     Some(branch) => branch,
@@ -124,6 +156,10 @@ impl Code {
         None
     }
 
+    fn is_cast(&self, code: CodeId) -> bool {
+        matches!(self.expr(code), Expr::Widen(_) | Expr::Convert(_) | Expr::Narrow { .. } | Expr::NarrowList { .. })
+    }
+
     /// Adds the steps that `code` runs to `steps`.
     fn reachable(&self, code: CodeId, steps: &mut Vec<CodeId>) {
         if steps.contains(&code) {
@@ -148,16 +184,22 @@ impl Code {
                 }
                 parts
             }
-            Expr::SetLocal(_, value) | Expr::SetGlobal(_, value) | Expr::Widen(value) | Expr::IsNil { value } => vec![value],
+            Expr::SetLocal(_, value) | Expr::SetGlobal(_, value) | Expr::Widen(value) | Expr::Convert(value) | Expr::IsNil { value } => vec![value],
             Expr::Lambda { body, .. } => vec![body],
             Expr::Call { callee, mut args } | Expr::CallAny { callee, mut args } => {
                 args.push(callee);
                 args
             }
             Expr::Number { left, right, .. } => vec![left, right],
-            Expr::Builtin { args, .. } => args,
+            Expr::Builtin { args, .. } | Expr::Generic { args, .. } => args,
+            Expr::Items { mut items, tail } => {
+                items.extend(tail);
+                items
+            }
+            Expr::Pair { first, rest } => vec![first, rest],
             Expr::Make { fields, .. } => fields,
             Expr::Field { value, .. } | Expr::IsStruct { value, .. } | Expr::IsBase { value, .. } | Expr::Narrow { value, .. } => vec![value],
+            Expr::Half { value, .. } | Expr::IsPair { value, .. } | Expr::TestList { value, .. } | Expr::NarrowList { value, .. } => vec![value],
             Expr::SetField { value, new, .. } => vec![value, new],
         }
     }
@@ -178,7 +220,7 @@ fn every_damaged_step_is_noticed() {
         }
         for step in &steps {
             // Casts change nothing, so a step may be replaced by a cast of itself.
-            if matches!(done.code.expr(*step), Expr::Widen(_) | Expr::Narrow { .. }) {
+            if done.code.is_cast(*step) {
                 continue;
             }
             let mut others = Vec::new();
@@ -186,7 +228,7 @@ fn every_damaged_step_is_noticed() {
                 // A step cannot contain itself.
                 let mut inside = Vec::new();
                 done.code.reachable(*other, &mut inside);
-                if !inside.contains(step) && !matches!(done.code.expr(*other), Expr::Widen(_) | Expr::Narrow { .. }) {
+                if !inside.contains(step) && !done.code.is_cast(*other) {
                     others.push(*other);
                 }
             }

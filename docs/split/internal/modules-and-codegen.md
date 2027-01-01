@@ -65,7 +65,7 @@ Every region charges `work_per_fuel` (**1,024** work units) at its entry, and ev
 
 ### Known Callees & Native Leaf Calls
 
-When the compiler statically knows the exact closure being called (e.g., local `Inst::Closures`, self-recursion, or an upvalue known to always capture a specific closure):
+When the compiler statically knows the exact closure being called (e.g., local `Inst::Closures`, self-recursion, an upvalue known to always capture a specific closure, or a [top-level procedure](#calls-between-top-level-procedures)):
 1. It picks the matching clause statically (matching `gcc_call_target`). If that clause takes fixed positional parameters (`<= params_max`, no rest list), it emits a direct `return_call` passing the closure as `this` (and `Value::UNSUPPLIED` for omitted optionals).
 2. **Native variants:** A function or clause qualifies as **native** if it is a single loop-free region containing no continuation calls, no guards, and no control requests other than `raise`. If a known call site calls it in non-tail position, or if it takes exactly `<= params_max` arguments, the module emits a **native variant** (same Wasm signature). A known call site invokes it with a plain Wasm `call`:
    - Charges its bounded work at entry (clamping to `0` without pausing — the caller's next charge pauses instead).
@@ -73,6 +73,16 @@ When the compiler statically knows the exact closure being called (e.g., local `
    - To raise: returns `ERROR_SENTINEL`. If the last-error word is `i32::MAX` (`NATIVE_RAISE`), the caller raises `Window.value` in its own guard; otherwise the caller passes the status to `gcc_raise_fault`.
 3. **One body:** the entry of a function with a native variant is a small function that calls the variant and returns the value into the top record, or raises there.
 4. **Calls of unknown procedures** find the variant through the table index of the closure's function or clause. The variants of functions and clauses that take exactly `<= params_max` arguments have slots of their own at the end of the form's slots in `env.table`. In the sites vector, the item of such a slot is the number of its function, a fixnum. From these, `gcc_add_sites` fills the list at `Window.natives`. A bytecode function that is compiled later gets its item when the code is installed, so its existing closures use the variant too. See [Dynamic Call Dispatch](calling-convention-and-control.md#dynamic-call-dispatch).
+
+#### Calls Between Top-Level Procedures
+
+`(define (f x) ...)` stores a closure in a module variable. A call `(f 1)` in the same module goes straight to the code of `f` if all of this holds:
+
+- No code of the module assigns `f` with `set!`.
+- The form that defines `f` is already compiled, into the same Wasm module. Forms compile callees first, so this only fails for some calls between procedures that call each other, and in modules with more than one Wasm module of code.
+- The clause that takes the arguments has no rest list.
+
+The caller still reads the variable. It passes the closure on as `this`, and a call that runs before the definition raises `unbound`. Code that `Auto` compiles from bytecode calls through the closure, as for an unknown procedure.
 
 ---
 

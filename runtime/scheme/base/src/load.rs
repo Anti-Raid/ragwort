@@ -1,8 +1,8 @@
 //! Loads a module from its Scheme files.
 //!
 //! Every form is read and declared first. Then the forms are lowered in source order. A form that reads none of the module's
-//! variables defined by other forms compiles at once. The others wait until every form is lowered: the module's assignments are
-//! all known then, so calls of its procedures that no form assigns are inlined without a guard. They compile by strongly connected
+//! variables compiles at once. The others wait until every form is lowered: the module's assignments are
+//! all known then, so calls of its procedures that no form assigns are inlined without a guard, or go straight to the callee's code. They compile by strongly connected
 //! components of their reads, callees first, so a procedure's template exists before its callers compile, wherever it is defined.
 //! The forms still run in source order.
 //!
@@ -164,8 +164,8 @@ impl Load {
                 continue;
             }
             let mut reads = Vec::new();
-            expander.builder().forms_read(mc, index, form.core(), &mut reads)?;
-            if reads.is_empty() {
+            let reads_own = expander.builder().forms_read(mc, index, form.core(), &mut reads)?;
+            if reads.is_empty() && !reads_own {
                 order.compiled[position] = Some(expander.builder().compile(mc, index, form)?);
             } else {
                 order.held.push(Held { index, form, file: file_index, reads });

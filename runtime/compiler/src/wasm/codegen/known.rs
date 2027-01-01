@@ -7,12 +7,16 @@
 //! clauses, or when it is an upvalue that every closure that runs the function captures from a known value of the same
 //! function. The clauses of a `case-lambda` share its closure, so each gets the upvalues that the closure captures.
 //! Upvalues are found by a fixed point over the program, from "never captured" down to "unknown".
+//!
+//! The value of a module variable is known too if the form that defines it, this one or an earlier one in the same Wasm module, stores a closure that it
+//! makes, and no code assigns the variable afterwards. A call still reads the variable, for the closure that the callee takes as `this`, and because the variable may
+//! not be defined yet.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::passes::CompileError;
 use crate::passes::l5::{Captured, End, Function, Inst, Program, Val};
-use crate::passes::Prim;
+use crate::passes::{Prim, SlotOp};
 use crate::front::Request;
 use ragwort_common_types::gc::Mutation;
 use ragwort_wasm_layout::PARAMS_MAX;
@@ -67,6 +71,29 @@ impl Takes {
     }
 }
 
+/// The code of a function of an earlier form in the same Wasm module. Both functions are counted from the module's first own one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Code {
+    pub entry: u32,
+    /// The native variant.
+    pub native: Option<u32>,
+}
+
+/// The procedure that an earlier form stores in a module variable: the clauses that a call can run, in order.
+#[derive(Clone)]
+pub(super) struct Defined {
+    clauses: Vec<(Takes, Code)>,
+}
+
+/// The function that a call runs directly.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Callee {
+    /// A function of this form.
+    Own(u32),
+    /// One of an earlier form.
+    Earlier(Code),
+}
+
 pub(super) struct Known {
     /// For each function, the function whose closure each known value of it is, by value.
     values: Vec<HashMap<u32, u32>>,
@@ -76,11 +103,18 @@ pub(super) struct Known {
     takes: Vec<Takes>,
     /// Whether each function is native: its code makes no continuation call, so it runs to its return or raise.
     native: Vec<bool>,
+    /// For each function, the variable that each value was read from, if an earlier form defines it as a procedure.
+    read: Vec<HashMap<u32, u32>>,
+    /// The procedures in those variables.
+    earlier: HashMap<u32, Defined>,
+    /// The function of this form that it stores in each variable.
+    stored: HashMap<u32, u32>,
 }
 
 impl Known {
-    /// Finds the known values of `program`. Each sweep of the fixed point charges compile work for each instruction.
-    pub(super) fn of(mc: &Mutation<'_>, program: &Program<'_, '_>) -> Result<Known, CompileError> {
+    /// Finds the known values of `program`. No code assigns the module variables `fixed` after their definition, and `defined` holds the procedures that earlier
+    /// forms of the Wasm module store in such variables. Each sweep of the fixed point charges compile work for each instruction.
+    pub(super) fn of(mc: &Mutation<'_>, program: &Program<'_, '_>, fixed: &HashSet<u32>, defined: &HashMap<u32, Defined>) -> Result<Known, CompileError> {
         let functions = program.functions.as_slice();
         let count = functions.len();
         let clauses: Vec<Vec<u32>> = (0..count as u32)
@@ -96,12 +130,30 @@ impl Known {
             }
         }
         let sweep = insts.saturating_add(count as u64).saturating_mul(SWEEP_WORK);
+        mc.spend_work(sweep)?;
+        // An earlier form can be compiled before it is known which variables are assigned, so all are noted.
+        let stored = stored(functions);
+        let own: HashMap<u32, u32> = stored.iter().filter(|(slot, _)| fixed.contains(slot)).map(|(&slot, &function)| (slot, function)).collect();
+        let mut read = Vec::with_capacity(count);
+        let mut earlier = HashMap::new();
+        for function in functions {
+            let mut slots = HashMap::new();
+            for (dst, slot) in reads_of(function) {
+                if fixed.contains(&slot)
+                    && let Some(procedure) = defined.get(&slot)
+                {
+                    slots.insert(dst.0, slot);
+                    earlier.entry(slot).or_insert_with(|| procedure.clone());
+                }
+            }
+            read.push(slots);
+        }
         let mut upvalues: Vec<Vec<Fact>> = functions.iter().map(|function| vec![Fact::Unseen; function.upvalues as usize]).collect();
         loop {
             mc.spend_work(sweep)?;
             let mut changed = false;
             for (index, function) in functions.iter().enumerate() {
-                let values = values_of(function, owners[index], &upvalues[index]);
+                let values = values_of(function, owners[index], &upvalues[index], &own);
                 for block in function.blocks.iter() {
                     for inst in block.insts.iter() {
                         let Inst::Closures { codes, .. } = inst else { continue };
@@ -130,13 +182,13 @@ impl Known {
                 break;
             }
         }
-        let values = functions.iter().enumerate().map(|(index, function)| values_of(function, owners[index], &upvalues[index])).collect();
+        let values = functions.iter().enumerate().map(|(index, function)| values_of(function, owners[index], &upvalues[index], &own)).collect();
         let native = functions
             .iter()
             .enumerate()
             .map(|(index, function)| index + 1 != count && !takes[index].listed() && may_be_native(function))
             .collect();
-        Ok(Known { values, clauses, takes, native })
+        Ok(Known { values, clauses, takes, native, read, earlier, stored })
     }
 
     /// Keeps function `index` native only if `flow`, its flow, is one region with no loop: then its work is bounded.
@@ -159,19 +211,48 @@ impl Known {
     /// Returns the function that a call of `f` with `count` arguments in function `index` runs directly, with the count of
     /// its positional parameters: the clause that the call picks, if that clause takes the arguments as parameters. `None`
     /// if the call goes through [`crate::wasm::Convention::call_procedure`].
-    pub(super) fn direct(&self, index: usize, f: Val, count: usize) -> Option<(u32, usize)> {
-        let procedure = *self.values[index].get(&f.0)?;
-        let clause = *self.clauses[procedure as usize].iter().find(|&&clause| self.takes[clause as usize].fits(count))?;
-        let takes = self.takes[clause as usize];
-        (!takes.listed()).then_some((clause, takes.positional))
+    pub(super) fn direct(&self, index: usize, f: Val, count: usize) -> Option<(Callee, usize)> {
+        let (takes, callee) = if let Some(&procedure) = self.values[index].get(&f.0) {
+            let clause = *self.clauses[procedure as usize].iter().find(|&&clause| self.takes[clause as usize].fits(count))?;
+            (self.takes[clause as usize], Callee::Own(clause))
+        } else {
+            let defined = self.earlier.get(self.read[index].get(&f.0)?)?;
+            let &(takes, code) = defined.clauses.iter().find(|(takes, _)| takes.fits(count))?;
+            (takes, Callee::Earlier(code))
+        };
+        if takes.listed() {
+            return None;
+        }
+        Some((callee, takes.positional))
+    }
+
+    /// Returns the procedures that this form stores in module variables. `code` holds the code of each function.
+    pub(super) fn defined(&self, code: &[Code]) -> Vec<(u32, Defined)> {
+        let mut found = Vec::with_capacity(self.stored.len());
+        for (&slot, &function) in &self.stored {
+            let mut clauses = Vec::new();
+            for &clause in &self.clauses[function as usize] {
+                clauses.push((self.takes[clause as usize], code[clause as usize]));
+            }
+            found.push((slot, Defined { clauses }));
+        }
+        found
     }
 
     /// Returns the native function that `inst`, a call in function `index`, runs with a plain Wasm `call`, with the count of
     /// its positional parameters.
-    pub(super) fn native_call(&self, index: usize, inst: &Inst<'_, '_>) -> Option<(u32, usize)> {
+    pub(super) fn native_call(&self, index: usize, inst: &Inst<'_, '_>) -> Option<(Callee, usize)> {
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return None };
         let (callee, positional) = self.direct(index, *f, args.len())?;
-        self.native[callee as usize].then_some((callee, positional))
+        let native = match callee {
+            Callee::Own(function) => self.native[function as usize],
+            Callee::Earlier(code) => code.native.is_some(),
+        };
+        if native {
+            Some((callee, positional))
+        } else {
+            None
+        }
     }
 }
 
@@ -207,9 +288,43 @@ fn owners(functions: &[Function<'_, '_>]) -> Vec<Option<u32>> {
     owners
 }
 
-/// Returns the known values of a function whose `this` is the closure of `owner`: that closure, the closures it makes, and
-/// its known upvalues.
-fn values_of(function: &Function<'_, '_>, owner: Option<u32>, upvalues: &[Fact]) -> HashMap<u32, u32> {
+/// Returns the values that `function` reads from module variables, each with its variable.
+fn reads_of(function: &Function<'_, '_>) -> Vec<(Val, u32)> {
+    let mut reads = Vec::new();
+    for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
+        if let Inst::Prim { dst, prim: Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), .. } = inst {
+            reads.push((*dst, *slot));
+        }
+    }
+    reads
+}
+
+/// Returns the function whose closure the program stores in each variable, if it stores to the variable in one place only.
+fn stored(functions: &[Function<'_, '_>]) -> HashMap<u32, u32> {
+    let mut stored: HashMap<u32, Option<u32>> = HashMap::new();
+    for function in functions {
+        let mut made = HashMap::new();
+        for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
+            match inst {
+                Inst::Closures { dsts, codes } => {
+                    for (dst, code) in dsts.iter().zip(codes.iter()) {
+                        made.insert(dst.0, code.function);
+                    }
+                }
+                Inst::Prim { prim: Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, slot), args, .. } => {
+                    let value = args.first().and_then(|value| made.get(&value.0)).copied();
+                    stored.entry(*slot).and_modify(|first| *first = None).or_insert(value);
+                }
+                _ => {}
+            }
+        }
+    }
+    stored.into_iter().filter_map(|(slot, function)| Some((slot, function?))).collect()
+}
+
+/// Returns the known values of a function whose `this` is the closure of `owner`: that closure, the closures it makes,
+/// its known upvalues, and what it reads from the module variables `own`, which hold closures of this form.
+fn values_of(function: &Function<'_, '_>, owner: Option<u32>, upvalues: &[Fact], own: &HashMap<u32, u32>) -> HashMap<u32, u32> {
     let mut values = HashMap::new();
     if let Some(owner) = owner {
         values.insert(function.this.0, owner);
@@ -225,6 +340,11 @@ fn values_of(function: &Function<'_, '_>, owner: Option<u32>, upvalues: &[Fact])
                 Inst::Upvalue(dst, upvalue) => {
                     if let Some(&Fact::Is(known)) = upvalues.get(*upvalue as usize) {
                         values.insert(dst.0, known);
+                    }
+                }
+                Inst::Prim { dst, prim: Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), .. } => {
+                    if let Some(&function) = own.get(slot) {
+                        values.insert(dst.0, function);
                     }
                 }
                 _ => {}

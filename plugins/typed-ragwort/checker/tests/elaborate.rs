@@ -190,6 +190,18 @@ fn the_types_of_the_numbers_pick_the_arithmetic() {
     ] {
         assert_eq!(rows(source), expected, "{source}");
     }
+    accept(&[
+        "(define: (f [x Int] [y Int]) -> Int (+ (quotient x y) (modulo x 2) (add1 x) (abs y) (max x y 3)))",
+        "(define: (f [x Float]) -> Float (+ (floor x) (abs x) (max x 1.0) (square x)))",
+        "(define: (f [x Int] [y Float]) -> Number (max x y))",
+        "(define: (f [x Int]) -> Float (exact->inexact x)) (define: (g [x Float]) -> Number (inexact->exact x))",
+        "(define: (f [x Int]) -> Bool (and (even? x) (zero? x) (< 1 x 9)))",
+    ]);
+    refuse(&[
+        ("(define: (f [x Int] [y Float]) -> Float (max x y))", "expected `Float`, got `Number`"),
+        ("(define: (f [x Int]) -> Bool (even? \"a\"))", "takes numbers"),
+        ("(define: (f [x Int]) -> Int (abs \"a\"))", "takes numbers"),
+    ]);
 }
 
 /// Elaborates `source` on a thread with the stack of a main program. An optimized build needs far less.
