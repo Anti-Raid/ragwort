@@ -73,7 +73,7 @@ impl Definitions {
             problems.push(self.as_problem(failure, Self::first_type(module)));
             return Err(Problems(problems));
         }
-        if let Err(failure) = self.define_calls(module) {
+        if let Err(failure) = self.define_calls(module).and_then(|()| self.define_wholes(module)).and_then(|()| self.define_receivers(module)) {
             problems.push(self.as_problem(failure, Span::default()));
             return Err(Problems(problems));
         }
@@ -164,7 +164,13 @@ impl Definitions {
                 let ty = self.written(&inside, inner)?;
                 self.generalized(ty, vars.len(), sort)
             }
-            TypeExprKind::Values(_) => Err(self.unsupported("the type `Values`", ty.span)),
+            TypeExprKind::Values(items) => match items.as_slice() {
+                [only] => self.written(scope, only),
+                _ => {
+                    let values = self.written_result(scope, ty)?;
+                    Err(self.problem("several-values", &[("type", self.show(scope, values))], ty.span).into())
+                }
+            },
         }
     }
 
@@ -214,7 +220,7 @@ impl Definitions {
             domains.push(ty);
             inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
         }
-        let result = self.written(&inside, &signature.ret)?;
+        let result = self.written_result(&inside, &signature.ret)?;
         let mut ty = self.add(Term::Ret(Mode::Prog, result))?;
         for domain in domains.into_iter().rev() {
             ty = self.add(Term::Pi(Count::Many, domain, ty))?;
@@ -524,7 +530,7 @@ impl Definitions {
             domains.push((Count::Many, ty));
             inside = self.extend(&inside, "", Entry::plain(Count::Many, ty))?;
         }
-        let result = self.written(&inside, ret)?;
+        let result = self.written_result(&inside, ret)?;
         let mut ty = self.add(Term::Ret(Mode::Prog, result))?;
         for (count, domain) in domains.into_iter().rev() {
             ty = self.add(Term::Pi(count, domain, ty))?;
@@ -536,6 +542,7 @@ impl Definitions {
     fn program_item(&mut self, module: &Module, item: &Item) -> Elab<Option<TermId>> {
         let scope = self.scope.clone();
         match item {
+            Item::Define { value, .. } if matches!(module.term(*value), term::Term::Unset) => Ok(None),
             Item::Define { global, value, span, .. } => {
                 let Some(Global::Variable(level)) = self.globals[global.0 as usize] else { return Ok(None) };
                 let variable = self.variable(&scope, level)?;
@@ -735,7 +742,8 @@ impl Definitions {
                 }
                 self.matching(scope, Code::Term(module, *value), &sources, hint, span)
             }
-            term::Term::Receive { .. } => Err(self.unsupported("several values", span)),
+            term::Term::Unset => Err(self.unsupported("a variable without a value", span)),
+            term::Term::Receive { vars, values, body } => self.receive(scope, module, vars, *values, *body, hint),
             term::Term::CaseLambda(lambdas) => match lambdas.as_slice() {
                 [lambda] => self.procedure(scope, module, lambda, hint, span),
                 _ => self.clauses(scope, module, lambdas, hint, span),
@@ -954,12 +962,17 @@ impl Definitions {
 
     /// Returns a library procedure as a value. An overloaded one gets the type that is expected.
     fn builtin_value(&mut self, scope: &Scope, name: &str, hint: Option<TermId>, span: Span) -> Elab<Typed> {
+        if let (Some(hint), true) = (hint, self.takes_its_type(name))
+            && let Some(value) = self.as_procedure(scope, name, hint, span)?
+        {
+            return Ok(value);
+        }
         let Some(Name::Overload(overload)) = self.names.get(name).cloned() else {
             let value = self.named(scope, name, span)?;
             return self.instantiated(scope, value, hint);
         };
         if let Some(hint) = hint {
-            for alternative in &overload.alternatives {
+            for alternative in overload.alternatives.iter().chain(&overload.whole) {
                 let before = self.holes.clone();
                 let value = self.named(scope, alternative, span)?;
                 let value = self.instantiated(scope, value, Some(hint))?;
@@ -999,10 +1012,11 @@ impl Definitions {
             }
             None => self.infer(scope, code, None)?,
         };
+        self.require_one(scope, value, code.span())?;
         Ok(Typed { term: self.resolve(value.term, scope.depth)?, ty: self.resolve(value.ty, scope.depth)?, mode: value.mode })
     }
 
-    fn let_bindings(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+    pub(super) fn let_bindings(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
         let mut values = Vec::with_capacity(bindings.len());
         for binding in bindings {
             values.push(self.bound_value(scope, module, binding)?);
@@ -1038,6 +1052,8 @@ impl Definitions {
             };
             let ty = match written {
                 Some(ty) => ty,
+                // Its one `set!` says what it is.
+                None if matches!(module.term(binding.value), term::Term::Unset) => self.hole(&inside)?,
                 None if module.vars[binding.var.0 as usize].assigned => self.add(Term::Base(Base::Any))?,
                 None => self.hole(&inside)?,
             };
@@ -1048,6 +1064,9 @@ impl Definitions {
         let mut steps = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let Some(level) = Self::level_of(&inside, binding.var) else { continue };
+            if matches!(module.term(binding.value), term::Term::Unset) {
+                continue;
+            }
             let variable = self.variable(&inside, level)?;
             steps.push((self.assign(&inside, variable, Code::Term(module, binding.value))?, false));
             inside = self.extend(&inside, "", Entry::plain(Count::Many, void))?;
@@ -1092,7 +1111,7 @@ impl Definitions {
         }
         let result = match self.below(hint, scope, 0)? {
             Some(hint) => hint,
-            None => self.hole(scope)?,
+            None => self.result_hole(scope)?,
         };
         let mut params = Vec::with_capacity(bindings.len());
         for (index, value) in (0..).zip(&values) {
@@ -1120,7 +1139,7 @@ impl Definitions {
     }
 
     /// Moves a type below more variables. An open hole stays as it is, since it says itself where it stands.
-    fn shifted_result(&mut self, ty: TermId, scope: &Scope, by: u32) -> Elab<TermId> {
+    pub(super) fn shifted_result(&mut self, ty: TermId, scope: &Scope, by: u32) -> Elab<TermId> {
         let ty = self.resolve(ty, scope.depth)?;
         Ok(self.kernel.store.shift(ty, by)?)
     }
@@ -1267,7 +1286,7 @@ impl Definitions {
             (ending, result) = (Some(mode), Some(ty));
         }
         if let Some(ret) = &lambda.ret {
-            result = Some(self.written(&inside, ret)?);
+            result = Some(self.written_result(&inside, ret)?);
         }
         let vars: Vec<VarId> = lambda.params.iter().chain(&lambda.rest).map(|param| param.var).collect();
         let body = Code::Term(module, lambda.body);
@@ -1293,10 +1312,25 @@ impl Definitions {
         match module.term(argument) {
             term::Term::Lambda(lambda) => lambda.params.iter().any(|param| param.ty.is_none()),
             term::Term::CaseLambda(lambdas) => lambdas.iter().any(|lambda| lambda.params.iter().any(|param| param.ty.is_none())),
-            term::Term::Builtin(name) => matches!(self.names.get(name), Some(Name::Overload(_))),
+            term::Term::Builtin(name) => self.takes_its_type(name) || matches!(self.names.get(name), Some(Name::Overload(_))),
             term::Term::Global(global) => self.global_test(global.0).is_some(),
             _ => false,
         }
+    }
+
+    pub(super) fn arguments<'m>(&mut self, scope: &Scope, module: &'m Module, arguments: &[term::TermId]) -> Elab<Vec<Argument<'m>>> {
+        let mut list = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            let code = Code::Term(module, *argument);
+            list.push(if self.waits(module, *argument) {
+                Argument::Later(code)
+            } else {
+                let value = self.infer(scope, code, None)?;
+                self.require_one(scope, value, code.span())?;
+                Argument::Ready(value, code.span(), Some(code))
+            });
+        }
+        Ok(list)
     }
 
     fn call(&mut self, scope: &Scope, module: &Module, callee: term::TermId, arguments: &[term::TermId], hint: Option<TermId>, span: Span) -> Elab<Typed> {
@@ -1307,19 +1341,11 @@ impl Definitions {
         };
         if let Some(name) = &builtin
             && let Some(form) = self.special(name).map(str::to_string)
-            && let Some(value) = self.special_call(scope, module, &form, arguments, span)?
+            && let Some(value) = self.special_call(scope, module, &form, arguments, hint, span)?
         {
             return Ok(value);
         }
-        let mut list = Vec::with_capacity(arguments.len());
-        for argument in arguments {
-            let code = Code::Term(module, *argument);
-            list.push(if self.waits(module, *argument) {
-                Argument::Later(code)
-            } else {
-                Argument::Ready(self.infer(scope, code, None)?, code.span(), Some(code))
-            });
-        }
+        let list = self.arguments(scope, module, arguments)?;
         if let Some(name) = builtin {
             if let Some(Name::Overload(overload)) = self.names.get(&name).cloned() {
                 return self.overloaded(scope, &name, &overload, &list, hint, span);
@@ -1340,10 +1366,12 @@ impl Definitions {
     }
 
     /// Returns a call of a procedure that the language handles itself, or nothing if these arguments need no special treatment.
-    fn special_call(&mut self, scope: &Scope, module: &Module, form: &str, arguments: &[term::TermId], span: Span) -> Elab<Option<Typed>> {
+    fn special_call(&mut self, scope: &Scope, module: &Module, form: &str, arguments: &[term::TermId], hint: Option<TermId>, span: Span) -> Elab<Option<Typed>> {
         let (table, key, new) = match (form, arguments) {
             ("field", [table, key]) => (*table, *key, None),
             ("set-field", [table, key, new]) => (*table, *key, Some(*new)),
+            ("values", _) => return Ok(Some(self.several(scope, module, arguments, hint, span)?)),
+            ("receive", [producer, consumer]) => return Ok(Some(self.receive_with(scope, module, *producer, *consumer, hint, span)?)),
             ("unsupported", _) => return Err(self.unsupported("this procedure", span)),
             _ => return Ok(None),
         };

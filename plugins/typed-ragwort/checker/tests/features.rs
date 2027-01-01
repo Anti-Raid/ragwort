@@ -17,12 +17,10 @@ fn deep_types_that_do_not_fit_take_few_steps() {
     assert!(confirm(&format!("(define: (f [p {from}]) -> {to} p)")).is_err());
 }
 
-/// Several values are never taken for one, and types do not know the answers of tests whose values have several forms.
+/// Types do not know the answers of tests whose values have several forms.
 #[test]
 fn what_is_not_known_is_not_used() {
     for (program, message) in [
-        ("(define: (f) -> Any (values 1 2))", "not supported yet"),
-        ("(define: (f [b Bool]) -> Any (let ((x (if b (values 1 2) #nil))) x))", "not supported yet"),
         ("(define: (f [x Any]) -> Int (match x ((P a) 1)))", "is not a variant"),
         ("(struct: P ([a Int])) (define: (f [x Any]) -> Int (match x ((P a) a)))", "non-exhaustive"),
     ] {

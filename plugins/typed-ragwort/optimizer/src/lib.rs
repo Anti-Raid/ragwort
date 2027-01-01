@@ -7,6 +7,7 @@
 
 mod cache;
 mod danger;
+mod early;
 mod known;
 mod session;
 mod translate;

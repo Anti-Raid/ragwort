@@ -16,6 +16,8 @@ fn typed_code_runs_as_if_it_had_no_types() {
         // The function of one parameter `f`, and a variable `f` with a type.
         ("(define: (f [x Int]) x) (define: [g (List Int)] '(1)) (list (f 1) g)", "(1 (1))"),
         ("(define: (f) -> Int 5) (f)", "5"),
+        ("(define-values: ([a Int] b [c Int?]) (values 1 2 3)) (define-values: ([d Int] . #^(type Int) e) (values 1 2 3)) (define-values: all (values 4 5)) (list a b c d e all)", "(1 2 3 1 (2 3) (4 5))"),
+        ("(define: (f) -> Int (define-values: ([a Int] [b Int]) (values 1 2)) (set! a 5) (- a b)) (f)", "3"),
         ("(define: ((add [a Int]) [b Int]) -> Int (+ a b)) ((add 1) 2)", "3"),
         // A default stays one, with a type or without.
         ("(define: (f [x Int] [y Int 10] [z 20]) -> Int (+ x y z)) (list (f 1) (f 1 2) (f 1 2 3))", "(31 23 6)"),

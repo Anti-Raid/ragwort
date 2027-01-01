@@ -186,16 +186,6 @@ fn a_type_variable_is_one_type_in_all_arguments() {
 }
 
 #[test]
-fn several_values_are_no_value() {
-    rejects(&[
-        ("(define: (f) -> Any (let ((x (values 1 2))) x))", "not supported yet: this procedure"),
-        ("(define: (f) -> Any (list (values 1 2)))", "not supported yet: this procedure"),
-        ("(define: (f) -> Any (values 1 2))", "not supported yet: this procedure"),
-        ("(define: (f) -> Int (let-values (((a b) (values 1 2 3))) a))", "not supported yet: several values"),
-    ]);
-}
-
-#[test]
 fn a_letrec_variable_of_unknown_type_is_any_to_earlier_values() {
     rejects(&[(
         "(define: (f) -> Int (define (g) (h 1)) (define (h x) (lambda ([y Int]) y)) (g) 1)",
@@ -225,21 +215,6 @@ fn a_procedure_takes_all_calls_that_its_type_allows() {
         (
             "(define: (f [g (case-> ((Int) -> Int) ((Int Int) -> String))]) -> Int ((the (-> (Int Int) Int) g) 1 2))",
             "expected `(-> (Int Int) Int)`, got `(case-> ((Int) -> Int) ((Int Int) -> String))`",
-        ),
-    ]);
-}
-
-#[test]
-fn several_values_never_mix_with_one() {
-    rejects(&[
-        ("(define: (f [b Bool]) -> Any (let ((x (if b (values 1 2) #nil))) x))", "not supported yet: this procedure"),
-        (
-            "(define: (f [b Bool]) -> Int (let-values (((x y) (if b (values 1 2) (values \"a\" 2)))) x))",
-            "not supported yet: several values",
-        ),
-        (
-            "(define: (f [b Bool]) -> Int (let-values (((x y) (if b (values 1 2) 3))) x))",
-            "not supported yet: several values",
         ),
     ]);
 }

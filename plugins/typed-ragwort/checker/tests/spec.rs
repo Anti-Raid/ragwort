@@ -338,8 +338,7 @@ fn first_class_typed_payload_algebraic_effects_with_generics() {
 
 #[test]
 fn several_values() {
-    // The checker does not know several values yet.
-    assert_err_contains(
+    assert_ok(
         r#"
         (define: (swap [a Int] [b String]) -> (Values String Int)
           (values b a))
@@ -348,15 +347,13 @@ fn several_values() {
           (let-values ([(s n) (swap 42 "hi")])
             (+ n (string-length s))))
         "#,
-        "not supported yet: the type `Values`",
     );
-
-    assert_err_contains(
+    // Untyped code gets two `Int`s, which it cannot break.
+    assert_ok(
         r#"
         (define: (pair-vals [x Any]) -> (Values Int Int) (values 1 2))
-        (define (bad y) (pair-vals y))
+        (define (good y) (pair-vals y))
         "#,
-        "not supported yet: the type `Values`",
     );
 }
 

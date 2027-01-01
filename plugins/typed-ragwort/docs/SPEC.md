@@ -51,7 +51,7 @@ T ::= Prim
     | (Coro Ret)                                  -- raw coroutine (yields/resumes Any, returns Ret)
     | (-> (P1 ... Pn) R)                          -- procedure (optionally with #:opt / #:rest)
     | (case-> ((P1 ...) -> R1) ...)               -- arity-dispatched procedure (`case-lambda`)
-    | (Values T1 ... Tn)                          -- multiple return values (n != 1; 1 value is just T)
+    | (Values T1 ... Tn)                          -- multiple return values, only as the result of a procedure (n != 1; 1 value is just T)
     | (Nullable T)                                -- T or Nil  ((Nullable (Nullable T)) = (Nullable T)). The rules below write T? for it
     | Any                                         -- dynamic top type
     | Never                                       -- bottom type (raise, unhandled effect, loop)
@@ -102,7 +102,7 @@ AnySafe(Never)                     = true
 AnySafe(Any)                       = true
 AnySafe(T?)                        = AnySafe(T)
 AnySafe(a)                         = false                         -- generic type vars cannot upcast to Any
-AnySafe((Values T1 ... Tn))        = false   (for n ≠ 1)           -- multi-value cannot upcast to 1-value Any
+AnySafe((Values T1 ... Tn))        = AnySafe(T1) ∧ ... ∧ AnySafe(Tn) -- only as the result of a procedure: several values themselves never upcast to Any
 
 -- Immutable containers: safe iff elements cannot smuggle typed-param functions or mutable typed slots
 AnySafe((List T))                  = AnySafe(T)
@@ -248,6 +248,7 @@ Checking runs on the **front-end typed AST before `match` desugaring**, with `Sy
 - **Top-level expressions that use a definition which is not `AnySafe`**, such as `(display (fast 3))`, are checked as typed code.
 - **`(declare f T)`** gives a type to a `define` of the same module, which is then checked against `T` like a `define:`. A `declare` without a definition is an error.
 - **Typed `(define: (f [x1 P1] ...) -> R body)` / `(define: [x T] expr)`:** strictly checked using all rules in Section 5. Only a `lambda` can have a `forall` type.
+- **`(define-values: ([x1 T1] ...) expr)`:** the same for several values. A name without a type gets that of its value. Code that runs before the variables have their values must not mention them.
 - **Optional `(rg/typed)` file directive:** treats every plain `define` in that file as `define:`.
 - **Mutable container constructors (inside `define:`):** `(vector e1 ...)`, `(box e)`, and `(table k1 v1 ...)` synthesize `(Vector Any)` / `(Box Any)` / `(Table Any Any)` in synth mode (requiring elements `⇐ Any`), and check against `(Vector T)` / `(Box T)` / `(Table K V)` in check mode (e.g. `(let (([v (Vector Int)] (vector 1 2))) ...)`).
 - *(Runtime invariant for `letrec`: reading an uninitialized `letrec` binding must raise a runtime error (`Never <: T`), never return a raw sentinel value.)*
@@ -423,6 +424,7 @@ Where `diff(T?, Nil) = T`, `diff(T?, T) = Nil`, and for an `enum` `E`, `diff` su
 - `(rg/guard (err handler) body)`: checks `body ⇒ T1`, `Γ, err : Any ⊢ handler ⇒ T2`, returns `T1 ⊔ T2`.
 - `(values e1 ... en)`: synthesizes `(Values T1 ... Tn)` (single `(values e)` is just `T1`).
 - `(let-values ([(x1 ... xn) e]) body)`: requires `e ⇒ (Values T1 ... Tn)` (or `Any`, binding each `xi : Any` with runtime value-count check).
+- `(call-with-values producer consumer)`: calls `consumer` with arguments of the types `T1 ... Tn`. A consumer with a rest parameter works too. If the result of the producer is `Any` and the code does not show how many values the consumer takes, the result of the call is an `Any`.
 - `call/cc` / `call/ec`: `(forall (a) (-> ((-> ((-> (a) Never)) a)) a))`.
 - Named `let`: a loop variable has its written type, else that of its first value. The loop has the expected type, else that of its results; a loop whose result is used inside itself before one is known needs `(the T (let loop ...))`.
 - Raw `co/yield` / `(Coro Ret)`: `make-coroutine` returns `(Coro Any)`, since any code can resume the coroutine through `co/running`. `co/yield` has type `(-> (Any) Any)` (Level 0 — use `(Effect Req Res)` for typed yielding/resuming).

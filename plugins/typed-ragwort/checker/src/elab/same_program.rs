@@ -16,6 +16,7 @@ use ragwort_typekernel::{Base, Context, Count, Entry, Lit, Mode, NumOp, Place, P
 
 use super::clauses::Shape;
 use super::plain::{Binder, HandledArm, Made, Node, NodeId, Plain};
+use super::values::Taken;
 use super::{DataForm, Definitions, Global, Inline, Name, NativeForm};
 use crate::sexpr::{SExpr, SExprKind};
 use crate::term::{self, Binding, Dispatch, GlobalId, Item, Lambda, Literal, Module, Pattern, Problem, Range, TypeDecl, VarId};
@@ -61,6 +62,8 @@ pub(super) struct Comparison<'a> {
     /// The procedures that hold a branch.
     shared: HashMap<Binder, NodeId>,
     same: HashSet<(NodeId, NodeId)>,
+    /// The code of each consumer of a `call-with-values` in the source.
+    consumers: HashMap<NodeId, term::TermId>,
     /// The parts of procedures of the accepted program that untyped code can break.
     guarded: HashMap<NodeId, Vec<(usize, bool)>>,
     /// The procedures of the accepted program that take fewer arguments than the one that they call, and that untyped code could get.
@@ -128,7 +131,7 @@ impl<'a> Comparison<'a> {
             bools: HashSet::new(),
             pairs: HashMap::new(),
             shared: HashMap::new(),
-            same: HashSet::new(), guarded: HashMap::new(), separate: HashSet::new(),
+            same: HashSet::new(), consumers: HashMap::new(), guarded: HashMap::new(), separate: HashSet::new(),
         })
     }
 
@@ -137,7 +140,7 @@ impl<'a> Comparison<'a> {
         let mut forms = vec![Node::Library(name.to_string())];
         let mut names = vec![name];
         if let Some(Name::Overload(overload)) = definitions.names.get(name) {
-            names = overload.alternatives.iter().map(String::as_str).collect();
+            names = overload.alternatives.iter().chain(&overload.whole).map(String::as_str).collect();
         }
         for name in names {
             match definitions.names.get(name) {
@@ -208,6 +211,8 @@ impl<'a> Comparison<'a> {
                 }
                 Ok(())
             }
+            // A later `define-values` gives it its value, and the kernel's variable has none before.
+            (Item::Define { value, .. }, None) if matches!(self.module.term(*value), term::Term::Unset) => Ok(()),
             (Item::Define { .. }, None) | (_, Some(_)) => Err(DIFFERENT),
             (_, None) => Ok(()),
         }
@@ -274,6 +279,10 @@ impl<'a> Comparison<'a> {
                 }
                 let mut steps = Vec::with_capacity(bindings.len());
                 for binding in bindings {
+                    // The kernel's variable has no value before its first `set!` either.
+                    if matches!(module.term(binding.value), term::Term::Unset) {
+                        continue;
+                    }
                     let variable = self.source_local(binding.var)?;
                     let value = self.source_value(binding.value)?;
                     let step = self.plain.add(Node::Assign(variable, value))?;
@@ -335,8 +344,21 @@ impl<'a> Comparison<'a> {
                 }
                 self.plain.add(Node::Handle(body, read))
             }
+            term::Term::Receive { vars, values, body } => {
+                let value = self.source_value(*values)?;
+                if let [var] = vars.as_slice() {
+                    let assigned = self.module.vars[var.0 as usize].assigned;
+                    let binder = self.plain.bound(assigned);
+                    self.vars.insert(*var, binder);
+                    let body = self.source_value(*body)?;
+                    return self.plain.bind(binder, assigned, value, body);
+                }
+                let procedure = self.source_procedure(vars, *body)?;
+                let Node::Lambda(params, body) = self.plain.get(procedure).clone() else { return Err(DIFFERENT) };
+                self.plain.add(Node::Receive(params, None, value, body))
+            }
             // The elaborator does not support these.
-            term::Term::Receive { .. } | term::Term::Assert(..) | term::Term::Inst(..) => Err(DIFFERENT),
+            term::Term::Unset | term::Term::Assert(..) | term::Term::Inst(..) => Err(DIFFERENT),
         }
     }
 
@@ -560,6 +582,25 @@ impl<'a> Comparison<'a> {
             (Some("field" | "set-field"), _) => {
                 let arguments = self.source_values(arguments)?;
                 self.library_call(name, arguments)
+            }
+            (Some("values"), [only]) => self.source_value(*only),
+            (Some("values"), _) => {
+                let arguments = self.source_values(arguments)?;
+                self.plain.add(Node::Values(arguments))
+            }
+            (Some("receive"), [producer, consumer]) => {
+                let mut values = Vec::with_capacity(2);
+                let mut functions = Vec::with_capacity(2);
+                for function in [producer, consumer] {
+                    let value = self.source_value(*function)?;
+                    let binder = self.plain.bound(false);
+                    values.push((binder, false, value));
+                    functions.push(self.plain.add(Node::Local(binder))?);
+                }
+                self.consumers.insert(functions[1], *consumer);
+                let value = self.plain.call(functions[0], Vec::new())?;
+                let body = self.plain.add(Node::Pass(value, functions[1]))?;
+                self.bind_all(values, body)
             }
             _ => Err(DIFFERENT),
         }
@@ -968,6 +1009,10 @@ impl<'a> Comparison<'a> {
                 let variant = data.variants.get(ctor as usize).ok_or(DIFFERENT)?;
                 match (data.form, &variant.native) {
                     (DataForm::Clauses, _) => return self.kernel_clauses(context, number, term),
+                    (DataForm::Values, _) => {
+                        let parts = self.kernel_arguments(context, arguments)?;
+                        return self.plain.add(Node::Values(parts));
+                    }
                     (DataForm::Record, _) => {
                         let names = variant.fields.clone();
                         return self.struct_of(context, mode, &names, arguments);
@@ -1009,7 +1054,10 @@ impl<'a> Comparison<'a> {
         if takes_rest {
             // The runtime makes the list from the rest arguments.
             let list = arguments.pop().ok_or(DIFFERENT)?;
-            arguments.extend(self.plain.items(list)?.ok_or(DIFFERENT)?);
+            match self.plain.items(list)? {
+                Some(items) => arguments.extend(items),
+                None => arguments.push(self.plain.add(Node::Spread(list))?),
+            }
         }
         let call = self.plain.call(function, arguments)?;
         if gives_bool {
@@ -1135,11 +1183,15 @@ impl<'a> Comparison<'a> {
             }
             let node = self.kernel_value(context, value)?;
             parts.push(node);
-            // A procedure that gets a list and passes it on does not pass on the rest arguments.
-            origins.push(self.plain.passes_to(node).filter(|_| !is_rest));
+            // A procedure that gets a list and passes it on as one argument does not pass on the rest arguments.
+            origins.push(if is_rest {
+                self.plain.passes_rest_to(node)
+            } else {
+                self.plain.passes_to(node)
+            });
         }
         let Some(first) = origins.first().copied().flatten() else { return self.plain.add(Node::Clauses(shape, parts)) };
-        if origins.iter().any(|origin| *origin != Some(first)) || !matches!(self.plain.get(first), Node::Local(_)) {
+        if origins.iter().any(|origin| *origin != Some(first)) || !matches!(self.plain.get(first), Node::Local(_) | Node::Defined(_)) {
             // A part on its own would be the whole procedure in the new one.
             Self::require(!origins.iter().zip(&parts).any(|(origin, part)| *origin == Some(*part)))?;
             return self.plain.add(Node::Clauses(shape, parts));
@@ -1166,6 +1218,9 @@ impl<'a> Comparison<'a> {
         if matches!(data.form, DataForm::Enum | DataForm::Symbols) {
             return self.kernel_cases(context, number, value, cases);
         }
+        if data.form == DataForm::Values {
+            return self.kernel_receive(context, value, cases);
+        }
         Self::require(data.form == DataForm::Struct)?;
         let names = data.variants[0].fields.clone();
         let value = self.kernel_value(context, value)?;
@@ -1182,6 +1237,28 @@ impl<'a> Comparison<'a> {
         } else {
             Ok(body)
         }
+    }
+
+    /// A `match` on several values is a `let-values`, where the runtime also takes those of untyped code.
+    fn kernel_receive(&mut self, context: Context, value: TermId, cases: TermId) -> Made<NodeId> {
+        let mut value = self.bare(value);
+        let mut taken = None;
+        if let Term::App(_, function, arguments) = self.get(value)
+            && let Term::Var(index) = self.get(self.bare(function))
+            && let Some(level) = self.outer_level(index)
+            && let Some(found) = self.definitions.receivers.iter().find(|(_, receiver)| **receiver == level).map(|(taken, _)| *taken)
+        {
+            let Term::Arg(_, untyped, _) = self.get(arguments) else { return Err(DIFFERENT) };
+            value = untyped;
+            taken = Some(found);
+        }
+        let value = self.kernel_value(context, value)?;
+        let Term::Case(arm, rest) = self.get(cases) else { return Err(DIFFERENT) };
+        Self::require(matches!(self.get(rest), Term::Done))?;
+        let arm = self.kernel_lambda(context, arm, arm)?;
+        let Node::Lambda(params, body) = self.plain.get(arm).clone() else { return Err(DIFFERENT) };
+        Self::require(taken.is_none_or(|taken: Taken| taken.vars() == params.len()))?;
+        self.plain.add(Node::Receive(params, taken, value, body))
     }
 
     /// Returns what a `match` on an enum does for each variant. The part of each constructor is the matched value itself.
@@ -1261,6 +1338,10 @@ impl<'a> Comparison<'a> {
             (wanted, Node::Let { var, assigned: false, value, body }) if let Some(branch) = self.branch_of(&wanted, value) => {
                 self.shared.insert(var, branch);
                 Ok(Some((source, body)))
+            }
+            (Node::Library(name), Node::Lambda(params, body)) if self.definitions.takes_its_type(&name) => {
+                Self::require(self.is_library_body(&name, &params, body))?;
+                Ok(None)
             }
             // A value that is used as a procedure of a less generic type is a procedure that calls it.
             (Node::Library(_) | Node::Maker(_) | Node::IsStruct(_), Node::Lambda(..)) => Ok(Some((source, self.called_by(found)?))),
@@ -1344,6 +1425,50 @@ impl<'a> Comparison<'a> {
                 }
                 Ok(None)
             }
+            (Node::Values(values), Node::Values(found_values)) => {
+                Self::require(values.len() == found_values.len())?;
+                for (value, found) in values.into_iter().zip(found_values) {
+                    self.compare(value, found)?;
+                }
+                Ok(None)
+            }
+            // A conversion of each value
+            (wanted, Node::Receive(vars, None, value, body)) if self.gives_again(&vars, body) && !matches!(wanted, Node::Receive(ref vars, _, _, body) if self.gives_again(vars, body)) => {
+                Ok(Some((source, value)))
+            }
+            (Node::Receive(vars, _, value, body), Node::Receive(found_vars, taken, found_value, found_body)) => {
+                Self::require(vars.len() == found_vars.len() && taken.is_none_or(|taken| !taken.has_rest))?;
+                self.compare(value, found_value)?;
+                for (var, found) in vars.into_iter().zip(found_vars) {
+                    self.pair(var, found)?;
+                }
+                Ok(Some((body, found_body)))
+            }
+            (Node::Pass(value, consumer), Node::Receive(vars, taken, found_value, body)) => {
+                // The consumer is what checks the number of values, and it has to refuse every other one.
+                Self::require(taken.is_none_or(|taken| self.takes_only(consumer, taken)))?;
+                self.compare(value, found_value)?;
+                let Node::Call(function, mut arguments) = self.plain.get(body).clone() else { return Err(DIFFERENT) };
+                if taken.is_some_and(|taken| taken.has_rest) {
+                    let Some(Node::Spread(list)) = arguments.pop().map(|last| self.plain.get(last)) else { return Err(DIFFERENT) };
+                    arguments.push(*list);
+                }
+                Self::require(self.plain.are_locals(&arguments, &vars) && !vars.iter().any(|var| self.plain.is_local(function, *var)))?;
+                Ok(Some((consumer, function)))
+            }
+            // Both are untyped.
+            (Node::Pass(value, consumer), Node::Call(function, arguments)) if self.receive_name().is_some_and(|name| self.is_library(function, name)) => {
+                let (Node::Call(producer, none), [found_producer, found_consumer]) = (self.plain.get(value).clone(), arguments.as_slice()) else { return Err(DIFFERENT) };
+                Self::require(none.is_empty())?;
+                self.compare(producer, *found_producer)?;
+                Ok(Some((consumer, *found_consumer)))
+            }
+            // The producer returns one value.
+            (Node::Pass(value, consumer), Node::Call(function, arguments)) => {
+                let [argument] = *arguments.as_slice() else { return Err(DIFFERENT) };
+                self.compare(value, argument)?;
+                Ok(Some((consumer, function)))
+            }
             (Node::Clauses(shape, parts), Node::Clauses(found_shape, found_parts)) => {
                 Self::require(shape == found_shape && parts.len() == found_parts.len())?;
                 for (part, found) in parts.into_iter().zip(found_parts) {
@@ -1385,6 +1510,48 @@ impl<'a> Comparison<'a> {
                 Self::require(source == found && !matches!(wanted, Node::If(..)) && !matches!(got, Node::Library(_)))?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Returns whether the body of a `let-values` is its own values.
+    fn gives_again(&self, vars: &[Binder], body: NodeId) -> bool {
+        matches!(self.plain.get(body), Node::Values(values) if self.plain.are_locals(values, vars))
+    }
+
+    /// Returns whether a consumer in the source takes exactly this, and raises an error for any other number of values.
+    fn takes_only(&self, consumer: NodeId, taken: Taken) -> bool {
+        self.consumers.get(&consumer).is_some_and(|consumer| self.definitions.taken_by(self.module, *consumer) == Some(taken))
+    }
+
+    /// Returns whether a node of the accepted program is the library procedure `name`.
+    fn is_library(&self, node: NodeId, name: &str) -> bool {
+        Self::forms_of(self.definitions, name).contains(self.plain.get(node))
+    }
+
+    /// Returns the name of `call-with-values`.
+    fn receive_name(&self) -> Option<&str> {
+        self.definitions.specials.iter().find(|(_, form)| *form == "receive").map(|(name, _)| name.as_str())
+    }
+
+    /// Returns whether a procedure with this body does what `values` or `call-with-values` does.
+    fn is_library_body(&self, name: &str, params: &[Binder], body: NodeId) -> bool {
+        match (self.definitions.special(name), params) {
+            (Some("values"), [only]) => self.plain.is_local(body, *only),
+            (Some("values"), _) => self.gives_again(params, body),
+            (Some("receive"), [producer, consumer]) => {
+                let (value, function) = match self.plain.get(body) {
+                    Node::Call(function, arguments) if self.is_library(*function, name) => return self.plain.are_locals(arguments, params),
+                    Node::Receive(vars, None, value, body) => match self.plain.get(*body) {
+                        Node::Call(function, arguments) if self.plain.are_locals(arguments, vars) => (*value, *function),
+                        _ => return false,
+                    },
+                    Node::Call(function, arguments) if let [value] = arguments.as_slice() => (*value, *function),
+                    _ => return false,
+                };
+                let calls_producer = matches!(self.plain.get(value), Node::Call(made, arguments) if arguments.is_empty() && self.plain.is_local(*made, *producer));
+                calls_producer && self.plain.is_local(function, *consumer)
+            }
+            _ => false,
         }
     }
 

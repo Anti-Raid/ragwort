@@ -4,6 +4,7 @@
 //! it does not matter which of the two it is used on.
 
 use super::clauses::Shape;
+use super::values::Taken;
 use std::collections::{HashMap, HashSet};
 
 use ragwort_typekernel::{Lit, Refusal, TermId};
@@ -49,6 +50,14 @@ pub(super) enum Node {
     /// A procedure with a part for each of these numbers of arguments. The last part can get the rest arguments as a list.
     Clauses(Shape, Vec<NodeId>),
     Pair(NodeId, NodeId),
+    /// `(values a b)`, never with one.
+    Values(Vec<NodeId>),
+    /// `(let-values (((a b) value)) body)`, never with one variable. An accepted program says here what it takes from untyped code.
+    Receive(Vec<Binder>, Option<Taken>, NodeId, NodeId),
+    /// The list in a variable as the rest arguments of a call.
+    Spread(NodeId),
+    /// `(consumer a b)` with the values of a term, whose number the source does not say.
+    Pass(NodeId, NodeId),
     Field(NodeId, String),
     SetField(NodeId, String, NodeId),
 }
@@ -293,7 +302,28 @@ impl Plain {
         }
     }
 
+    /// The same for a procedure whose last parameter is the list of its rest arguments.
+    pub fn passes_rest_to(&self, found: NodeId) -> Option<NodeId> {
+        let Node::Lambda(params, body) = self.get(found) else { return None };
+        let Node::Call(function, arguments) = self.get(*body) else { return None };
+        let (last, before) = arguments.split_last()?;
+        let (list, others) = params.split_last()?;
+        let Node::Spread(spread) = self.get(*last) else { return None };
+        let is_read = matches!(self.get(*function), Node::Local(_) | Node::Defined(_)) && !params.iter().any(|param| self.is_local(*function, *param));
+        if is_read && self.is_local(*spread, *list) && self.are_locals(before, others) {
+            Some(*function)
+        } else {
+            None
+        }
+    }
+
     pub fn call(&mut self, function: NodeId, arguments: Vec<NodeId>) -> Made<NodeId> {
+        // Calling a procedure without parameters is its body.
+        if let (Node::Lambda(params, body), []) = (self.get(function), arguments.as_slice())
+            && params.is_empty()
+        {
+            return Ok(*body);
+        }
         // Calling a procedure that only passes its arguments on is calling the other one.
         if let Some(other) = self.passes_to(function) {
             return self.call(other, arguments);
@@ -309,6 +339,11 @@ impl Plain {
             return Ok(list);
         }
         self.add(Node::Call(function, arguments))
+    }
+
+    /// Returns whether the nodes are these variables in the same order.
+    pub fn are_locals(&self, nodes: &[NodeId], vars: &[Binder]) -> bool {
+        nodes.len() == vars.len() && nodes.iter().zip(vars).all(|(node, var)| self.is_local(*node, *var))
     }
 
     /// Returns the items of a quoted list.
@@ -349,10 +384,10 @@ impl Plain {
                 | Node::Kept
                 | Node::Unreachable => {}
                 Node::If(first, second, third) => todo.extend([*first, *second, *third]),
-                Node::SetField(first, _, second) | Node::Assign(first, second) | Node::Pair(first, second) => todo.extend([*first, *second]),
-                Node::Let { value, body, .. } | Node::Rec(_, value, body) | Node::Guard(_, value, body) => todo.extend([*value, *body]),
-                Node::Declare(_, body) | Node::Lambda(_, body) | Node::Field(body, _) => todo.push(*body),
-                Node::Clauses(_, parts) => todo.extend(parts),
+                Node::SetField(first, _, second) | Node::Assign(first, second) | Node::Pair(first, second) | Node::Pass(first, second) => todo.extend([*first, *second]),
+                Node::Let { value, body, .. } | Node::Rec(_, value, body) | Node::Guard(_, value, body) | Node::Receive(_, _, value, body) => todo.extend([*value, *body]),
+                Node::Declare(_, body) | Node::Lambda(_, body) | Node::Field(body, _) | Node::Spread(body) => todo.push(*body),
+                Node::Clauses(_, parts) | Node::Values(parts) => todo.extend(parts),
                 Node::Handle(body, arms) => {
                     todo.push(*body);
                     todo.extend(arms.iter().flat_map(|arm| [arm.effect, arm.body]));

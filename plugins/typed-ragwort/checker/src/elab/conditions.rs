@@ -267,6 +267,7 @@ impl Definitions {
             }
             Parts::Simple => {
                 let value = self.infer(scope, test, None)?;
+                self.require_one(scope, value, test.span())?;
                 self.branches(scope, value, then, other, hint, test.span())
             }
         }

@@ -341,7 +341,12 @@ impl Definitions {
                 Some(hint) => self.wanted_clause(scope, hint, *range)?,
                 None => None,
             };
-            let wanted = self.below(wanted, scope, index as u32)?;
+            // The result can still be unknown, and the clause then tells what it is.
+            let wanted = if index == 0 {
+                wanted
+            } else {
+                self.below(wanted, scope, index as u32)?
+            };
             let full = self.whole_procedure(&inside, module, lambda, wanted, span)?;
             let full = Typed { term: self.resolve(full.term, inside.depth)?, ty: self.resolve(full.ty, inside.depth)?, mode: full.mode };
             if self.is_open(full.ty) {
@@ -552,6 +557,15 @@ impl Definitions {
 
     fn part_of(&mut self, value: Typed, params: usize, part: Part) -> Elab<Typed> {
         Ok(Typed { term: self.add(Term::Field(params as u32 + part.index, value.term))?, ty: part.ty, mode: value.mode })
+    }
+
+    /// Returns the part that gets the rest arguments as a list, if it is the only one.
+    pub(super) fn rest_part(&mut self, scope: &Scope, value: Typed) -> Elab<Option<Typed>> {
+        let ty = self.exposed(scope, value.ty)?;
+        match self.parts_of(ty).as_deref() {
+            Some([part]) if part.is_rest => Ok(Some(self.part_of(Typed { ty, ..value }, 1, *part)?)),
+            _ => Ok(None),
+        }
     }
 
     /// Returns a procedure with several numbers of arguments as one that takes fewer of them, or nothing if it does not fit.

@@ -97,7 +97,7 @@ Two more things are trusted: a library procedure behaves as the type of its `def
 | `(overload: name alternative ... #:any name ... #:fold #:chain #:else "text")` | The alternatives are types of the one procedure `name`. Those after `#:any` are only for a first argument that is an `Any`, and the others only for any other one. The first one that fits the arguments and the expected type is taken. With `#:fold`, more arguments are taken two at a time, from the left. With `#:chain`, neighbors are compared, as in `(< a b c)` |
 | `(inline: (name x ...) body)` | A call is this expression, which is checked with the types of the call, as `(cadr x)` is `(car (cdr x))` |
 | `(common-type: T)`, `(common-type: [a ...] T)` | A type to try where two types have to become one, such as `Number` for an `Int` and a `Float`. With type variables, each of the values suggests what they are: a `(Table Symbol Int)` and a `(FrozenTable Symbol Int)` become a `(ReadTable Symbol Int)` |
-| `(special: name form)` | The language itself handles calls of this procedure: `field`, `set-field`, or `unsupported` |
+| `(special: name form)` | The language itself handles calls of this procedure: `field`, `set-field`, `values`, `receive` (for `call-with-values`), or `unsupported` |
 | `(hint: (S a ...) (T b ...) "text")` | A help for a mismatch between these types |
 | `(refuse: name "text")` | This name cannot be used in typed code |
 | `(danger: name "text")` | This procedure or operation can break the types of a program. Typed code has to write it in `rg/danger`, and each use is reported, also in untyped code |
@@ -228,6 +228,18 @@ fits every type. What `raise` takes has to fit `Any`, so a typed vector cannot b
 - Which effects a procedure performs is not in its type. Without a handler, `perform` raises `unhandled-effect`.
 - A real module has what `handle` expands to. The translator knows it by the call of `%run`, a private procedure of the library that no other code can name.
 
+### Several values
+
+- `(Values Int String)` is the type of a result with two values, in programs and in these files: `(primitive: exact-integer-sqrt (-> (Int) (Values Int Int)))`. `(Values)` is no value, and `(Values T)` is just `T`.
+- It is no type for a variable, an argument or a field. A type variable can stand for several values only in a procedure that passes on what another one returns, such as `dynamic-wind`. Its type shows that: the variable is only the result of procedures, and it is the result of the procedure itself too. If the code of such a procedure puts the result into a variable, the runtime raises an error.
+- For the kernel, the values are one struct with a field for each, and `let-values` is a `match` on it (`elab/values.rs`). The struct does not exist at run time. Nothing in the kernel or the proofs changed.
+- The result of untyped code is an `Any`, which can also be several values. `let-values` takes them as `Any`s, and the runtime raises an error if the number is wrong. For the kernel this is an operation from `Any` to `(Values Any Any)`, which is trusted. `same_program` only allows it right in a `let-values` with the same number of variables.
+- A consumer can take the rest of the values of untyped code as a list: `(let-values (((a . rest) (untyped))) ...)`. The consumer has to be a `lambda`, a procedure that the module defines and never changes, or a library procedure such as `list`. The type of a parameter can leave out that it also takes other numbers of arguments, and the result for those can have another type. With such a consumer, or an untyped one, the whole call is one of untyped code, and its result is an `Any`. `same_program` checks this again.
+- `define-values` is a `receive` with a `set!` for each variable, whose first value is `#<void>`. `translate.rs` (`find_defined`) leaves that first value out if no code that can run before mentions the variable (`early.rs`). A procedure counts only once other code mentions it. This part is trusted: the kernel and `same_program` do not see the `#<void>`. If such code exists, a variable without a written type is an `Any`, and one with a type is an error.
+- `(define-values: ([q Int] r . #^(type Int) rest) ...)` has types, also at the top level. A plain `define-values` at the top level is untyped code, as a plain `define` is. Each `set!` has to fit the type.
+- As a value, `values` has the type that is needed there, and so has `call-with-values`.
+- A library procedure with a rest parameter can be a `(-> (#:rest Int) ...)`. Its type is added for each module that uses it as a value (`define_wholes`).
+
 ### `rg/danger` and `rg/unsafe`
 
 | | `(rg/danger expr)` | `(rg/unsafe fast safe)` |
@@ -285,7 +297,7 @@ One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the 
 - A future optimizer must not conclude from the type `Table` or `Vector` that a value can be written: `table-freeze!` freezes a table that other code still has as a `Table`, and a test on an `Any` gives a `Vector` for a frozen
   one too. It also must not expect a resumption to get only values of its type, since `effect/cancel` and `effect/copy` pass it a symbol.
 - `(if x ...)` says in its first branch that a `(Nullable T)` is a `T`. In the second one it is `#nil`, unless a `T` can count as false too: `Bool`, `None`, `Any` and type variables. So `(and f (f 1))` is the result of `f` or `#nil`.
-- *Open:* several values, `apply` with a list, `assert-type`, `inst`, and a field of a struct whose name is computed. Only the older checker knew them, and nothing checked its work.
+- *Open:* `apply` with a list, `assert-type`, `inst`, and a field of a struct whose name is computed. Only the older checker knew them, and nothing checked its work.
 - *Open:* a constant such as `#(1 2)`. The data of an expanded module has its items, and the checker does not read them yet.
 - *Open:* a `(List (Vector Int))` is no `(List (ReadVector Int))`. A conversion works on the value itself, not inside of a list or another container, as for records.
 - *Open:* `#:symbols` works in the checker only. The `enum` of the runtime has no such form, so `enum:` of `scheme/typed` refuses it.

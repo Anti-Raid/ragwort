@@ -49,7 +49,6 @@ fn what_is_missing() {
         ("(define: (id [a] [x a]) -> a x) (define: [int-id (-> (Int) Int)] (inst id Int))", "not supported yet"),
         ("(define: (f [xs (List Any)]) -> Any (apply + 1 xs))", "not supported yet"),
         ("(define: (f [xs (List String)]) -> String (apply string-append \"a\" xs))", "not supported yet"),
-        ("(define: (f [x Any]) -> Int (let-values (((a) 1) ((b c) (values 2 \"s\"))) (+ a b (string-length c))))", "not supported yet"),
     ]);
 }
 

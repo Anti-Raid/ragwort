@@ -83,7 +83,11 @@ impl Definitions {
                         todo.extend(clause.parts());
                     }
                 }
-                TypeExprKind::Values(items) | TypeExprKind::Apply(_, items) => todo.extend(items),
+                TypeExprKind::Values(items) => {
+                    self.values_data(items.len())?;
+                    todo.extend(items);
+                }
+                TypeExprKind::Apply(_, items) => todo.extend(items),
                 TypeExprKind::Record(names, types) if !names.is_empty() => {
                     let mut names = names.clone();
                     names.sort();

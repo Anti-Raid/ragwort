@@ -252,6 +252,8 @@ pub enum Term {
     /// A named `let`: `name` is a procedure that starts the next round.
     Loop { name: VarId, bindings: Vec<Binding>, body: TermId },
     Receive { vars: Vec<VarId>, values: TermId, body: TermId },
+    /// Only as the value of a `letrec` binding: a later binding gives the variable its value with the one `set!` for it, as `define-values` does, and nothing reads it before.
+    Unset,
     SetLocal(VarId, TermId),
     SetGlobal(GlobalId, TermId),
     Lambda(Lambda),
@@ -347,6 +349,45 @@ pub struct Module {
     pub globals: Vec<Variable>,
     pub types: Vec<TypeDecl>,
     pub items: Vec<Item>,
+}
+
+/// The numbers of arguments of the variables that always hold one procedure: the definition or the binding has it, and no `set!` changes the variable.
+#[derive(Clone, Debug, Default)]
+pub struct Procedures {
+    locals: std::collections::HashMap<VarId, Range>,
+    globals: std::collections::HashMap<GlobalId, Range>,
+}
+
+impl Procedures {
+    pub fn of(module: &Module) -> Self {
+        let mut known = Self::default();
+        for item in &module.items {
+            if let Item::Define { global, value, .. } = item
+                && let (false, Term::Lambda(lambda)) = (module.globals[global.0 as usize].assigned, module.term(*value))
+            {
+                known.globals.insert(*global, Range::of_lambda(lambda));
+            }
+        }
+        for term in module.terms() {
+            let (Term::Let(bindings, _) | Term::Letrec(bindings, _)) = term else { continue };
+            for binding in bindings {
+                if let (false, Term::Lambda(lambda)) = (module.vars[binding.var.0 as usize].assigned, module.term(binding.value)) {
+                    known.locals.insert(binding.var, Range::of_lambda(lambda));
+                }
+            }
+        }
+        known
+    }
+
+    /// Returns the numbers of arguments that the value of a term takes, if the module shows them.
+    pub fn range(&self, module: &Module, term: TermId) -> Option<Range> {
+        match module.term(term) {
+            Term::Lambda(lambda) => Some(Range::of_lambda(lambda)),
+            Term::Local(var) => self.locals.get(var).copied(),
+            Term::Global(global) => self.globals.get(global).copied(),
+            _ => None,
+        }
+    }
 }
 
 impl Module {

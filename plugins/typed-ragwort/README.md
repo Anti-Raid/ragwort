@@ -33,7 +33,7 @@ needed. `main.rg` does not run.
 | Output | Meaning |
 | --- | --- |
 | `main.rg: ok` | The kernel confirmed the types. |
-| `main.rg: no mistakes found, but some of it was not checked` | The next lines are the parts that the checker does not know yet, such as functions with several values. |
+| `main.rg: no mistakes found, but some of it was not checked` | The next lines are the parts that the checker does not know yet, such as `apply`. |
 | `main.rg: ok, no typed code` | Nothing is typed here, and nothing breaks the types of other modules. |
 | `main.rg: the types do not hold if these places break them:` | The next lines are places with an operation such as `error-object-irritants`, which can give a typed value to code that breaks its type. They are allowed, and up to you to check. |
 | `main.rg:3:31: ...` | A mistake, or something that the checker cannot read yet. |

@@ -208,7 +208,7 @@ impl Definitions {
                 }
                 Ok(before)
             }
-            term::Term::Literal(_) | term::Term::Local(_) | term::Term::Global(_) | term::Term::Builtin(_) => Ok(before),
+            term::Term::Unset | term::Term::Literal(_) | term::Term::Local(_) | term::Term::Global(_) | term::Term::Builtin(_) => Ok(before),
         }
     }
 

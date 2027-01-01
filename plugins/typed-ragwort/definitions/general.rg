@@ -25,7 +25,7 @@
 (primitive: symbol-interned? (-> (Symbol) Bool))
 (test: external? External)
 (primitive: external-kind (-> (External) Int))
-(untyped: call-with-values or/c and/c not/c)
+(untyped: or/c and/c not/c)
 
 (library scheme/list)
 (primitive: memq (forall (a) (-> (a (List Any)) Any)))

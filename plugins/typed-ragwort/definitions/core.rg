@@ -35,6 +35,8 @@
 (message: hidden-arguments "untyped code could pass it more arguments, which nothing checks: wrap it in a `lambda`")
 (message: no-field "`{type}` has no field `{name}`")
 (message: not-matched "`match` takes an enum, got `{got}`")
+(message: several-values "`{type}` is several values, and only one can be here: take them apart with `let-values`")
+(message: value-count "expected {expected} values, got {count}")
 (message: missing-arm "non-exhaustive `match`: missing {name}")
 (message: unknown-variant "`{name}` is not a variant of `{type}`")
 (message: pattern-arity "`{name}` has {expected} fields, the pattern has {count}")
@@ -73,9 +75,12 @@
 (total: (identity [a] [x a]) -> a x)
 (primitive: void (=> () Void))
 (special: apply unsupported)
-(special: values unsupported)
+; `(values a b)` has the type `(Values A B)`, which only the result of a procedure can have.
+(special: values values)
+(special: call-with-values receive)
 (refuse: apply "not supported yet: `apply` as a value")
-(refuse: values "not supported yet: `values` as a value")
+; As a value, they have the type that is needed there. Untyped code gets an `Any`.
+(untyped: values call-with-values)
 (special: table-ref field)
 (special: table-set! set-field)
 (test: boolean? Bool)

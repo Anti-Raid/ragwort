@@ -16,6 +16,7 @@ use ragwort_typechk::term::{
     Arity, Binding as Bound, FieldDecl, GlobalId, HandleArm, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId, VariantDecl,
 };
 
+use crate::early::{Early, Name};
 use crate::known::{Known, KnownField, KnownKind, KnownStruct, Part};
 
 type Read<T> = Result<T, Problem>;
@@ -29,6 +30,16 @@ pub struct Translated {
     pub typed: bool,
 }
 
+/// What a variable of a `define-values` gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Defined {
+    Value,
+    /// The list of the values after the others.
+    Rest,
+    /// Code that runs before the values are there mentions it.
+    Early,
+}
+
 pub struct Translator<'m> {
     expanded: &'m Expanded,
     /// The name of the module's own file.
@@ -40,6 +51,8 @@ pub struct Translator<'m> {
     /// The variables of the checker for the local variables, and how often the code names each of them.
     locals: HashMap<LocalId, VarId>,
     uses: HashMap<LocalId, usize>,
+    /// The variables of each `define-values`.
+    defined: HashMap<Name, Defined>,
     /// The local variables that are called without arguments.
     jumps: HashSet<LocalId>,
     /// The bodies of the procedures that are read where they are called. See [`Translator::is_jump`].
@@ -88,6 +101,7 @@ impl<'m> Translator<'m> {
             numbers: Vec::new(),
             locals: HashMap::new(),
             uses,
+            defined: HashMap::new(),
             jumps,
             bodies: HashMap::new(),
             imports: HashMap::new(),
@@ -99,6 +113,7 @@ impl<'m> Translator<'m> {
         };
         translator.find_types();
         translator.declare_types();
+        translator.find_defined_variables();
         for form in &expanded.forms {
             if let Err(problem) = translator.form(form) {
                 translator.problems.push(problem);
@@ -591,7 +606,7 @@ impl<'m> Translator<'m> {
                 }
                 self.typed = true;
                 let ty = self.written_type(&variable.properties, span)?;
-                let value = self.term(*value, span)?;
+                let (ty, value) = self.definition(Name::Variable(*slot), &variable.name, ty, *value, span)?;
                 self.module.items.push(Item::Define { global, ty, value, span });
             }
             Form::Expression(value) => {
@@ -755,15 +770,18 @@ impl<'m> Translator<'m> {
                 for binding in bindings {
                     self.bind(&binding.binder);
                 }
+                self.find_defined(bindings);
                 let mut bound = Vec::with_capacity(bindings.len());
                 for binding in bindings {
-                    let mut value = self.term(binding.value, span)?;
+                    let ty = self.written_type(&binding.binder.properties, span)?;
+                    let name = binding.binder.name.as_deref().unwrap_or("_");
+                    let (ty, mut value) = self.definition(Name::Local(binding.binder.local), name, ty, binding.value, self.span(binding.value, span))?;
                     if self.is_dropped(&binding.binder) {
                         // An expression between definitions, whose value can have any type.
                         let void = self.module.add(Term::Literal(Literal::Void), span);
                         value = self.module.add(Term::Sequence(vec![value, void]), span);
                     }
-                    bound.push(Bound { var: self.local(binding.binder.local, span)?, ty: self.written_type(&binding.binder.properties, span)?, value });
+                    bound.push(Bound { var: self.local(binding.binder.local, span)?, ty, value });
                 }
                 Term::Letrec(bound, self.term(*body, span)?)
             }
@@ -1017,6 +1035,118 @@ impl<'m> Translator<'m> {
         Ok(Some(self.module.add(Term::Handle { body, arms }, span)))
     }
 
+    // `define-values` expands to this, and to the same with definitions at the top level:
+    //
+    // (letrec* ((a (void)) (b (void))
+    //           (_ (receive (t0 t1) producer (begin (set! a t0) (set! b t1) (void)))))
+    //   body)
+
+    /// Finds the variables that a `define-values` among these bindings defines.
+    fn find_defined(&mut self, bindings: &[Binding]) {
+        if !bindings.iter().any(|binding| self.is_dropped(&binding.binder) && self.values_set(binding.value).is_some()) {
+            return;
+        }
+        let (mut early, mut empty) = (Early::new(self.expanded), HashSet::new());
+        for binding in bindings {
+            let name = Name::Local(binding.binder.local);
+            if self.operation(binding.value, "void").is_some_and(<[_]>::is_empty) {
+                empty.insert(name);
+            } else if self.is_dropped(&binding.binder) {
+                self.find_set(binding.value, &mut early, &mut empty);
+            } else {
+                early.define(name, binding.value);
+            }
+        }
+    }
+
+    /// The same for the top level of the module.
+    fn find_defined_variables(&mut self) {
+        let expanded = self.expanded;
+        let (mut early, mut empty) = (Early::new(expanded), HashSet::new());
+        for form in &expanded.forms {
+            match form {
+                Form::Define(slot, value) if self.operation(*value, "void").is_some_and(<[_]>::is_empty) => {
+                    empty.insert(Name::Variable(*slot));
+                }
+                Form::Define(slot, value) => early.define(Name::Variable(*slot), *value),
+                Form::Expression(value) => self.find_set(*value, &mut early, &mut empty),
+                Form::DefineTypes(value) => early.run(*value),
+            }
+        }
+    }
+
+    /// Notes which of the variables in `empty` get their values in the code `value`, and whether other code could see them before.
+    fn find_set(&mut self, value: ExpressionId, early: &mut Early<'m>, empty: &mut HashSet<Name>) {
+        let Some((producer, set)) = self.values_set(value) else { return early.run(value) };
+        early.run(producer);
+        for (name, is_rest) in set {
+            if !empty.remove(&name) {
+                continue;
+            }
+            let defined = if early.is_mentioned(name) {
+                Defined::Early
+            } else if is_rest {
+                Defined::Rest
+            } else {
+                Defined::Value
+            };
+            self.defined.insert(name, defined);
+        }
+    }
+
+    /// Returns the producer, and the variables that get its values, each with whether it gets the list of the rest, if `id` does only that.
+    fn values_set(&self, id: ExpressionId) -> Option<(ExpressionId, Vec<(Name, bool)>)> {
+        let (given, rest, producer, body) = match self.expanded.expression(self.bare(id)) {
+            Expression::Receive { binders, producer, body } => (binders.iter().map(|binder| binder.local).collect::<Vec<_>>(), None, *producer, *body),
+            Expression::Primitive { library: Origin::Request, name, arguments, spread: false } if name == "receive" => {
+                let [consumer, producer] = *arguments.as_slice() else { return None };
+                let Expression::Lambda(clause) = self.expanded.expression(self.bare(consumer)) else { return None };
+                let given = clause.parameters.iter().map(|parameter| parameter.binder.local).collect();
+                (given, clause.rest.as_ref().map(|rest| rest.local), producer, clause.body)
+            }
+            _ => return None,
+        };
+        let mut body = self.bare(body);
+        while let Expression::Let(bindings, inner) = self.expanded.expression(body)
+            && bindings.is_empty()
+        {
+            body = self.bare(*inner);
+        }
+        let Expression::Let(steps, _) = self.expanded.expression(body) else { return None };
+        let mut set = Vec::with_capacity(steps.len());
+        for step in steps {
+            let (name, value) = match self.expanded.expression(self.bare(step.value)) {
+                Expression::SetLocal(local, value) => (Name::Local(*local), *value),
+                Expression::SetVariable(slot, value) => (Name::Variable(*slot), *value),
+                _ => return None,
+            };
+            let is_rest = rest.is_some_and(|rest| self.is_local(value, rest));
+            if !is_rest && !given.iter().any(|given| self.is_local(value, *given)) {
+                return None;
+            }
+            set.push((name, is_rest));
+        }
+        Some((producer, set))
+    }
+
+    /// Returns the type and the value of a variable at its definition. `define-values` gives it a value later.
+    fn definition(&mut self, name: Name, binder: &str, ty: Option<TypeExpr>, value: ExpressionId, span: Span) -> Read<(Option<TypeExpr>, TermId)> {
+        let Some(defined) = self.defined.get(&name).copied() else { return Ok((ty, self.term(value, span)?)) };
+        if defined == Defined::Early {
+            let any = TypeExprKind::Named("Any".to_string());
+            if ty.is_some_and(|ty| ty.kind != any) {
+                return Err(Problem { message: format!("`{binder}` could be read before it has its value, by code that runs until then"), span });
+            }
+            return Ok((Some(TypeExpr { kind: any, span }), self.term(value, span)?));
+        }
+        // The type of a rest parameter is that of its items.
+        let ty = match ty {
+            Some(ty) if defined == Defined::Rest => Some(TypeExpr { kind: TypeExprKind::Apply("List".to_string(), vec![ty]), span }),
+            ty => ty,
+        };
+        Ok((ty, self.module.add(Term::Unset, span)))
+    }
+
     /// Returns the arguments of a call of the procedure `name` of the library `scheme/effect`.
     fn effect_call(&self, id: ExpressionId, name: &str) -> Option<&'m [ExpressionId]> {
         let Expression::Call(procedure, arguments) = self.expanded.expression(self.bare(id)) else { return None };
@@ -1070,6 +1200,11 @@ impl<'m> Translator<'m> {
                 let raised = self.term(raised, span)?;
                 self.call_builtin("raise", vec![raised], span)
             }
+            // `let-values` with a parameter for the rest. The consumer comes first, and working out a `lambda` does nothing, so the order makes no difference.
+            (Origin::Request, "receive", &[consumer, producer]) if [consumer, producer].iter().all(|part| self.is_lambda(*part)) => {
+                let arguments = self.terms(&[producer, consumer], span)?;
+                self.call_builtin("call-with-values", arguments, span)
+            }
             // `match` ends with this if no clause takes the value.
             (Origin::Request, "raise", &[raised]) if let Some(parts) = self.made_error(raised) => {
                 let parts = self.terms(parts, span)?;
@@ -1099,6 +1234,10 @@ impl<'m> Translator<'m> {
                 self.call_builtin(name, arguments, span)
             }
         }
+    }
+
+    fn is_lambda(&self, id: ExpressionId) -> bool {
+        matches!(self.expanded.expression(self.bare(id)), Expression::Lambda(_) | Expression::CaseLambda(_))
     }
 
     /// Returns the message and the other parts of the error that `id` makes, if it is such an operation.

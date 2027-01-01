@@ -122,7 +122,7 @@ const LIBRARY: &str = "(require scheme scheme/typed)
 (define: (pass [n Any]) -> Any n)
 (define: start 0)
 (define: [limit Int] 10)
-(define: (sized [n Int]) -> Int (let-values (((a b) (values n 1))) a))
+(define: (sized [n Int]) -> Int (apply + (list n 1)))
 (define (plain x) x)
 (define-syntax-rule (scaled p) (scale p 2))";
 
@@ -131,8 +131,8 @@ fn types_go_between_modules() {
     let mut session = session();
     let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
     assert!(matches!(report.verdict, Verdict::Unconfirmed(_)), "{report}");
-    let without_values = LIBRARY.replace("(define: (sized [n Int]) -> Int (let-values (((a b) (values n 1))) a))", "");
-    let report = session.add("lib2", "lib2.rg", &without_values).expect("a report");
+    let without_apply = LIBRARY.replace("(define: (sized [n Int]) -> Int (apply + (list n 1)))", "");
+    let report = session.add("lib2", "lib2.rg", &without_apply).expect("a report");
     assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
     let head = "(require scheme scheme/typed lib2)";
     for source in [
@@ -169,14 +169,93 @@ fn types_go_between_modules() {
     reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int start)", &["the type of `start` is not known here: write it in the module `lib`"]);
 }
 
+/// Several values, as the expander writes `let-values`.
+#[test]
+fn several_values() {
+    let mut session = session();
+    let lib = typed("(provide two halves) (define: (two [a Int]) -> (Values Int String) (values a \"a\")) (define: (halves [n Int]) -> (Values Int Int) (truncate/ n 2))");
+    assert_eq!(session.add("lib", "lib.rg", &lib).expect("a report").to_string(), "lib.rg: ok");
+    for body in [
+        "(define: (f) -> Int (let-values (((a s) (two 1)) ((q r) (halves 7)) ((c) 5)) (+ a (string-length s) (- q r) c)))",
+        "(define: (f) -> Int (let*-values (((a s) (two 1)) ((q r) (halves a))) (+ q r)))",
+        "(define: (f) -> Int (let-values (((q . rest) (halves 7))) (+ q (length rest))))",
+        "(define: (f) -> (List Int) (let-values ((all (halves 7))) all))",
+        "(define: (f) -> Int (call-with-values (lambda () (halves 7)) -))",
+        "(define (plain) (values 1 2)) (define: (f) -> Int (let-values (((a b) (plain))) (if (int? a) a 0)))",
+        "(define: (pair [x Any]) -> (Values Int Any) (values 1 x)) (define (plain) (let-values (((a b) (pair 1))) a)) (define-values (p q) (pair 7)) (define: (f) -> Any (list p q))",
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &["main.rg: ok"]);
+    }
+    // `define-values` in a typed procedure
+    for body in [
+        "(define: (f [n Int]) -> Int (define m 2) (define-values (q r) (truncate/ n m)) (define: (h [x Int]) -> Int (+ q x)) (define-values (a s) (two r)) (+ q r (h 1) a (string-length s)))",
+        "(define: (f [n Int]) -> Int (define-values (q . rest) (halves n)) (define-values all (halves q)) (+ q (length rest) (length all)))",
+        "(define (plain) (values 1 2)) (define: (f) -> Int (define-values (a b) (plain)) (let ((x a)) (if (int? x) x 0)))",
+        "(define: (f [n Int]) -> Int (define-values (q r) (halves n)) (set! q (+ r 1)) q)",
+        // Nothing calls `later` before `q` has its value.
+        "(define: (f [n Int]) -> Int (define: (later) -> Int (other)) (define: (other) -> Int q) (define x 5) (define-values (q r) (halves x)) (+ q (later)))",
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &["main.rg: ok"]);
+    }
+    for (body, message) in [
+        ("(define: (f [n Int]) -> String (define-values (q r) (halves n)) q)", "expected `String`, got `Int`"),
+        ("(define: (f [n Int]) -> Int (define-values (q r) (halves n)) (set! q \"a\") q)", "expected `Int`, got `String`"),
+        // These can see that `q` is `#<void>` at first.
+        ("(define: (f [n Int]) -> Int (define (early) q) (define x (early)) (define-values (q r) (halves n)) q)", "expected `Int`, got `Any`"),
+        ("(define: (f [n Int]) -> Int (define-values (q r) (begin (list q) (halves n))) q)", "expected `Int`, got `Any`"),
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &[message]);
+    }
+    for (body, message) in [
+        ("(define: (f) -> Int (let-values (((a s) (two 1))) s))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (let-values (((a b c) (halves 1))) a))", "expected 3 values, got 2"),
+        ("(define: (f) -> Int (let-values (((q . rest) (two 7))) (+ q (car rest))))", "got `String`"),
+        ("(define: (f) -> Any (let ((x (halves 1))) x))", "`(Values Int Int)` is several values"),
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &[message]);
+    }
+}
+
+/// `define-values:` has the types of its variables, also at the top level.
+#[test]
+fn define_values_with_types() {
+    let mut session = session();
+    let lib = typed("(provide q rest halves) (define: (halves [n Int]) -> (Values Int Int) (truncate/ n 2)) (define: (use) -> Int (+ q r)) (define-values: ([q Int] r) (halves 7)) (define-values: (a . #^(type Int) rest) (halves 5)) (define: (f) -> Int (+ a (car rest) (use)))");
+    assert_eq!(session.add("lib", "lib.rg", &lib).expect("a report").to_string(), "lib.rg: ok");
+    for body in [
+        "(define: (f) -> Int (+ q (length rest)))",
+        "(define: (f [n Int]) -> Int (define-values: ([a Int] [b Int]) (halves n)) (set! a 5) (- a b))",
+        "(define: (f [n Int]) -> Number (define-values: ([a Number] b) (halves n)) (set! a 1.5) a)",
+        "(define (plain) (values 1 2)) (define-values: ([a Any] b) (plain)) (define: (f) -> Any (list a b))",
+        "(define (plain) (values 1 2)) (define-values: (a . others) (plain)) (define: (f) -> Int (length others))",
+        "(define-values: ([a Int] [b Int]) (halves 7)) (set! a 5) (define: (f) -> Int a)",
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &["main.rg: ok"]);
+    }
+    for (body, message) in [
+        ("(define-values: ([a String] b) (halves 7))", "expected `String`, got `Int`"),
+        ("(define-values: ([a Int] b c) (halves 7))", "expected 3 values, got 2"),
+        ("(define (plain) (values 1 2)) (define-values: ([a Int] b) (plain))", "expected `Int`, got `Any`"),
+        ("(define-values: ([a Int] b) (halves 7)) (define: (f) -> String a)", "expected `String`, got `Int`"),
+        ("(define-values: ([a Int] b) (halves 7)) (set! a \"a\")", "expected `Int`, got `String`"),
+        ("(define-values: ([a Int] b) (halves 7)) (define (plain) (set! a \"a\"))", "untyped code cannot `set!` typed binding `a`"),
+        // The producer runs `early`, which reads `#<void>`.
+        ("(define: (early) -> Int a) (define-values: ([a Int] b) (halves (early)))", "`a` could be read before it has its value"),
+        ("(define (early) a) (define hook (box early)) (define-values: ([a Int] b) (begin ((unbox hook)) (halves 7)))", "`a` could be read before it has its value"),
+        ("(define: (f) -> Int (define (early) a) (define x (early)) (define-values: ([a Int] b) (halves 7)) a)", "`a` could be read before it has its value"),
+    ] {
+        reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &[message]);
+    }
+}
+
 /// A part that the checker does not know hides no mistake in the other parts.
 #[test]
 fn what_was_not_checked_is_reported() {
     let mut session = session();
-    let part = "(define: (f) -> Int (let-values (((a b) (values 1 2))) a))";
-    reports(&mut session, &typed(part), &["main.rg: no mistakes found, but some of it was not checked", "not supported yet: several values"]);
+    let part = "(define: (f) -> Int (apply + (list 1 2)))";
+    reports(&mut session, &typed(part), &["main.rg: no mistakes found, but some of it was not checked", "not supported yet: this procedure"]);
     let report = session.check("main", "main.rg", &typed(&format!("{part} (define: (g) -> Int \"a\")"))).expect("a report");
-    assert!(report.is_wrong() && report.to_string().contains("expected `Int`, got `String`") && !report.to_string().contains("several values"), "{report}");
+    assert!(report.is_wrong() && report.to_string().contains("expected `Int`, got `String`") && !report.to_string().contains("not supported"), "{report}");
 }
 
 /// Types that are not written, and types that only the kernel's checker knows, reach the modules that import them.

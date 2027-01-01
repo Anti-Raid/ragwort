@@ -179,7 +179,7 @@ impl Definitions {
             if !self.is_sort(scope, domain)? {
                 return Ok(value);
             }
-            let hole = self.hole(scope)?;
+            let hole = self.variable_hole(scope, next)?;
             arguments.push((Count::Erased, hole));
             rest = self.kernel.store.inst(next, hole)?;
         }
@@ -660,7 +660,7 @@ impl Definitions {
             }
             match self.kernel.store.get(ty) {
                 Term::Pi(Count::Erased, domain, rest) => {
-                    let hole = self.hole(scope)?;
+                    let hole = self.variable_hole(scope, rest)?;
                     if !self.is_sort(scope, domain)? {
                         proofs.push((list.len(), domain));
                     } else if let Some(ty) = variable {
@@ -716,7 +716,7 @@ impl Definitions {
     }
 
     /// Returns the result type of a function type, if it does not depend on the arguments.
-    fn result_of(&mut self, ty: TermId) -> Elab<Option<TermId>> {
+    pub(super) fn result_of(&mut self, ty: TermId) -> Elab<Option<TermId>> {
         let mut rest = ty;
         loop {
             match self.kernel.store.get(rest) {
@@ -1088,7 +1088,7 @@ impl Definitions {
             return self.wrapped(&inside, vec![(value, false)], body);
         }
         // A `match` on a record would see a value of another type when the program runs.
-        let data = self.data_of(ty).filter(|data| !matches!(self.data[*data as usize].form, DataForm::Record | DataForm::Opaque | DataForm::Clauses));
+        let data = self.data_of(ty).filter(|data| !matches!(self.data[*data as usize].form, DataForm::Record | DataForm::Opaque | DataForm::Clauses | DataForm::Values));
         let (Some(data), Term::App(_, _, params)) = (data, self.kernel.store.get(ty)) else {
             return Err(self.problem("not-matched", &[("got", self.show(scope, ty))], value.span()).into());
         };

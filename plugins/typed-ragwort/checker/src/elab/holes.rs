@@ -15,15 +15,67 @@ pub(super) struct Hole {
     /// The number of variables in scope where the hole was made. Its solution can mention only these.
     depth: u32,
     solution: Option<TermId>,
+    /// Whether it stands for the result of a procedure, which can be several values.
+    is_result: bool,
 }
 
 impl Definitions {
     const FIRST_HOLE: u32 = 1 << 30;
 
     pub(super) fn hole(&mut self, scope: &Scope) -> Elab<TermId> {
+        self.hole_for(scope, false)
+    }
+
+    /// Returns a hole for the result of a procedure.
+    pub(super) fn result_hole(&mut self, scope: &Scope) -> Elab<TermId> {
+        self.hole_for(scope, true)
+    }
+
+    /// Returns a hole for a type variable. `ty` is the type of the procedure below it.
+    ///
+    /// Only a procedure that passes on what another one returns can have several values for it, such as `dynamic-wind`. Its type shows that: the variable is only the result of
+    /// procedures, and the procedure itself has that result too.
+    pub(super) fn variable_hole(&mut self, scope: &Scope, ty: TermId) -> Elab<TermId> {
+        let passes = self.is_only_result(ty, 0) && self.gives(ty, 0);
+        self.hole_for(scope, passes)
+    }
+
+    fn is_only_result(&self, ty: TermId, var: u32) -> bool {
+        match self.kernel.store.get(ty) {
+            Term::Var(index) => index != var,
+            Term::Ret(_, result) => self.is_only_result(result, var) || self.kernel.store.get(result) == Term::Var(var),
+            other => other.parts().iter().all(|(part, below)| self.is_only_result(part, var + below)),
+        }
+    }
+
+    /// Returns whether calling the procedure gives the variable, or a procedure that does.
+    fn gives(&self, ty: TermId, var: u32) -> bool {
+        match self.kernel.store.get(ty) {
+            Term::Pi(_, _, rest) => self.gives(rest, var + 1),
+            Term::Ret(_, result) => self.kernel.store.get(result) == Term::Var(var) || self.gives(result, var),
+            _ => false,
+        }
+    }
+
+    fn hole_for(&mut self, scope: &Scope, is_result: bool) -> Elab<TermId> {
+        self.hole_at(scope.depth, is_result)
+    }
+
+    fn hole_at(&mut self, depth: u32, is_result: bool) -> Elab<TermId> {
         let number = Self::FIRST_HOLE + self.holes.len() as u32;
-        self.holes.push(Hole { depth: scope.depth, solution: None });
+        self.holes.push(Hole { depth, solution: None, is_result });
         self.add(Term::Base(Base::Other(number)))
+    }
+
+    /// Returns holes for the parts of what the hole `whole` stands for, or nothing if it is no hole.
+    pub(super) fn part_holes(&mut self, whole: TermId, count: usize) -> Elab<Option<Vec<TermId>>> {
+        let Some(index) = self.hole_index(whole) else { return Ok(None) };
+        let depth = self.holes[index].depth;
+        let mut parts = Vec::with_capacity(count);
+        for _ in 0..count {
+            parts.push(self.hole_at(depth, false)?);
+        }
+        Ok(Some(parts))
     }
 
     fn hole_index(&self, term: TermId) -> Option<usize> {
@@ -93,6 +145,14 @@ impl Definitions {
         }
         if self.is_open(lowered) && self.has_wrong_hole(lowered, index) {
             return Ok(false);
+        }
+        if !self.holes[index].is_result {
+            if self.types_of_values(lowered).is_some() {
+                return Ok(false);
+            }
+            if let Some(other) = self.hole_index(lowered) {
+                self.holes[other].is_result = false;
+            }
         }
         self.holes[index].solution = Some(lowered);
         Ok(true)
@@ -186,6 +246,10 @@ impl Definitions {
         if let Some(result) = self.as_clauses(scope, value, wanted)? {
             return Ok(Some(result));
         }
+        self.holes.clone_from(&before);
+        if let Some(result) = self.as_values(scope, value, wanted)? {
+            return Ok(Some(result));
+        }
         self.holes = before;
         for index in 0..self.coercions.len() {
             let before = self.holes.clone();
@@ -211,12 +275,36 @@ impl Definitions {
         if found == wanted {
             return Ok(Some(Typed { ty: wanted, ..value }));
         }
+        // The kernel takes them for a value.
+        if self.types_of_values(found).is_some() && self.types_of_values(wanted).is_none() {
+            self.holes = before;
+            return Ok(None);
+        }
         match self.kernel.fits(scope.context, found, wanted)? {
             Some(mode) => Ok(Some(Typed { term: self.add(Term::Up(wanted, value.term))?, ty: wanted, mode: value.mode.join(mode) })),
             None => {
+                // The kernel takes a total procedure for a program, or changes the types in it, but not both in one step.
+                if let Some(program) = self.as_program(found)?
+                    && let Some(mode) = self.kernel.fits(scope.context, program, wanted)?
+                {
+                    let term = self.add(Term::Up(program, value.term))?;
+                    return Ok(Some(Typed { term: self.add(Term::Up(wanted, term))?, ty: wanted, mode: value.mode.join(mode) }));
+                }
                 self.holes = before;
                 Ok(None)
             }
+        }
+    }
+
+    /// Returns the type of a total procedure as that of one that may not end, or nothing for any other type.
+    fn as_program(&mut self, ty: TermId) -> Elab<Option<TermId>> {
+        match self.kernel.store.get(ty) {
+            Term::Pi(count, domain, rest) => match self.as_program(rest)? {
+                Some(rest) => Ok(Some(self.add(Term::Pi(count, domain, rest))?)),
+                None => Ok(None),
+            },
+            Term::Ret(Mode::Total, result) => Ok(Some(self.add(Term::Ret(Mode::Prog, result))?)),
+            _ => Ok(None),
         }
     }
 

@@ -7,6 +7,14 @@ use crate::term::Module;
 
 /// Every form that the elaborator knows, with two parts of the same type wherever that is possible. The kernel cannot tell those apart.
 const PROGRAMS: &[&str] = &[
+    "(define (v) (values 1 2)) (define: (f [x Int] [y Int]) -> Any (list (call-with-values v (lambda (a . r) (list a r x))) (call-with-values v (lambda (a b . r) (list b a r y)))))",
+    "(define (v) (values 1 2)) (define: (f) -> (List Any) (call-with-values v list))",
+    "(define (v) (values 1 2)) (define (w) (values 1 2)) (define (g a b) a) (define (h a b) b) (define: (f) -> Any (list (call-with-values v g) (call-with-values w h)))",
+    "(define: (two [a Int] [b Int]) -> (Values Int Int) (values b a)) (define: (f [x Int] [y Int]) -> (Values Int Int) (if (< x y) (dynamic-wind void (lambda () (two x y)) void) (call-with-values (lambda () (two y x)) values)))",
+    "(define: (two [a Int] [b Int]) -> (Values Int Int) (values b a)) (define: (f [x Int] [y Int]) -> (Values Int Int) (let-values (((a b) (two x y)) ((c d) (values y x))) (set! c (- c a)) (values (- c d) b)))",
+    "(define (two) (values 1 2)) (define: (f [b Bool] [x Int]) -> Int (let-values (((a b) (two)) ((c d e) (if b (values 1 x x) (values x 2 x)))) (if (int? a) (- a c) (if (int? b) (- b d) e))))",
+    "(define: (two [a Int] [b Int]) -> (Values Int Int) (values b a)) (define: (f [g (-> () (Values Int Int))]) -> Int (- (call-with-values g -) (call-with-values (lambda () (two 1 2)) (lambda (a b) (- b a)))))",
+    "(define: (f [g (-> () (Values Int Int Int))] [h (-> () (Values Int Int Int))]) -> Int (- (call-with-values g (lambda (a . r) (- a (car r)))) (call-with-values h (lambda (a . r) (- (cadr r) a)))))",
     "(define: (f [a (Nullable Bool)] [b (Nullable Bool)] [c Bool]) -> (Nullable Bool) (if (and (and c #nil) a) a (and a (and c b))))",
     "(define: (use [x Any]) -> Void (void)) (define: (f [n Int]) -> Void (let loop ((i 0) (j 1)) (if (< i n) (begin (use j) (use i) (loop j i)) (use 5))))",
     "(define: (g [x Int] [y Int]) -> Int (- x y)) (define: (f [a Int] [b Int]) -> Int (g (g a b) 7)) (f 1 2)",

@@ -3,6 +3,7 @@
 ;   (struct: Point ([x Int] [y Int #:mutable]))
 ;   (define: (scale [p Point] [by Int]) -> Int
 ;     (let (([z Int] (* p.x by))) (the Int z)))
+;   (define-values: ([q Int] [r Int]) (floor/ 7 2))
 ;   (enum: Shape (Circle [r Float]) (Rect [w Float] [h Float]) Empty)
 ;
 ; Each form expands to the same code without types, with the types in properties (`#^(type T)`). Nothing here checks a type: the type checker is a
@@ -11,7 +12,7 @@
 ; In a `lambda`, `[name x]` is also how a parameter with a default is written. It is a parameter with a type if `x` is written as a type:
 ; its first name starts with a capital letter, or is one of `->`, `case->`, `forall` and `?`.
 
-(provide (all-var-defined-out) define: struct: enum: the typed-lambda)
+(provide (all-var-defined-out) define: define-values: struct: enum: the typed-lambda)
 (provide (rename-out (%lambda lambda) (%case-lambda case-lambda) (%let let) (%let* let*) (%letrec letrec) (%letrec* letrec*)))
 
 ; Whether `x` is an exact integer. `integer?` is true for `2.0` too.
@@ -113,6 +114,28 @@
       ((_ name ty value) (rg/intr identifier? #'name) #`(define #^(typed) #^(type #,(plain #'ty)) name value))
       ((_ (name ty) value) (typed? #'name #'ty) #`(define #^(typed) #^(type #,(plain #'ty)) name value))
       ((_ (name . formals) first . rest) (definition #'name #'formals #'(first . rest))))))
+
+; Returns a name of a `define-values` as that of a definition with types, and `(name type)` with the type as a property.
+(define-for-syntax (defined-name form)
+  (syntax-case form ()
+    (_ (rg/intr identifier? form) #`#^(typed) #,form)
+    (_ (has-properties? form) form)
+    ((name ty) (typed? #'name #'ty) #`#^(typed) #^(type #,(plain #'ty)) name)
+    (_ form)))
+
+; Returns the formals of a `define-values`, with each name as that function returns it.
+(define-for-syntax (defined formals)
+  (syntax-case formals ()
+    (_ (rg/intr identifier? formals) #`#^(typed) #,formals)
+    (_ (has-properties? formals) formals)
+    ((first . rest) (rg/intr cons (defined-name #'first) (defined #'rest)))
+    (_ formals)))
+
+; `(define-values: ([name type] ...) producer)`. As in a `lambda`, `. #^(type T) name` gets the list of the other values, each of the type `T`.
+(define-syntax define-values:
+  (lambda (form)
+    (syntax-case form ()
+      ((_ formals producer) #`(define-values #,(defined #'formals) producer)))))
 
 (define-syntax typed-lambda
   (lambda (form)

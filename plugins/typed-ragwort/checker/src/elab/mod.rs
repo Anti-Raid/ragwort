@@ -18,6 +18,7 @@ mod records;
 mod same_program;
 mod terms;
 mod types;
+mod values;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -156,6 +157,8 @@ struct Overload {
     /// Where the alternatives start that are only for a first argument that is an `Any`. Other values that could become an `Any` do not get them.
     any: Option<usize>,
     otherwise: Option<String>,
+    /// The procedure with its rest parameter, for a place that needs all numbers of arguments.
+    whole: Option<String>,
 }
 
 /// The names of a data type, which the kernel does not know.
@@ -194,6 +197,8 @@ enum DataForm {
     Record,
     /// A procedure with a part for each number of arguments.
     Clauses,
+    /// The several values of a result.
+    Values,
 }
 
 impl DataForm {
@@ -285,6 +290,12 @@ pub struct Definitions {
     shapes: HashMap<(clauses::Shape, bool), u32>,
     /// The data types of the records, by the sorted names of their fields.
     records: HashMap<Vec<String>, u32>,
+    /// The data types of several values, by their number.
+    several: HashMap<usize, u32>,
+    /// The operations that take this number of values from untyped code.
+    receivers: HashMap<values::Taken, u32>,
+    /// What the variables of the module say about their procedures.
+    procedures: crate::term::Procedures,
 }
 
 impl Definitions {
@@ -317,6 +328,8 @@ impl Definitions {
         ("unknown-hole", &[]),
         ("no-field", &["type", "name"]),
         ("not-matched", &["got"]),
+        ("several-values", &["type"]),
+        ("value-count", &["expected", "count"]),
         ("missing-arm", &["name"]),
         ("unknown-variant", &["name", "type"]),
         ("pattern-arity", &["name", "expected", "count"]),
@@ -375,6 +388,9 @@ impl Definitions {
             variadic: HashMap::new(),
             shapes: HashMap::new(),
             records: HashMap::new(),
+            several: HashMap::new(),
+            receivers: HashMap::new(),
+            procedures: crate::term::Procedures::default(),
             first_struct: 0,
             libraries_depth: 0,
         }
@@ -661,7 +677,7 @@ impl Definitions {
                     self.bind_variable(&alternative, context, span)?;
                     alternatives.push(alternative);
                 }
-                self.bind(name, Name::Overload(Arc::new(Overload { alternatives, fold: *fold, chain: false, any: None, otherwise: otherwise.clone() })), span)?;
+                self.bind(name, Name::Overload(Arc::new(Overload { alternatives, fold: *fold, chain: false, any: None, otherwise: otherwise.clone(), whole: None })), span)?;
             }
             ItemKind::Test { name, ty } => {
                 let ty = self.ty(&scope, ty)?;
@@ -686,7 +702,7 @@ impl Definitions {
                         return Err(self.problem("unbound", &[("name", alternative.clone())], span).into());
                     }
                 }
-                let overload = Overload { alternatives: alternatives.clone(), fold: *fold, chain: *chain, any: *any, otherwise: otherwise.clone() };
+                let overload = Overload { alternatives: alternatives.clone(), fold: *fold, chain: *chain, any: *any, otherwise: otherwise.clone(), whole: None };
                 self.bind(name, Name::Overload(Arc::new(overload)), span)?;
             }
             ItemKind::RuntimeForm { data, forms, join } => {

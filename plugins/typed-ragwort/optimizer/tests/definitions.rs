@@ -22,7 +22,7 @@ const PRELUDE: &str = "(require scheme scheme/typed scheme/effect)
     (list-ref results (modulo (length seen) (length results)))))
 (define (outcome procedure args)
   (set! seen '())
-  (let ((result (guard (raised (#t 'raised)) (list 'returned (apply procedure args)))))
+  (let ((result (guard (raised (#t 'raised)) (call-with-values (lambda () (apply procedure args)) (lambda results (cons 'returned results))))))
     (cons result seen)))
 (define (for-each-combination f samples)
   (let loop ((samples (reverse samples)) (args '()))
@@ -33,13 +33,18 @@ const PRELUDE: &str = "(require scheme scheme/typed scheme/effect)
   (for-each-combination
     (lambda (args) (if (equal? (outcome mine args) (outcome library args)) (void) (fail! name args (outcome mine args) (outcome library args))))
     samples))
+; `right?` is a test, a list of tests for several values, or `anything`.
+(define (fits? right? results)
+  (cond ((eq? right? 'anything) #t)
+        ((procedure? right?) (and (= (length results) 1) (right? (car results))))
+        (else (and (= (length results) (length right?)) (not (memq #f (map (lambda (test value) (test value)) right? results)))))))
 (define (returns! name library total right? samples)
   (define returned #f)
   (for-each-combination
     (lambda (args)
       (let ((result (car (outcome library args))))
         (if (eq? result 'raised) (void) (set! returned #t))
-        (if (if (eq? result 'raised) (not total) (right? (cadr result))) (void) (fail! name args result))))
+        (if (if (eq? result 'raised) (not total) (fits? right? (cdr result))) (void) (fail! name args result))))
     samples)
   ; If each call is an error, nothing was compared.
   (if (or returned (memq name '(raise error table-frozen? table-sealed? table-strict?))) (void) (fail! name 'no-result)))
@@ -334,6 +339,8 @@ impl Samples {
             .to_string();
         }
         match ty.call().expect("a type") {
+            // A list of tests is for several values.
+            ("Values", items) => format!("(list {})", items.iter().map(|ty| Self::test(ty, chosen)).collect::<Vec<_>>().join(" ")),
             ("List", [item]) => format!("(lambda (value) (and (list? value) (every {} value)))", Self::test(item, chosen)),
             ("Pair", [first, second]) => format!("(lambda (value) (and (pair? value) ({} (car value)) ({} (cdr value))))", Self::test(first, chosen), Self::test(second, chosen)),
             ("Nullable", [inner]) => format!("(lambda (value) (or (nil? value) ({} value)))", Self::test(inner, chosen)),
@@ -514,7 +521,12 @@ fn returns_type(files: &Files, name: &str, ty: &str) -> String {
             small.extend([("Int".to_string(), "SmallInt"), ("Number".to_string(), "SmallNumber")]);
         }
         let samples = Samples::lists(params.items().expect("the parameters").iter(), &small);
-        checks += &format!("(returns! '|{name}| {} {total} {} {samples})\n", files.library_name(name), Samples::test(result, &chosen));
+        // Untyped code can return any number of values.
+        let test = match result.symbol() {
+            Some("Any") => "'anything".to_string(),
+            _ => Samples::test(result, &chosen),
+        };
+        checks += &format!("(returns! '|{name}| {} {total} {test} {samples})\n", files.library_name(name));
     }
     checks
 }
@@ -606,6 +618,8 @@ fn the_comparison_finds_mistakes_that_the_kernel_cannot_see() {
         ("(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (Table k v))))", "(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (FrozenTable k v))))", "table-copy"),
         ("(primitive: unbox (forall (a) (-> ((ReadBox a)) a)))", "(primitive: unbox (forall (a) (-> ((ReadBox a)) (Box a))))", "unbox"),
         ("(test: table?/any (Table Any Any))", "(test: table?/any (Box Any))", "table?/any"),
+        ("(primitive: exact-integer-sqrt (-> (Int) (Values Int Int)))", "(primitive: exact-integer-sqrt (-> (Int) (Values Int String)))", "exact-integer-sqrt"),
+        ("(primitive: integer-sqrt (-> (Int) Int))", "(primitive: integer-sqrt (-> (Int) (Values Int Int)))", "integer-sqrt"),
         ("(primitive: string-length (-> (String) Int))", "(primitive: string-length (-> (String) String))", "string-length"),
         ("(primitive: string->list (-> (String #:opt Int Int) (List Char)))", "(primitive: string->list (-> (String #:opt Int Int) (List String)))", "string->list"),
         ("(primitive: string-cursor-next (-> (String StringCursor) StringCursor))", "(primitive: string-cursor-next (-> (String StringCursor) Int))", "string-cursor-next"),

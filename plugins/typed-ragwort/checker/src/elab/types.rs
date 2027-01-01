@@ -156,7 +156,7 @@ impl Definitions {
     /// Each parameter is a type, or `[name Type]` if later types mention it.
     fn function_type(&mut self, scope: &Scope, params: &[SExpr], result: &SExpr, mode: Mode) -> Elab<TermId> {
         let Some((param, rest)) = params.split_first() else {
-            let result = self.ty(scope, result)?;
+            let result = self.result_form(scope, result)?;
             return self.add(Term::Ret(mode, result));
         };
         let (name, ty) = match param.items() {
@@ -227,7 +227,8 @@ impl Definitions {
                     }
                     rest = next;
                 }
-                if count == 0 {
+                let is_values = self.types_of_values(term).is_some();
+                if count == 0 && !is_values {
                     text
                 } else {
                     format!("({text})")
@@ -278,6 +279,7 @@ impl Definitions {
                 match known.form {
                     DataForm::Struct | DataForm::Enum | DataForm::Symbols => TypeExprKind::Struct(data.checked_sub(self.first_struct)?),
                     DataForm::Record => TypeExprKind::Record(known.variants[0].fields.clone(), written),
+                    DataForm::Values => TypeExprKind::Values(written),
                     DataForm::Clauses => return None,
                     DataForm::Defined | DataForm::Opaque => TypeExprKind::Apply(known.name.clone(), written),
                 }
