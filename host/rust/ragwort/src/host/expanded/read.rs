@@ -252,6 +252,7 @@ impl<'h> Reader<'h> {
         let place = self.place(*place)?;
         let expression = match (self.text(*head, PART)?.as_str(), items) {
             ("quote", &[value]) => Expression::Quote(self.datum(value)),
+            ("undefined", &[]) => Expression::Undefined,
             ("local", &[local]) => Expression::Local(LocalId(Self::number(local, PART)?)),
             ("variable", &[slot]) => Expression::Variable(VariableSlot(Self::number(slot, PART)?)),
             ("import", &[module, slot, name]) => {

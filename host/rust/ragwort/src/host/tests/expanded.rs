@@ -233,6 +233,7 @@ impl Writer<'_> {
         let expression = module.expression(id);
         let head = match expression {
             Expression::Quote(_) => "quote",
+            Expression::Undefined => "undefined",
             Expression::Local(_) => "local",
             Expression::Variable(_) => "variable",
             Expression::Import { .. } => "import",
@@ -265,6 +266,7 @@ impl Writer<'_> {
                 self.put(format_args!(" "));
                 self.datum(*datum);
             }
+            Expression::Undefined => {}
             Expression::Local(local) => self.put(format_args!(" {}", local.0)),
             Expression::Variable(slot) => self.put(format_args!(" {}", slot.0)),
             Expression::Import { module, slot, name } => self.put(format_args!(" {module} {} {}", slot.0, name.as_deref().unwrap_or("#f"))),

@@ -385,13 +385,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Expands `define-values` to `(begin (define var (void)) ... (call-with-values (lambda () init) (lambda temps (set! var temp) ... (void))))`.
+    /// Expands `define-values` to `(begin (define var <undefined>) ... (call-with-values (lambda () init) (lambda temps (set! var temp) ... (void))))`. A variable whose value is
+    /// [`Value::UNDEFINED`] has none yet, so reading it in `init` is an error.
     fn define_values(&mut self, stx: Stx, formals: Stx, init: Stx) -> Result<Stx, ExpandError> {
         let (shaped, pairs) = self.temporaries(formals, 0)?;
         let void = self.build(stx, "void", &[])?;
+        let undefined = self.value(Value::UNDEFINED, stx)?;
         let (mut forms, mut sets) = (Vec::with_capacity(pairs.len() + 1), Vec::with_capacity(pairs.len() + 1));
         for (var, temp) in pairs {
-            forms.push(self.build(stx, "define", &[&[var, void]])?);
+            forms.push(self.build(stx, "define", &[&[var, undefined]])?);
             sets.push(self.build(stx, "set!", &[&[var, temp]])?);
         }
         sets.push(void);

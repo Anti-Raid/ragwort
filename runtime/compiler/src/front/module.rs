@@ -698,6 +698,8 @@ pub struct ModuleBuilder<'b, 'gc> {
     /// Names of module variables and the index of the top-level form that defines each.
     names: Vec<Value<'gc>>,
     defined_by: Vec<u32>,
+    /// The variables that the form in `defined_by` assigns, in place of being their definition. They have no value before.
+    defined_by_set: HashSet<u32>,
     /// Top-level bindings declared by definitions and explicit imports, as well as fallback implicit imports shadowed by them.
     bindings: HashMap<u64, Binding<'gc>>,
     implicit: HashMap<u64, Import<'gc>>,
@@ -855,6 +857,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             printer_object: None,
             names: Vec::new(),
             defined_by: Vec::new(),
+            defined_by_set: HashSet::default(),
             bindings: HashMap::default(),
             implicit: HashMap::default(),
             implicit_modules: Vec::new(),
@@ -1386,6 +1389,19 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     pub fn place(&self, slot: u32, form: u32, defining: Option<u32>) -> Place {
         let defined = self.defined_by.get(slot as usize).is_some_and(|&by| by < form) || defining == Some(slot);
         Place::Slot { slot, checked: !defined }
+    }
+
+    /// Notes that the form that defines `slot` does so with a `set!`, as `define-values` does.
+    pub fn define_by_set(&mut self, slot: u32) {
+        self.defined_by_set.insert(slot);
+    }
+
+    /// Returns the [`Place`] for assigning variable `slot` within top-level form `form`. The form that defines a variable this way can assign it before it has a value.
+    pub fn assigned_place(&self, slot: u32, form: u32, defining: Option<u32>) -> Place {
+        if self.defined_by_set.contains(&slot) && self.defined_by.get(slot as usize) == Some(&form) {
+            return Place::Slot { slot, checked: false };
+        }
+        self.place(slot, form, defining)
     }
 
     /// Registers `value` as the constant value of variable `slot`: a table type, or the table of an enum's variant without fields.

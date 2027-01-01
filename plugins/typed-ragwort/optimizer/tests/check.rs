@@ -194,15 +194,17 @@ fn several_values() {
         "(define: (f [n Int]) -> Int (define-values (q r) (halves n)) (set! q (+ r 1)) q)",
         // Nothing calls `later` before `q` has its value.
         "(define: (f [n Int]) -> Int (define: (later) -> Int (other)) (define: (other) -> Int q) (define x 5) (define-values (q r) (halves x)) (+ q (later)))",
+        // These read `q` too early, which the runtime catches. See `a_read_that_comes_too_early_raises_an_error`.
+        "(define: (f [n Int]) -> Int (define (early) q) (define x (early)) (define-values (q r) (halves n)) q)",
+        "(define: (f [n Int]) -> Int (define-values (q r) (begin (list q) (halves n))) q)",
+        // A procedure without types can mention a later variable without one.
+        "(define: (f [n Int]) -> Int (define (later) q) (define q 5) (later))",
     ] {
         reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &["main.rg: ok"]);
     }
     for (body, message) in [
         ("(define: (f [n Int]) -> String (define-values (q r) (halves n)) q)", "expected `String`, got `Int`"),
         ("(define: (f [n Int]) -> Int (define-values (q r) (halves n)) (set! q \"a\") q)", "expected `Int`, got `String`"),
-        // These can see that `q` is `#<void>` at first.
-        ("(define: (f [n Int]) -> Int (define (early) q) (define x (early)) (define-values (q r) (halves n)) q)", "expected `Int`, got `Any`"),
-        ("(define: (f [n Int]) -> Int (define-values (q r) (begin (list q) (halves n))) q)", "expected `Int`, got `Any`"),
     ] {
         reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &[message]);
     }
@@ -239,13 +241,94 @@ fn define_values_with_types() {
         ("(define-values: ([a Int] b) (halves 7)) (define: (f) -> String a)", "expected `String`, got `Int`"),
         ("(define-values: ([a Int] b) (halves 7)) (set! a \"a\")", "expected `Int`, got `String`"),
         ("(define-values: ([a Int] b) (halves 7)) (define (plain) (set! a \"a\"))", "untyped code cannot `set!` typed binding `a`"),
-        // The producer runs `early`, which reads `#<void>`.
-        ("(define: (early) -> Int a) (define-values: ([a Int] b) (halves (early)))", "`a` could be read before it has its value"),
-        ("(define (early) a) (define hook (box early)) (define-values: ([a Int] b) (begin ((unbox hook)) (halves 7)))", "`a` could be read before it has its value"),
-        ("(define: (f) -> Int (define (early) a) (define x (early)) (define-values: ([a Int] b) (halves 7)) a)", "`a` could be read before it has its value"),
     ] {
         reports(&mut session, &format!("(require scheme scheme/typed lib) {body}"), &[message]);
     }
+}
+
+/// The types do not show that code reads a variable before its definition. The proofs rely on the runtime, which has to raise an error.
+#[test]
+fn a_read_that_comes_too_early_raises_an_error() {
+    let mut session = session();
+    for body in [
+        "(define: (f) -> Int (define: (early) -> Int q) (define: x Int (early)) (define: q Int 5) x) (f)",
+        "(define: (f) -> Int (define (early) q) (define x (early)) (define q 5) x) (f)",
+        "(define: (f) -> Int (define: (early) -> Int a) (define: x Int (early)) (define-values: ([a Int] b) (values 1 2)) x) (f)",
+        "(define: (early) -> Int a) (define-values: ([a Int] b) (values (early) 2))",
+        "(define: (early) -> Int a) (define: hook (Box (-> () Int)) (box early)) (define-values: ([a Int] b) (begin ((unbox hook)) (values 1 2)))",
+    ] {
+        let source = typed(body);
+        reports(&mut session, &source, &["main.rg: ok"]);
+        let report = session.add("lib", "lib.rg", &source).expect("a report").to_string();
+        assert!(report.contains("raised an error") && report.contains("undefined variable"), "{source}\n\n{report}");
+    }
+}
+
+/// A test narrows a variable of a `define` in a procedure, as it does for one of a `let`.
+#[test]
+fn tests_narrow_the_variables_of_definitions() {
+    let mut session = session();
+    let untyped = "(define (untyped) 5)";
+    for body in [
+        "(define x (untyped)) (if (int? x) x 0)",
+        // Nothing runs `helper` before `x` has its value.
+        "(define (helper) (list x)) (define x (untyped)) (helper) (if (int? x) x 0)",
+        "(define x (untyped)) (define y (untyped)) (define s (if (int? x) x 0)) (if (int? y) (+ s y) s)",
+        "(define-values (a b) (values (untyped) 1)) (define x a) (if (int? x) x b)",
+        "(define: x (Nullable Int) (if (int? (untyped)) 1 #nil)) (if x x 0)",
+        "(letrec ((x (untyped))) (if (int? x) x 0))",
+    ] {
+        reports(&mut session, &typed(&format!("{untyped} (define: (f) -> Int {body})")), &["main.rg: ok"]);
+    }
+    for body in ["(define (early) x) (define y (early)) (define x (untyped)) (if (int? x) x 0)", "(define x (untyped)) (set! x 6) (if (int? x) x 0)"] {
+        reports(&mut session, &typed(&format!("{untyped} (define: (f) -> Int {body})")), &["expected `Int`, got `Any`"]);
+    }
+}
+
+/// A variable that a test narrows must keep its value, also if a continuation gives its definition another one. That holds for a variable of a `let`, so the checker and the
+/// compiler have to agree on which definitions are one: `Module::letrec` here, and `entangled` in the compiler.
+#[test]
+fn a_narrowed_definition_keeps_its_value() {
+    let mut session = session();
+    let untyped = "(define saved #f) (define first #f) (define count 0) (define (never) #f)
+        (define (capture) (call/cc (lambda (k) (set! saved k) 1)))
+        (define (finish read) (set! count (+ count 1)) (if (= count 1) (begin (set! first read) (saved \"changed\")) (first)))";
+    let mut random = 1_u32;
+    let mut narrowed = 0;
+    for number in 0..120 {
+        let mut next = |limit: u32| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (random >> 16) % limit
+        };
+        let place = next(6);
+        let mut body = String::new();
+        for position in 0..6 {
+            if position == place {
+                body.push_str("(define x (capture)) ");
+            }
+            // The mentions never run, so no read comes too early.
+            let mut mentioned = [next(8), next(8)].map(|number| format!("d{number}"));
+            if next(4) == 0 {
+                mentioned[0] = "x".to_string();
+            }
+            let mention = mentioned.iter().filter(|name| !["d6", "d7"].contains(&name.as_str())).cloned().collect::<Vec<_>>().join(" ");
+            body.push_str(&match next(5) {
+                0 | 1 => format!("(define: d{position} Any (lambda () (if (never) (list 0 {mention}) 1))) "),
+                2 => format!("(define: d{position} Any (begin (if (never) (set! d{} 1) 2) 3)) ", next(6)),
+                _ => format!("(define: d{position} Any (if (never) (list 0 {mention}) 1)) "),
+            });
+        }
+        let source = typed(&format!("{untyped} (define: (f) -> Any {body} (if (int? x) (finish (lambda () (+ x 1))) (finish #f))) (f)"));
+        let report = session.check("main", "main.rg", &source).expect("a report").to_string();
+        if report.contains("main.rg: ok") {
+            narrowed += 1;
+            let report = session.add(&format!("lib{number}"), "lib.rg", &source).expect("a report").to_string();
+            assert!(report.contains("lib.rg: ok"), "{source}\n\n{report}");
+        } else {
+            assert!(report.contains("got `Any`") || report.contains("got `(Nullable Any)`"), "{source}\n\n{report}");
+        }
+    }
+    assert!((20..100).contains(&narrowed), "{narrowed} programs were narrowed");
 }
 
 /// A part that the checker does not know hides no mistake in the other parts.

@@ -162,6 +162,8 @@ pub enum Library {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
     Quote(DatumId),
+    /// No value yet. It is only the value of a `Letrec` binding of a `define-values`, whose `SetLocal` comes in a later binding. Reading the variable before is an error.
+    Undefined,
     Local(LocalId),
     Variable(VariableSlot),
     /// A variable of another module, which calls it `name`.
@@ -194,7 +196,7 @@ impl Expression {
     /// Returns the expressions that this one is made of, in the order in which the data has them.
     pub fn parts(&self) -> Vec<ExpressionId> {
         match self {
-            Self::Quote(_) | Self::Local(_) | Self::Variable(_) | Self::Import { .. } => Vec::new(),
+            Self::Quote(_) | Self::Undefined | Self::Local(_) | Self::Variable(_) | Self::Import { .. } => Vec::new(),
             Self::If { test, then, other } => vec![*test, *then, *other],
             Self::Switch { index, arms, other } => {
                 let mut parts = vec![*index];

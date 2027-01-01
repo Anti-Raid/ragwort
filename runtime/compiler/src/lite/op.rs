@@ -257,6 +257,8 @@ pub enum Op {
     /// Finds the position of the type of the value in `from` among the variants of the enum in `kind`. It is `#f` for any other value.
     VariantIndex { to: u8, from: u8, kind: u8 },
     Unbox { to: u8, from: u8 },
+    /// Moves the value of a local variable, or fails if the definition of the variable has not run yet.
+    Defined { to: u8, from: u8 },
     SetBox { target: u8, from: u8 },
 
     // Table operations with a constant key. The next operation is the `Site` that names their cell.

@@ -335,6 +335,7 @@ impl<'gc> Writer<'_, '_, 'gc> {
                     }
                 }
             }
+            Core::Quote(Value::UNDEFINED) => self.leaf("undefined", place, &[], out)?,
             Core::Quote(value) => self.leaf("quote", place, &[*value], out)?,
             Core::Ref(Place::Local(var)) => self.leaf("local", place, &[slot_value(var.0)], out)?,
             Core::Ref(Place::Slot { slot, .. }) => self.leaf("variable", place, &[slot_value(*slot)], out)?,

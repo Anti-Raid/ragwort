@@ -188,7 +188,10 @@ impl Definitions {
     /// `(let-values (((a b) value)) body)`.
     pub(super) fn receive(&mut self, scope: &Scope, module: &Module, vars: &[VarId], values: term::TermId, body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
         if let [var] = vars {
-            return self.let_bindings(scope, module, &[Binding { var: *var, ty: None, value: values }], body, hint);
+            let layer = self.let_bindings(scope, module, &[Binding { var: *var, ty: None, value: values }])?;
+            let hint = self.below(hint, scope, 1)?;
+            let body = self.infer(&layer.inside, Code::Term(module, body), hint)?;
+            return self.wrapped(&layer.inside, layer.values, body);
         }
         let value = self.infer(scope, Code::Term(module, values), None)?;
         let taken = Taken { count: vars.len(), has_rest: false };

@@ -36,6 +36,18 @@ pub struct Confirmed {
     pub items: usize,
 }
 
+/// What a `let` or a `letrec` puts around its body.
+pub(super) struct Layer {
+    /// The number of variables around it.
+    depth: u32,
+    /// The scope of its body.
+    pub(super) inside: Scope,
+    /// The types of the variables of a `letrec`, which exist before they have a value.
+    declared: Vec<TermId>,
+    /// The values of a `let`, or the assignments of a `letrec`, for [`Definitions::wrapped`].
+    pub(super) values: Vec<(Typed, bool)>,
+}
+
 impl Definitions {
     /// A quoted list with more items is made of parts, since the kernel has a limit on nesting.
     const PART: usize = 100;
@@ -681,9 +693,9 @@ impl Definitions {
             }
             term::Term::Let(bindings, body) => match self.exact_test(scope, module, bindings, *body, hint)? {
                 Some(value) => Ok(value),
-                None => self.let_bindings(scope, module, bindings, *body, hint),
+                None => self.definitions(scope, module, id, hint),
             },
-            term::Term::Letrec(bindings, body) => self.letrec(scope, module, bindings, *body, hint),
+            term::Term::Letrec(..) => self.definitions(scope, module, id, hint),
             term::Term::Loop { name, bindings, body } => self.named_let(scope, module, *name, bindings, *body, hint),
             term::Term::Literal(Literal::Symbol(name)) if let Some(value) = self.symbol_of(scope, name, hint, span)? => Ok(value),
             term::Term::Literal(literal) => self.literal(scope, literal, span),
@@ -1016,7 +1028,43 @@ impl Definitions {
         Ok(Typed { term: self.resolve(value.term, scope.depth)?, ty: self.resolve(value.ty, scope.depth)?, mode: value.mode })
     }
 
-    pub(super) fn let_bindings(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+    /// Elaborates the `let` or `letrec` `term`. A body with many definitions is a long chain of them, so this goes along the chain in a loop.
+    fn definitions(&mut self, scope: &Scope, module: &Module, term: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+        let mut inside = scope.clone();
+        let mut layers = Vec::new();
+        let mut rest = term;
+        loop {
+            let (layer, body) = match module.term(rest) {
+                // It can be an `and` or an `or`, which `term` knows.
+                term::Term::Let(bindings, body) if !layers.is_empty() && Self::is_kept_test(module, bindings, *body) => break,
+                term::Term::Let(bindings, body) => (self.let_bindings(&inside, module, bindings)?, *body),
+                term::Term::Letrec(bindings, body) => (self.letrec(&inside, module, bindings)?, *body),
+                _ => break,
+            };
+            inside = layer.inside.clone();
+            layers.push(layer);
+            rest = body;
+        }
+        let hint = self.below(hint, scope, inside.depth - scope.depth)?;
+        let mut value = self.infer(&inside, Code::Term(module, rest), hint)?;
+        for layer in layers.into_iter().rev() {
+            value = self.wrapped(&layer.inside, layer.values, value)?;
+            if layer.declared.is_empty() {
+                continue;
+            }
+            let depth = layer.depth + layer.declared.len() as u32;
+            let (mut term, mut ty) = (self.resolve(value.term, depth)?, self.resolve(value.ty, depth)?);
+            for (index, own) in layer.declared.into_iter().enumerate().rev() {
+                let own = self.resolve(own, layer.depth + index as u32)?;
+                term = self.add(Term::Declare(own, term))?;
+                ty = self.kernel.store.lower(ty)?.ok_or(Refusal::Rule("the type of this body mentions a variable that is out of scope"))?;
+            }
+            value = Typed { term, ty, mode: Mode::Prog };
+        }
+        Ok(value)
+    }
+
+    pub(super) fn let_bindings(&mut self, scope: &Scope, module: &Module, bindings: &[Binding]) -> Elab<Layer> {
         let mut values = Vec::with_capacity(bindings.len());
         for binding in bindings {
             values.push(self.bound_value(scope, module, binding)?);
@@ -1034,13 +1082,11 @@ impl Definitions {
             inside = self.extend_as(&inside, &variable.name, Some(binding.var), entry)?;
             bound.push((value, variable.assigned));
         }
-        let hint = self.below(hint, scope, bound.len() as u32)?;
-        let body = self.infer(&inside, Code::Term(module, body), hint)?;
-        self.wrapped(&inside, bound, body)
+        Ok(Layer { depth: scope.depth, inside, declared: Vec::new(), values: bound })
     }
 
     /// The variables exist from the start and get their values in order, as by `letrec*`.
-    fn letrec(&mut self, scope: &Scope, module: &Module, bindings: &[Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
+    fn letrec(&mut self, scope: &Scope, module: &Module, bindings: &[Binding]) -> Elab<Layer> {
         let mut inside = scope.clone();
         let mut types = Vec::with_capacity(bindings.len());
         for binding in bindings {
@@ -1052,10 +1098,10 @@ impl Definitions {
             };
             let ty = match written {
                 Some(ty) => ty,
-                // Its one `set!` says what it is.
-                None if matches!(module.term(binding.value), term::Term::Unset) => self.hole(&inside)?,
+                // Its one `set!` says what it is. The type is open in the scope around the `letrec`, so that an earlier variable without a type can have it as a part of its own.
+                None if matches!(module.term(binding.value), term::Term::Unset) => self.hole(scope)?,
                 None if module.vars[binding.var.0 as usize].assigned => self.add(Term::Base(Base::Any))?,
-                None => self.hole(&inside)?,
+                None => self.hole(scope)?,
             };
             types.push(ty);
             inside = self.extend_as(&inside, &module.vars[binding.var.0 as usize].name, Some(binding.var), Entry::late(ty))?;
@@ -1071,17 +1117,7 @@ impl Definitions {
             steps.push((self.assign(&inside, variable, Code::Term(module, binding.value))?, false));
             inside = self.extend(&inside, "", Entry::plain(Count::Many, void))?;
         }
-        let hint = self.below(hint, scope, inside.depth - scope.depth)?;
-        let body = self.infer(&inside, Code::Term(module, body), hint)?;
-        let body = self.wrapped(&inside, steps, body)?;
-        let depth = scope.depth + types.len() as u32;
-        let (mut term, mut ty) = (self.resolve(body.term, depth)?, self.resolve(body.ty, depth)?);
-        for (index, own) in types.into_iter().enumerate().rev() {
-            let own = self.resolve(own, scope.depth + index as u32)?;
-            term = self.add(Term::Declare(own, term))?;
-            ty = self.kernel.store.lower(ty)?.ok_or(Refusal::Rule("the type of this body mentions a variable that is out of scope"))?;
-        }
-        Ok(Typed { term, ty, mode: Mode::Prog })
+        Ok(Layer { depth: scope.depth, inside, declared: types, values: steps })
     }
 
     /// If `body` raises a value, which can be anything, the result is that of `handler`.

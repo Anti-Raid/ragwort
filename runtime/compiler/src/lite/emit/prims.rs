@@ -91,6 +91,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::IsFixnum, &[from]) => Op::IsFixnum { to, from },
             (Intrinsic::Not, &[from]) => Op::Not { to, from },
             (Intrinsic::Unbox, &[from]) => Op::Unbox { to, from },
+            (Intrinsic::Defined, &[from]) => Op::Defined { to, from },
             (Intrinsic::KindIndex, &[from]) => Op::KindIndex { to, from },
             (Intrinsic::VectorLength, &[from]) => Op::VectorLength { to, from },
             (Intrinsic::TableMeta, &[from]) => Op::TableMeta { to, from },

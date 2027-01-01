@@ -2364,6 +2364,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_on_error(code, into);
                     return;
                 }
+                Intrinsic::Defined => {
+                    code.local_get(only).local_tee(into).i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                    self.raise_fault(code, Fault::Unbound);
+                    code.end();
+                    return;
+                }
                 Intrinsic::VectorLength => return self.vector_length(code, intrinsic, only, into),
                 Intrinsic::StringLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringLength, &locals, into),
                 Intrinsic::TableLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableLength, &locals, into),

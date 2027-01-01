@@ -4,8 +4,8 @@
 //! - [`Bind::Val`] for non-recursive values, non-self-recursive lambdas, and unreferenced
 //!   effectful expressions,
 //! - [`Bind::Fix`] for strongly connected components of unassigned, mutually recursive lambdas,
-//! - Initial [`Bind::Val`] bindings to `#<void>` followed by [`l2::Node::Set`] assignments only for
-//!   complex bindings exhibiting true forward value dependencies.
+//! - Initial [`Bind::Val`] bindings to [`Value::UNDEFINED`] followed by [`l2::Node::Set`] assignments only for
+//!   complex bindings exhibiting true forward value dependencies. A read that could come before the assignment gets a check, see [`L2::check_early_reads`].
 //!
 //! Traversal is performed iteratively via an explicit task stack, tracking free variable usages on a companion stack.
 
@@ -16,6 +16,9 @@ use crate::passes::hash::{HashMap, HashSet};
 use crate::passes::ir::l1::{self, L1};
 use crate::passes::ir::l2::{self, Bind, Fun, Id, L2, Node};
 use crate::passes::ir::Supply;
+use crate::front::Request;
+use crate::passes::Prim;
+use ragwort_common_intrinsics::Intrinsic;
 
 /// Maximum number of mutually recursive closures in a single `Fix` group. The emitter stages each closure of a group in one of its `STAGE` scratch registers, so a group cannot be larger than that.
 pub const MAX_FIX_GROUP: usize = 16;
@@ -32,7 +35,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
             Keep,
             Make(l1::Id<'s>),
         }
-        let mut cx = Cx { mc, tree: self, supply: &mut supply };
+        let mut cx = Cx { mc, tree: self, supply: &mut supply, has_undefined: false };
         let mut usages = vec![Usage::default()];
         let mut vals: Vec<Id<'id>> = Vec::new();
         // Stack of lowered initializers and their free variable usages for active enclosing binding forms.
@@ -50,7 +53,11 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 Task::Expr(id) => {
                     cx.tree.at(from.site(id));
                     match from[id] {
-                    l1::Node::Quote(value) => vals.push(cx.tree.add(Node::Quote(value))),
+                    l1::Node::Quote(value) => {
+                        // `define-values` starts its variables with it.
+                        cx.has_undefined |= value == Value::UNDEFINED;
+                        vals.push(cx.tree.add(Node::Quote(value)));
+                    }
                     l1::Node::Ref(var) => {
                         usage.used.insert(var);
                         vals.push(cx.tree.add(Node::Ref(var)));
@@ -136,7 +143,112 @@ impl<'id, 'gc> L2<'id, 'gc> {
             }
             todo.extend(then.drain(..).rev());
         }
-        (vals.pop().expect("the root's fixed"), supply)
+        let root = vals.pop().expect("the root's fixed");
+        if cx.has_undefined {
+            self.check_early_reads(root);
+        }
+        (root, supply)
+    }
+
+    /// Puts a check around each read of a variable that could run before the variable has its value.
+    ///
+    /// Such a variable starts as [`Value::UNDEFINED`], and a later binding of the same `let` assigns it. Code after that binding runs later too, so only the code up to
+    /// its end needs checks. An assignment that might not run, such as one in a branch or in a procedure, changes nothing here.
+    /// A read whose value nothing uses is gone by now, so it raises no error.
+    fn check_early_reads(&mut self, root: Id<'id>) {
+        /// Where code is. `depth` is the number of `let`s around it. When a binding of one of them is done, the code has surely run if the number of that `let` is at
+        /// least `sure`.
+        #[derive(Clone, Copy)]
+        struct Place {
+            depth: u32,
+            sure: u32,
+        }
+        impl Place {
+            /// Returns the place of code that might not run.
+            fn unsure(self) -> Self {
+                Place { depth: self.depth, sure: self.depth }
+            }
+        }
+        enum Task<'id> {
+            Expr(Id<'id>, Place),
+            /// Visits the rest of a `let` from the binding with this index.
+            Bind(Id<'id>, usize, Place),
+            /// The end of a binding of the `let` with this number.
+            Done(u32),
+        }
+        // The variables without a value so far, each with the number of its `let`, and for each `let` around the code those that the current binding assigns.
+        let mut undefined: HashMap<Var, u32> = HashMap::default();
+        let mut assigned: HashMap<u32, Vec<Var>> = HashMap::default();
+        let mut todo = vec![Task::Expr(root, Place { depth: 0, sure: 0 })];
+        let mut then = Vec::new();
+        while let Some(task) = todo.pop() {
+            match task {
+                Task::Done(number) => {
+                    for var in assigned.remove(&number).unwrap_or_default() {
+                        undefined.remove(&var);
+                    }
+                }
+                Task::Bind(at, index, place) => {
+                    let Node::Let(binds, body) = self[at] else { unreachable!("a let") };
+                    let inside = Place { depth: place.depth + 1, sure: place.sure };
+                    let Some(&bind) = self[binds].get(index) else {
+                        todo.push(Task::Expr(body, inside));
+                        continue;
+                    };
+                    match bind {
+                        Bind::Val(var, init) => {
+                            match self[init] {
+                                Node::Quote(Value::UNDEFINED) => _ = undefined.insert(var, place.depth),
+                                // Nothing can call the procedure before it is in the variable.
+                                Node::Set(var, value) if matches!(self[value], Node::Lambda(_)) && undefined.get(&var) == Some(&place.depth) => _ = undefined.remove(&var),
+                                _ => {}
+                            }
+                            then.extend([Task::Expr(init, inside), Task::Done(place.depth)]);
+                        }
+                        Bind::Fix(group) => {
+                            for &(_, fun) in &self[group] {
+                                then.extend(self[self[fun].clauses].iter().map(|clause| Task::Expr(clause.body, inside.unsure())));
+                            }
+                        }
+                    }
+                    then.push(Task::Bind(at, index + 1, place));
+                }
+                Task::Expr(id, place) => match self[id] {
+                    Node::Ref(var) => {
+                        if undefined.contains_key(&var) {
+                            self.at(self.site(id));
+                            let read = self.add(Node::Ref(var));
+                            let args = self.list([read]);
+                            self.set(id, Node::Intrinsic(Prim::Intrinsic(Intrinsic::Defined), args));
+                        }
+                    }
+                    Node::Let(..) => then.push(Task::Bind(id, 0, place)),
+                    Node::Seq(first, second) => then.extend([Task::Expr(first, place), Task::Expr(second, place)]),
+                    Node::Set(var, value) => {
+                        if let Some(&number) = undefined.get(&var)
+                            && place.sure <= number
+                        {
+                            assigned.entry(number).or_default().push(var);
+                        }
+                        then.push(Task::Expr(value, place));
+                    }
+                    Node::Lambda(fun) => then.extend(self[self[fun].clauses].iter().map(|clause| Task::Expr(clause.body, place.unsure()))),
+                    Node::Intrinsic(Prim::Request(Request::Receive), args) => {
+                        for (index, &arg) in self[args].iter().enumerate() {
+                            match self[arg] {
+                                // The consumer and the producer surely run. A `define-values` with a rest variable assigns in its consumer.
+                                Node::Lambda(fun) if index < 2 && self[self[fun].clauses].len() == 1 => {
+                                    then.extend(self[self[fun].clauses].iter().map(|clause| Task::Expr(clause.body, place)));
+                                }
+                                _ => then.push(Task::Expr(arg, place.unsure())),
+                            }
+                        }
+                    }
+                    _ => self.children(id, |child| then.push(Task::Expr(child, place.unsure()))),
+                },
+            }
+            todo.extend(then.drain(..).rev());
+        }
     }
 }
 
@@ -145,6 +257,8 @@ struct Cx<'t, 's, 'id, 'gc> {
     tree: &'t mut L2<'id, 'gc>,
     /// Identifier generator for variables bound to the results of assignment expressions during fallback desugaring.
     supply: &'s mut Supply,
+    /// Whether some variable starts as [`Value::UNDEFINED`].
+    has_undefined: bool,
 }
 
 /// Tracks variables referenced and mutated within an expression, excluding those bound locally within it.
@@ -367,7 +481,7 @@ impl<'id> Cx<'_, '_, 'id, '_> {
         let mut bound: HashSet<Var> = HashSet::default();
         let mut pending_fix: Vec<Pending<'id>> = Vec::new();
         let mut out = Vec::with_capacity(indexed.len());
-        let mut iter = indexed.into_iter().peekable();
+        let mut iter = indexed.into_iter();
 
         while let Some((idx, var, init)) = iter.next() {
             if !assigned.contains(&var) && used.contains(&var) && matches!(self.tree[init], Node::Lambda(_)) {
@@ -383,13 +497,10 @@ impl<'id> Cx<'_, '_, 'id, '_> {
                 }
                 out.push(Bind::Val(var, init));
             } else {
-                // Detected forward reference to an uninitialized variable: desugar remaining bindings into `#<void>` initialization followed by `Set` assignments in original source order.
-                let mut rest: Vec<Pending<'id>> = std::mem::take(&mut pending_fix);
-                rest.push((idx, var, init));
-                rest.extend(iter);
-                rest.sort_by_key(|&(original, _, _)| original);
-                self.fallback(rest.into_iter().map(|(_, var, init)| (var, init)), &used, &mut out);
-                break;
+                // A forward reference to an uninitialized variable. Only the bindings that it needs become assignments, so that the others stay variables that nothing can change.
+                let group = Self::entangled((idx, var, init), &mut pending_fix, &mut iter, &bound, &fv);
+                bound.extend(group.iter().map(|&(_, var, _)| var));
+                self.fallback(group.into_iter().map(|(_, var, init)| (var, init)), &used, &mut out);
             }
         }
 
@@ -405,11 +516,52 @@ impl<'id> Cx<'_, '_, 'id, '_> {
         (self.with(out, body), usage)
     }
 
-    /// Desugars `rest` using the general fallback strategy: binds referenced variables to `#<void>`, then sequentially assigns each initializer or evaluates impure unused initializers for their side effects.
+    /// Returns `first` with all bindings that it needs and that are not bound yet, in source order. Takes them out of the waiting functions in `pending_fix` and the bindings of `later`.
+    /// Everything up to the last needed binding of `later` comes along, since the values run in order.
+    ///
+    /// The type checker relies on this: a variable that is not in such a group and that no `set!` names keeps its value, also if a continuation runs a part of the body again. It
+    /// finds the groups by the same rule (`Module::letrec` in `plugins/typed-ragwort`).
+    fn entangled(
+        first: Pending<'id>,
+        pending_fix: &mut Vec<Pending<'id>>,
+        later: &mut impl Iterator<Item = Pending<'id>>,
+        bound: &HashSet<Var>,
+        fv: &HashMap<Var, HashSet<Var>>,
+    ) -> Vec<Pending<'id>> {
+        let mut waiting: HashMap<Var, Pending<'id>> = pending_fix.drain(..).map(|item| (item.1, item)).collect();
+        let mut members = HashSet::default();
+        members.insert(first.1);
+        let mut group = vec![first];
+        let mut next = 0;
+        while let Some(&(_, var, _)) = group.get(next) {
+            next += 1;
+            for needed in &fv[&var] {
+                if bound.contains(needed) {
+                    continue;
+                }
+                if let Some(item) = waiting.remove(needed) {
+                    members.insert(item.1);
+                    group.push(item);
+                }
+                while !members.contains(needed) {
+                    let Some(item) = later.next() else { break };
+                    members.insert(item.1);
+                    group.push(item);
+                }
+            }
+        }
+        group.sort_by_key(|&(original, _, _)| original);
+        pending_fix.extend(waiting.into_values());
+        pending_fix.sort_by_key(|&(original, _, _)| original);
+        group
+    }
+
+    /// Desugars `rest` using the general fallback strategy: binds referenced variables to [`Value::UNDEFINED`], then sequentially assigns each initializer or evaluates impure unused initializers for their side effects.
     fn fallback(&mut self, rest: impl IntoIterator<Item = (Var, Id<'id>)>, used: &HashSet<Var>, out: &mut Vec<Bind<'id>>) {
         let rest: Vec<(Var, Id<'id>)> = rest.into_iter().collect();
         for &(var, _) in rest.iter().filter(|(var, _)| used.contains(var)) {
-            out.push(Bind::Val(var, self.tree.add(Node::Quote(Value::VOID))));
+            self.has_undefined = true;
+            out.push(Bind::Val(var, self.tree.add(Node::Quote(Value::UNDEFINED))));
         }
         for (var, init) in rest {
             if used.contains(&var) {

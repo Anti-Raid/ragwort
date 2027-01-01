@@ -412,6 +412,13 @@ impl<'gc> Machine<'_, 'gc> {
                     };
                     frame.set(to, answer);
                 }
+                Op::Defined { to, from } => {
+                    let value = frame.get(from);
+                    if value == Value::UNDEFINED {
+                        return Err(self.fault(Fault::Unbound));
+                    }
+                    frame.set(to, value);
+                }
                 Op::Unbox { to, from } => {
                     let value = frame.get(from);
                     let content = match value.downcast_tag(self.boxes) {

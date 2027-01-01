@@ -248,9 +248,13 @@ Checking runs on the **front-end typed AST before `match` desugaring**, with `Sy
 - **Top-level expressions that use a definition which is not `AnySafe`**, such as `(display (fast 3))`, are checked as typed code.
 - **`(declare f T)`** gives a type to a `define` of the same module, which is then checked against `T` like a `define:`. A `declare` without a definition is an error.
 - **Typed `(define: (f [x1 P1] ...) -> R body)` / `(define: [x T] expr)`:** strictly checked using all rules in Section 5. Only a `lambda` can have a `forall` type.
-- **`(define-values: ([x1 T1] ...) expr)`:** the same for several values. A name without a type gets that of its value. Code that runs before the variables have their values must not mention them.
+- **`(define-values: ([x1 T1] ...) expr)`:** the same for several values. A name without a type gets that of its value. Reading one before it has its value is an error at run time, as for `define:`.
 - **Optional `(rg/typed)` file directive:** treats every plain `define` in that file as `define:`.
 - **Mutable container constructors (inside `define:`):** `(vector e1 ...)`, `(box e)`, and `(table k1 v1 ...)` synthesize `(Vector Any)` / `(Box Any)` / `(Table Any Any)` in synth mode (requiring elements `⇐ Any`), and check against `(Vector T)` / `(Box T)` / `(Table K V)` in check mode (e.g. `(let (([v (Vector Int)] (vector 1 2))) ...)`).
+- **`define` in a procedure:** a variable of such a `define` (or of a `letrec`) is like one of a `let`, so a test narrows it, unless
+  - a `set!` or a `define-values` gives it its value, or
+  - it is part of a forward reference: an earlier value, other than a `lambda`, can need a later variable. In `(define (early) x) (define y (early)) (define x (f))`, that is `x`.
+- *(Runtime invariant for narrowed variables: such a variable keeps its value, also if a continuation runs its definition again. `Module::letrec` in the checker and `entangled` in the compiler find these variables by the same rule.)*
 - *(Runtime invariant for `letrec`: reading an uninitialized `letrec` binding must raise a runtime error (`Never <: T`), never return a raw sentinel value.)*
 
 ### 5.2 Procedures, Two-Phase Generic Calls & Polymorphic Builtins

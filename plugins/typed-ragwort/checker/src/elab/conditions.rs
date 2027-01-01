@@ -145,6 +145,11 @@ impl Definitions {
         true
     }
 
+    /// Returns whether the `let` can be what `and` and `or` stand for, which [`Definitions::exact_test`] elaborates.
+    pub(super) fn is_kept_test(module: &Module, bindings: &[term::Binding], body: term::TermId) -> bool {
+        Self::kept_test(module, bindings, body).is_some()
+    }
+
     /// Elaborates `(and test then)` and `(or test other)` as `(if test then #f)` and `(if test #t other)`, if the test gives a `Bool` there. Each part of the test then
     /// says something about the variables in it. Returns nothing for any other `let`.
     pub(super) fn exact_test(&mut self, scope: &Scope, module: &Module, bindings: &[term::Binding], body: term::TermId, hint: Option<TermId>) -> Elab<Option<Typed>> {

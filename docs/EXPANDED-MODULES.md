@@ -85,7 +85,7 @@ The data is a list of entries. Each starts with its name. Look entries up by nam
 | `(variables (name (property ...) assigned?) ...)` | The module's variables. Code names a variable by its position in this list, its *slot*. Some hold a macro, or something that only ragwort uses. `assigned?` tells whether a `set!` changes it. |
 | `(types ...)` | The table types and enums that the module defines, see below. |
 | `(provide ...)` | What the module provides: `(variable name slot)`, `(syntax name)` for a macro, or `(import name module slot original-name)` for something that it passes on. |
-| `(forms ...)` | The top-level forms in order: `(define slot value)`, `(expression value)`, or `(define-types value)`, which is the code that a `struct:` or an `enum` expands to. |
+| `(forms ...)` | The top-level forms in order: `(define slot value)`, `(expression value)`, or `(define-types value)`, which is the code that a `struct:` or an `enum` expands to. A `define-values` is an `expression` that assigns its variables, and no `define` has them. |
 
 Two modules with the same name cannot be told apart in the data, so give each module its own.
 
@@ -109,13 +109,14 @@ Code that a macro adds has the place where the macro is used.
 | Expression | Meaning |
 | --- | --- |
 | `(quote place value)` | A constant. It can be a value that no source can write, such as a table type. |
+| `(undefined place)` | No value yet. Only a `define-values` in a body has it, as the value of each variable in a `letrec`. A later binding assigns them, and reading one before is an error. |
 | `(local place id)` | A local variable. Each has a number of its own in the module. |
 | `(variable place slot)` | A variable of the module. |
 | `(import place module slot name)` | The variable `slot` of another module, which calls it `name`. It is the module that defines the variable, not one that passes it on. |
 | `(if place test then else)` | |
 | `(switch place index (arm ...) default)` | Evaluates arm number `index`, or `default` if there is none. |
 | `(let place ((binder value) ...) body)` | |
-| `(letrec place ((binder value) ...) body)` | Evaluates the values in order, as `letrec*` does. |
+| `(letrec place ((binder value) ...) body)` | Evaluates the values in order, as `letrec*` does. Reading a variable before its value is there is an error. |
 | `(set-local place id value)` | |
 | `(set-variable place slot value)` | |
 | `(call place procedure argument ...)` | |

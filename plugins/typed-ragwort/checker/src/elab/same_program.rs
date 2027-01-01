@@ -267,35 +267,7 @@ impl<'a> Comparison<'a> {
                 let body = self.source_value(*last)?;
                 self.bind_all(values, body)
             }
-            term::Term::Let(bindings, body) => {
-                let values = self.source_bindings(bindings)?;
-                let body = self.source_value(*body)?;
-                self.bind_all(values, body)
-            }
-            term::Term::Letrec(bindings, body) => {
-                for binding in bindings {
-                    let binder = self.plain.binder();
-                    self.vars.insert(binding.var, binder);
-                }
-                let mut steps = Vec::with_capacity(bindings.len());
-                for binding in bindings {
-                    // The kernel's variable has no value before its first `set!` either.
-                    if matches!(module.term(binding.value), term::Term::Unset) {
-                        continue;
-                    }
-                    let variable = self.source_local(binding.var)?;
-                    let value = self.source_value(binding.value)?;
-                    let step = self.plain.add(Node::Assign(variable, value))?;
-                    steps.push((self.plain.bound(false), false, step));
-                }
-                let body = self.source_value(*body)?;
-                let mut body = self.bind_all(steps, body)?;
-                for binding in bindings.iter().rev() {
-                    let binder = self.source_binder(binding.var)?;
-                    body = self.plain.add(Node::Declare(binder, body))?;
-                }
-                Ok(body)
-            }
+            term::Term::Let(..) | term::Term::Letrec(..) => self.source_definitions(id),
             term::Term::Loop { name, bindings, body } => {
                 let mut arguments = Vec::with_capacity(bindings.len());
                 for binding in bindings {
@@ -443,6 +415,51 @@ impl<'a> Comparison<'a> {
     }
 
     /// Returns the values of a `let`, which are outside the scope of its variables.
+    /// Goes along a chain of `let`s and `letrec`s in a loop, since a body with many definitions is a long one.
+    fn source_definitions(&mut self, id: term::TermId) -> Made<NodeId> {
+        let module = self.module;
+        let mut layers = Vec::new();
+        let mut rest = id;
+        loop {
+            let (declared, values, body) = match module.term(rest) {
+                term::Term::Let(bindings, body) => (&[][..], self.source_bindings(bindings)?, *body),
+                term::Term::Letrec(bindings, body) => (bindings.as_slice(), self.source_assignments(bindings)?, *body),
+                _ => break,
+            };
+            layers.push((declared, values));
+            rest = body;
+        }
+        let mut body = self.source_value(rest)?;
+        for (declared, values) in layers.into_iter().rev() {
+            body = self.bind_all(values, body)?;
+            for binding in declared.iter().rev() {
+                let binder = self.source_binder(binding.var)?;
+                body = self.plain.add(Node::Declare(binder, body))?;
+            }
+        }
+        Ok(body)
+    }
+
+    /// Returns the steps that give the variables of a `letrec` their values.
+    fn source_assignments(&mut self, bindings: &[Binding]) -> Made<Vec<(Binder, bool, NodeId)>> {
+        for binding in bindings {
+            let binder = self.plain.binder();
+            self.vars.insert(binding.var, binder);
+        }
+        let mut steps = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            // The kernel's variable has no value before its first `set!` either.
+            if matches!(self.module.term(binding.value), term::Term::Unset) {
+                continue;
+            }
+            let variable = self.source_local(binding.var)?;
+            let value = self.source_value(binding.value)?;
+            let step = self.plain.add(Node::Assign(variable, value))?;
+            steps.push((self.plain.bound(false), false, step));
+        }
+        Ok(steps)
+    }
+
     fn source_bindings(&mut self, bindings: &[Binding]) -> Made<Vec<(Binder, bool, NodeId)>> {
         let mut values = Vec::with_capacity(bindings.len());
         for binding in bindings {

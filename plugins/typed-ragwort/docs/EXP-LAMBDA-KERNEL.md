@@ -836,6 +836,8 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 
 | The proofs assume | What the runtime does |
 |---|---|
+| Reading a variable before its definition is an error (`Run.lean`: a cell with a `.hole`) | It raises `undefined variable`, for the variables of a module and, since 2027-01-01, for local ones. Before, a local one gave `#<void>`, so a checked program could misuse it |
+| A variable of a `let` keeps its value | The checker makes a `let` of each `define` in a procedure that has no part in a forward reference. Since 2027-01-01 the compiler makes no assignment of any of them, so a continuation that runs the definition again makes a new variable. `optimizer/tests/check.rs` compares the two with random programs |
 | A value keeps its fields | `table-set!` with a new key, `table-delete!` and `table-clear!` on a typed table are errors |
 | An immutable field never changes | Its key is read-only, also for `table-set!` |
 | A value keeps its type | The type and the meta table of a typed table cannot change. Copies and frozen tables keep the type |

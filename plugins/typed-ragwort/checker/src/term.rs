@@ -3,6 +3,7 @@
 //! A front end makes it. Each local variable has a number of its own, so shadowing is no concern of the checker. The tree is
 //! stored flat, so dropping deeply nested code does not recurse.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A range of bytes in the source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -128,6 +129,11 @@ impl Lambda {
         self.ret.is_none() && self.type_vars.is_empty() && self.params.iter().chain(&self.rest).all(|param| param.ty.is_none())
     }
 
+    fn parts(&self, parts: &mut Vec<TermId>) {
+        parts.extend(self.params.iter().filter_map(|param| param.default));
+        parts.push(self.body);
+    }
+
     pub fn required(&self) -> usize {
         self.params.iter().filter(|param| param.default.is_none()).count()
     }
@@ -247,12 +253,12 @@ pub enum Term {
     Sequence(Vec<TermId>),
     /// The values are outside the scope of the variables.
     Let(Vec<Binding>, TermId),
-    /// As by `letrec*`.
+    /// As by `letrec*`. [`Module::letrec`] makes it, for the variables that need it.
     Letrec(Vec<Binding>, TermId),
     /// A named `let`: `name` is a procedure that starts the next round.
     Loop { name: VarId, bindings: Vec<Binding>, body: TermId },
     Receive { vars: Vec<VarId>, values: TermId, body: TermId },
-    /// Only as the value of a `letrec` binding: a later binding gives the variable its value with the one `set!` for it, as `define-values` does, and nothing reads it before.
+    /// Only as the value of a `letrec` binding: a later binding gives the variable its value with the one `set!` for it, as `define-values` does. Reading it before is an error at run time.
     Unset,
     SetLocal(VarId, TermId),
     SetGlobal(GlobalId, TermId),
@@ -265,6 +271,48 @@ pub enum Term {
     Assert(TypeExpr, TermId),
     Inst(TermId, Vec<TypeExpr>),
     Handle { body: TermId, arms: Vec<HandleArm> },
+}
+
+impl Term {
+    /// Adds the terms that this one is made of to `parts`.
+    fn parts(&self, parts: &mut Vec<TermId>) {
+        match self {
+            Term::Unset | Term::Literal(_) | Term::Local(_) | Term::Global(_) | Term::Builtin(_) => {}
+            Term::Quoted(items, tail) => {
+                parts.extend(items);
+                parts.extend(tail);
+            }
+            Term::If { test, then, other } => parts.extend([test, then, other]),
+            Term::Sequence(terms) => parts.extend(terms),
+            Term::Let(bindings, body) | Term::Letrec(bindings, body) | Term::Loop { bindings, body, .. } => {
+                parts.extend(bindings.iter().map(|binding| binding.value));
+                parts.push(*body);
+            }
+            Term::Receive { values, body, .. } => parts.extend([values, body]),
+            Term::SetLocal(_, value) | Term::SetGlobal(_, value) | Term::The(_, value) | Term::Assert(_, value) | Term::Inst(value, _) => parts.push(*value),
+            Term::Lambda(lambda) => lambda.parts(parts),
+            Term::CaseLambda(lambdas) => {
+                for lambda in lambdas {
+                    lambda.parts(parts);
+                }
+            }
+            Term::Call(callee, arguments) => {
+                parts.push(*callee);
+                parts.extend(arguments);
+            }
+            Term::Guard { handler, body, .. } => parts.extend([handler, body]),
+            Term::Match { value, arms } => {
+                parts.push(*value);
+                parts.extend(arms.iter().map(|arm| arm.body));
+            }
+            Term::Handle { body, arms } => {
+                parts.push(*body);
+                for arm in arms {
+                    parts.extend([arm.effect, arm.body]);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -354,8 +402,8 @@ pub struct Module {
 /// The numbers of arguments of the variables that always hold one procedure: the definition or the binding has it, and no `set!` changes the variable.
 #[derive(Clone, Debug, Default)]
 pub struct Procedures {
-    locals: std::collections::HashMap<VarId, Range>,
-    globals: std::collections::HashMap<GlobalId, Range>,
+    locals: HashMap<VarId, Range>,
+    globals: HashMap<GlobalId, Range>,
 }
 
 impl Procedures {
@@ -390,7 +438,153 @@ impl Procedures {
     }
 }
 
+/// A part of the bindings of a `letrec*`, by their positions.
+enum Step {
+    /// A variable that has its value from the start, as by `let`.
+    Let(usize),
+    /// Variables that can mention each other, or that a `set!` changes.
+    Letrec(Vec<usize>),
+}
+
+/// Puts the bindings of a `letrec*` in order, so that as few as possible need to exist before they have a value.
+///
+/// A procedure waits until something needs it, since making it has no effect. Any other value runs in its place. If it needs a variable that comes later, these bindings
+/// stay together. The compiler of ragwort does the same (`entangled` in `passes/letrec.rs`), and it has to: a variable of a `let` must keep its value also if a continuation runs
+/// a part of the body again, since a test can narrow the type of such a variable.
+struct Order {
+    /// What the value of each binding mentions, by position.
+    needs: Vec<Vec<usize>>,
+    done: Vec<bool>,
+    waiting: Vec<usize>,
+    steps: Vec<Step>,
+}
+
+impl Order {
+    fn of(module: &Module, bindings: &[Binding]) -> Vec<Step> {
+        let positions: HashMap<VarId, usize> = bindings.iter().enumerate().map(|(position, binding)| (binding.var, position)).collect();
+        let mut order = Order { needs: Vec::with_capacity(bindings.len()), done: vec![false; bindings.len()], waiting: Vec::new(), steps: Vec::new() };
+        for (position, binding) in bindings.iter().enumerate() {
+            let (mentioned, set) = module.mentions(binding.value, &positions);
+            order.needs.push(mentioned);
+            for target in set {
+                // The variable has its value only once this binding is done.
+                if target < position && matches!(module.term(bindings[target].value), Term::Unset) && order.needs[target].is_empty() {
+                    order.needs[target].push(position);
+                }
+            }
+        }
+        for (position, binding) in bindings.iter().enumerate() {
+            if order.done[position] {
+                continue;
+            }
+            let assigned = module.vars[binding.var.0 as usize].assigned;
+            if !assigned && matches!(module.term(binding.value), Term::Lambda(_) | Term::CaseLambda(_)) {
+                order.waiting.push(position);
+                continue;
+            }
+            order.finish_ready();
+            let is_ready = order.needs[position].iter().all(|needed| order.done[*needed]);
+            if is_ready && !assigned && !matches!(module.term(binding.value), Term::Unset) {
+                order.done[position] = true;
+                order.steps.push(Step::Let(position));
+            } else {
+                let group = order.entangled(position);
+                order.add_group(group);
+            }
+        }
+        let rest = std::mem::take(&mut order.waiting);
+        order.add_group(rest);
+        order.steps
+    }
+
+    /// Adds the waiting procedures that need nothing but each other and what is done.
+    fn finish_ready(&mut self) {
+        let mut ready: HashSet<usize> = self.waiting.iter().copied().collect();
+        loop {
+            let count = ready.len();
+            let kept = ready.iter().copied().filter(|position| self.needs[*position].iter().all(|needed| self.done[*needed] || ready.contains(needed))).collect();
+            ready = kept;
+            if ready.len() == count {
+                break;
+            }
+        }
+        let (group, waiting) = self.waiting.iter().partition(|position| ready.contains(position));
+        self.waiting = waiting;
+        self.add_group(group);
+    }
+
+    /// Returns `first` with all bindings that it needs and that are not done. Everything up to the last one of them that does not wait comes along.
+    fn entangled(&mut self, first: usize) -> Vec<usize> {
+        let mut waiting: HashSet<usize> = self.waiting.iter().copied().collect();
+        let mut group = vec![first];
+        let mut end = first;
+        let mut next = 0;
+        while let Some(&position) = group.get(next) {
+            next += 1;
+            for needed in &self.needs[position] {
+                if waiting.remove(needed) {
+                    group.push(*needed);
+                }
+                while end < *needed {
+                    end += 1;
+                    group.push(end);
+                }
+            }
+        }
+        self.waiting.retain(|position| waiting.contains(position));
+        group.sort_unstable();
+        group
+    }
+
+    fn add_group(&mut self, group: Vec<usize>) {
+        if group.is_empty() {
+            return;
+        }
+        for position in &group {
+            self.done[*position] = true;
+        }
+        if let Some(Step::Letrec(before)) = self.steps.last_mut() {
+            before.extend(group);
+        } else {
+            self.steps.push(Step::Letrec(group));
+        }
+    }
+}
+
 impl Module {
+    /// Returns the term for a `letrec*` with these bindings: a `let` for each variable that can be one, around a [`Term::Letrec`] for those that cannot.
+    pub fn letrec(&mut self, bindings: Vec<Binding>, body: TermId, span: Span) -> TermId {
+        let steps = Order::of(self, &bindings);
+        let mut result = body;
+        for step in steps.into_iter().rev() {
+            let term = match step {
+                Step::Let(position) => Term::Let(vec![bindings[position].clone()], result),
+                Step::Letrec(positions) => Term::Letrec(positions.into_iter().map(|position| bindings[position].clone()).collect(), result),
+            };
+            result = self.add(term, span);
+        }
+        result
+    }
+
+    /// Returns which of the variables in `positions` the term reads or sets, and which of them it sets.
+    fn mentions(&self, term: TermId, positions: &HashMap<VarId, usize>) -> (Vec<usize>, Vec<usize>) {
+        let (mut mentioned, mut set) = (BTreeSet::new(), BTreeSet::new());
+        let mut todo = vec![term];
+        while let Some(term) = todo.pop() {
+            let term = self.term(term);
+            match term {
+                Term::Local(var) => mentioned.extend(positions.get(var)),
+                Term::SetLocal(var, _) => {
+                    mentioned.extend(positions.get(var));
+                    set.extend(positions.get(var));
+                }
+                _ => {}
+            }
+            term.parts(&mut todo);
+        }
+        (mentioned.into_iter().collect(), set.into_iter().collect())
+    }
+
     pub fn add(&mut self, term: Term, span: Span) -> TermId {
         let id = TermId(self.terms.len() as u32);
         self.terms.push((term, span));

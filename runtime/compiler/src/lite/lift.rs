@@ -1076,6 +1076,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             Op::IsOfType { to, from, kind } => self.apply(self.near(to), Intrinsic::IsTableOfType, &[self.near(from), self.near(kind)]),
             Op::VariantIndex { to, from, kind } => self.apply(self.near(to), Intrinsic::VariantIndex, &[self.near(from), self.near(kind)]),
             Op::Unbox { to, from } => self.apply(self.near(to), Intrinsic::Unbox, &[self.near(from)]),
+            Op::Defined { to, from } => self.apply(self.near(to), Intrinsic::Defined, &[self.near(from)]),
             Op::SetBox { target, from } => {
                 let unused = self.fresh();
                 self.apply(unused, Intrinsic::SetBox, &[self.near(target), self.near(from)]);

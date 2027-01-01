@@ -97,6 +97,23 @@ fn modules(host: &mut Host<'_>, hot: &Root) -> Vec<Vec<u8>> {
     modules
 }
 
+/// A function that is compiled from its bytecode still checks reads that can come before the definition of a local variable.
+#[test]
+fn compiled_functions_check_early_reads_as_their_bytecode_did() {
+    let mut scripts = Scripts::noting(
+        "(provide warm late often)
+         (define late #f)
+         ; An assigned variable keeps `late` from being inlined.
+         (set! late (lambda (early) (define (read i) (+ i q)) (define reads (list read)) (define x (if early ((car reads) 1) 0)) (define q 5) ((car reads) x)))
+         (define (often i) (late #f))",
+    );
+    let calls = "(list (late #f) (guard (e (#t (error-object-message e))) (late #t)))";
+    let expected = "(5 \"undefined variable\")";
+    assert_eq!(scripts.bot(calls), expected);
+    assert!(!scripts.settle("(warm often)").is_empty());
+    assert_eq!(scripts.bot(calls), expected);
+}
+
 #[test]
 fn compiled_functions_answer_as_their_bytecode_did() {
     let mut scripts = Scripts::noting(

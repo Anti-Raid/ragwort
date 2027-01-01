@@ -4581,6 +4581,8 @@ mod unsafe_code;
 #[path = "large.rs"]
 mod large;
 
+#[path = "early_reads.rs"]
+mod early_reads;
 #[path = "lite.rs"]
 mod lite;
 #[path = "enums.rs"]

@@ -383,3 +383,4 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_set-box!` | 2 |
 | `gci_module-ref` | 2 |
 | `gci_dummy-unsafe` | 1 |
+| `gci_defined` | 1 |

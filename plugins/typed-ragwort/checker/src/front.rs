@@ -425,7 +425,7 @@ impl<'a> Front<'a> {
         }
         let body = self.sequence(form, tail)?;
         self.scopes.pop();
-        Ok(self.module.add(Term::Letrec(bindings, body), form.span))
+        Ok(self.module.letrec(bindings, body, form.span))
     }
 
     fn quoted(&mut self, form: &SExpr) -> TermId {
@@ -632,7 +632,7 @@ impl<'a> Front<'a> {
                 }
                 let body = self.body(form, body)?;
                 self.scopes.pop();
-                Term::Letrec(lowered, body)
+                return Ok(Some(self.module.letrec(lowered, body, form.span)));
             }
             ("let-values", [clauses, body @ ..]) => return self.let_values(form, clauses, body).map(Some),
             ("set!", [target, value]) => {

@@ -464,7 +464,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let (id, value) = self.definition(form)?;
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
                     let slot = self.define_top(id, index)?;
-                    out.push(Top(TopForm::Define(slot, value)));
+                    // `define-values` assigns the variable in the next form, which has this index since the definition itself is none.
+                    if matches!(self.engine.tree.view(value)?, View::Datum(Value::UNDEFINED)) {
+                        self.engine.module.define_by_set(slot);
+                    } else {
+                        out.push(Top(TopForm::Define(slot, value)));
+                    }
                 }
                 Head::DefineSyntax(form) => {
                     let (id, macro_index) = self.define_syntax_now(form)?;
@@ -1215,7 +1220,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             Binding::Slot(slot) => {
                 self.engine.module.assign(slot).map_err(|error| self.module_error(error, id))?;
-                self.engine.module.place(slot, self.form, self.defining)
+                self.engine.module.assigned_place(slot, self.form, self.defining)
             }
             Binding::CompileTime(index) => {
                 let cell = self.compile_time_box_to_assign(index, id)?;

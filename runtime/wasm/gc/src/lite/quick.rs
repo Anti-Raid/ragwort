@@ -68,6 +68,7 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::Car { .. }
                 | Op::Cdr { .. }
                 | Op::Unbox { .. }
+                | Op::Defined { .. }
                 | Op::TableRef { .. }
                 | Op::TableGet { .. }
                 | Op::TableSet { .. }
@@ -188,8 +189,13 @@ impl<'gc> Machine<'_, 'gc> {
             while let Some(op) = frame.op(pc) {
                 let next = pc + 1;
                 pc = match op {
-                    Op::Move { to, from } => {
-                        frame.set(to, frame.get(from));
+                    // They share their code to keep the loop small. `Machine::operations` moves a value that is `UNDEFINED`, and fails for `Defined`.
+                    Op::Move { to, from } | Op::Defined { to, from } => {
+                        let value = frame.get(from);
+                        if value == Value::UNDEFINED {
+                            break 'quick;
+                        }
+                        frame.set(to, value);
                         next
                     }
                     Op::Constant { to, index } => {

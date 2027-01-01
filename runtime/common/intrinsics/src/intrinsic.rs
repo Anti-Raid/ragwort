@@ -767,4 +767,6 @@ pub enum Intrinsic {
     #[op("module-ref", 2, COMPILER_ONLY)] ModuleRef,
     /// `(dummy-unsafe x)`: returns `x`. It is harmless, and exists to test `rg/unsafe` until there is a real unsafe operation.
     #[op("dummy-unsafe", 1, UNSAFE)] DummyUnsafe,
+    /// `(defined x)`: returns `x`, the value of a local variable, or raises [`Fault::Unbound`](crate::Fault::Unbound) if it is the mark of a variable whose definition has not run yet.
+    #[op("defined", 1, FOLD | REORDER | COMPILER_ONLY)] Defined,
 }

@@ -16,7 +16,6 @@ use ragwort_typechk::term::{
     Arity, Binding as Bound, FieldDecl, GlobalId, HandleArm, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId, VariantDecl,
 };
 
-use crate::early::{Early, Name};
 use crate::known::{Known, KnownField, KnownKind, KnownStruct, Part};
 
 type Read<T> = Result<T, Problem>;
@@ -30,14 +29,11 @@ pub struct Translated {
     pub typed: bool,
 }
 
-/// What a variable of a `define-values` gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Defined {
-    Value,
-    /// The list of the values after the others.
-    Rest,
-    /// Code that runs before the values are there mentions it.
-    Early,
+/// A variable that a `define-values` can define.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Name {
+    Local(LocalId),
+    Variable(VariableSlot),
 }
 
 pub struct Translator<'m> {
@@ -51,8 +47,10 @@ pub struct Translator<'m> {
     /// The variables of the checker for the local variables, and how often the code names each of them.
     locals: HashMap<LocalId, VarId>,
     uses: HashMap<LocalId, usize>,
-    /// The variables of each `define-values`.
-    defined: HashMap<Name, Defined>,
+    /// The variables that get the list of the rest from a `define-values`.
+    lists: HashSet<Name>,
+    /// The variables of the module without a definition of their own.
+    undefined: HashSet<VariableSlot>,
     /// The local variables that are called without arguments.
     jumps: HashSet<LocalId>,
     /// The bodies of the procedures that are read where they are called. See [`Translator::is_jump`].
@@ -75,6 +73,12 @@ impl<'m> Translator<'m> {
 
     /// Reads `expanded`, the module in `file`, for the checker. The structs of the module are added to `known`.
     pub fn translate(expanded: &'m Expanded, file: &'m str, definitions: &'m Definitions, known: &'m mut Known) -> Result<Translated, Vec<Problem>> {
+        let mut undefined: HashSet<VariableSlot> = (0..expanded.variables.len() as u32).map(VariableSlot).collect();
+        for form in &expanded.forms {
+            if let Form::Define(slot, _) = form {
+                undefined.remove(slot);
+            }
+        }
         let (mut uses, mut jumps) = (HashMap::new(), HashSet::new());
         for expression in expanded.expressions() {
             match expression {
@@ -101,7 +105,8 @@ impl<'m> Translator<'m> {
             numbers: Vec::new(),
             locals: HashMap::new(),
             uses,
-            defined: HashMap::new(),
+            lists: HashSet::new(),
+            undefined,
             jumps,
             bodies: HashMap::new(),
             imports: HashMap::new(),
@@ -113,7 +118,6 @@ impl<'m> Translator<'m> {
         };
         translator.find_types();
         translator.declare_types();
-        translator.find_defined_variables();
         for form in &expanded.forms {
             if let Err(problem) = translator.form(form) {
                 translator.problems.push(problem);
@@ -606,11 +610,13 @@ impl<'m> Translator<'m> {
                 }
                 self.typed = true;
                 let ty = self.written_type(&variable.properties, span)?;
-                let (ty, value) = self.definition(Name::Variable(*slot), &variable.name, ty, *value, span)?;
+                let value = self.term(*value, span)?;
                 self.module.items.push(Item::Define { global, ty, value, span });
             }
             Form::Expression(value) => {
                 let span = self.span(*value, Span::default());
+                self.find_rest(*value);
+                self.define_variables(*value, span)?;
                 let uses = self.used(*value, span)?;
                 let term = self.term(*value, span);
                 self.module.items.push(Item::Expr { uses, term, span });
@@ -770,12 +776,14 @@ impl<'m> Translator<'m> {
                 for binding in bindings {
                     self.bind(&binding.binder);
                 }
-                self.find_defined(bindings);
+                for binding in bindings {
+                    self.find_rest(binding.value);
+                }
                 let mut bound = Vec::with_capacity(bindings.len());
                 for binding in bindings {
                     let ty = self.written_type(&binding.binder.properties, span)?;
-                    let name = binding.binder.name.as_deref().unwrap_or("_");
-                    let (ty, mut value) = self.definition(Name::Local(binding.binder.local), name, ty, binding.value, self.span(binding.value, span))?;
+                    let ty = self.defined_type(Name::Local(binding.binder.local), ty, span);
+                    let mut value = self.term(binding.value, span)?;
                     if self.is_dropped(&binding.binder) {
                         // An expression between definitions, whose value can have any type.
                         let void = self.module.add(Term::Literal(Literal::Void), span);
@@ -783,8 +791,10 @@ impl<'m> Translator<'m> {
                     }
                     bound.push(Bound { var: self.local(binding.binder.local, span)?, ty, value });
                 }
-                Term::Letrec(bound, self.term(*body, span)?)
+                let body = self.term(*body, span)?;
+                return Ok(self.module.letrec(bound, body, span));
             }
+            Expression::Undefined => Term::Unset,
             Expression::SetLocal(local, value) => {
                 let value = self.term(*value, span)?;
                 let var = self.local(*local, span)?;
@@ -1035,74 +1045,60 @@ impl<'m> Translator<'m> {
         Ok(Some(self.module.add(Term::Handle { body, arms }, span)))
     }
 
-    // `define-values` expands to this, and to the same with definitions at the top level:
+    // `define-values` expands to this. At the top level it is only the `receive`, and the variables have no definition.
     //
-    // (letrec* ((a (void)) (b (void))
+    // (letrec* ((a <undefined>) (b <undefined>)
     //           (_ (receive (t0 t1) producer (begin (set! a t0) (set! b t1) (void)))))
     //   body)
 
-    /// Finds the variables that a `define-values` among these bindings defines.
-    fn find_defined(&mut self, bindings: &[Binding]) {
-        if !bindings.iter().any(|binding| self.is_dropped(&binding.binder) && self.values_set(binding.value).is_some()) {
-            return;
-        }
-        let (mut early, mut empty) = (Early::new(self.expanded), HashSet::new());
-        for binding in bindings {
-            let name = Name::Local(binding.binder.local);
-            if self.operation(binding.value, "void").is_some_and(<[_]>::is_empty) {
-                empty.insert(name);
-            } else if self.is_dropped(&binding.binder) {
-                self.find_set(binding.value, &mut early, &mut empty);
-            } else {
-                early.define(name, binding.value);
+    /// Notes which of the variables that `value` defines get the list of the rest.
+    fn find_rest(&mut self, value: ExpressionId) {
+        for (name, is_rest) in self.values_set(value).unwrap_or_default() {
+            if is_rest {
+                self.lists.insert(name);
             }
         }
     }
 
-    /// The same for the top level of the module.
-    fn find_defined_variables(&mut self) {
-        let expanded = self.expanded;
-        let (mut early, mut empty) = (Early::new(expanded), HashSet::new());
-        for form in &expanded.forms {
-            match form {
-                Form::Define(slot, value) if self.operation(*value, "void").is_some_and(<[_]>::is_empty) => {
-                    empty.insert(Name::Variable(*slot));
-                }
-                Form::Define(slot, value) => early.define(Name::Variable(*slot), *value),
-                Form::Expression(value) => self.find_set(*value, &mut early, &mut empty),
-                Form::DefineTypes(value) => early.run(*value),
-            }
-        }
-    }
-
-    /// Notes which of the variables in `empty` get their values in the code `value`, and whether other code could see them before.
-    fn find_set(&mut self, value: ExpressionId, early: &mut Early<'m>, empty: &mut HashSet<Name>) {
-        let Some((producer, set)) = self.values_set(value) else { return early.run(value) };
-        early.run(producer);
-        for (name, is_rest) in set {
-            if !empty.remove(&name) {
+    /// Adds the variables of a `define-values` at the top level. Those that have a definition only get another value here.
+    fn define_variables(&mut self, value: ExpressionId, span: Span) -> Read<()> {
+        for (name, _) in self.values_set(value).unwrap_or_default() {
+            let Name::Variable(slot) = name else { continue };
+            if !self.undefined.remove(&slot) {
                 continue;
             }
-            let defined = if early.is_mentioned(name) {
-                Defined::Early
-            } else if is_rest {
-                Defined::Rest
-            } else {
-                Defined::Value
-            };
-            self.defined.insert(name, defined);
+            let Some(variable) = self.expanded.variables.get(slot.0 as usize) else { continue };
+            let global = GlobalId(slot.0);
+            if Self::property(&variable.properties, "typed").is_none() {
+                self.module.items.push(Item::Untyped { global, arity: None, uses: Vec::new(), span });
+                continue;
+            }
+            self.typed = true;
+            let ty = self.written_type(&variable.properties, span)?;
+            let ty = self.defined_type(name, ty, span);
+            let value = self.module.add(Term::Unset, span);
+            self.module.items.push(Item::Define { global, ty, value, span });
+        }
+        Ok(())
+    }
+
+    /// Returns the type of a variable for the type on its name. As for a rest parameter, the one for a list is that of the items.
+    fn defined_type(&self, name: Name, ty: Option<TypeExpr>, span: Span) -> Option<TypeExpr> {
+        match ty {
+            Some(ty) if self.lists.contains(&name) => Some(TypeExpr { kind: TypeExprKind::Apply("List".to_string(), vec![ty]), span }),
+            ty => ty,
         }
     }
 
-    /// Returns the producer, and the variables that get its values, each with whether it gets the list of the rest, if `id` does only that.
-    fn values_set(&self, id: ExpressionId) -> Option<(ExpressionId, Vec<(Name, bool)>)> {
-        let (given, rest, producer, body) = match self.expanded.expression(self.bare(id)) {
-            Expression::Receive { binders, producer, body } => (binders.iter().map(|binder| binder.local).collect::<Vec<_>>(), None, *producer, *body),
+    /// Returns the variables that get the values of a producer, each with whether it gets the list of the rest, if `id` does only that.
+    fn values_set(&self, id: ExpressionId) -> Option<Vec<(Name, bool)>> {
+        let (given, rest, body) = match self.expanded.expression(self.bare(id)) {
+            Expression::Receive { binders, body, .. } => (binders.iter().map(|binder| binder.local).collect::<Vec<_>>(), None, *body),
             Expression::Primitive { library: Origin::Request, name, arguments, spread: false } if name == "receive" => {
-                let [consumer, producer] = *arguments.as_slice() else { return None };
+                let [consumer, _] = *arguments.as_slice() else { return None };
                 let Expression::Lambda(clause) = self.expanded.expression(self.bare(consumer)) else { return None };
                 let given = clause.parameters.iter().map(|parameter| parameter.binder.local).collect();
-                (given, clause.rest.as_ref().map(|rest| rest.local), producer, clause.body)
+                (given, clause.rest.as_ref().map(|rest| rest.local), clause.body)
             }
             _ => return None,
         };
@@ -1126,25 +1122,7 @@ impl<'m> Translator<'m> {
             }
             set.push((name, is_rest));
         }
-        Some((producer, set))
-    }
-
-    /// Returns the type and the value of a variable at its definition. `define-values` gives it a value later.
-    fn definition(&mut self, name: Name, binder: &str, ty: Option<TypeExpr>, value: ExpressionId, span: Span) -> Read<(Option<TypeExpr>, TermId)> {
-        let Some(defined) = self.defined.get(&name).copied() else { return Ok((ty, self.term(value, span)?)) };
-        if defined == Defined::Early {
-            let any = TypeExprKind::Named("Any".to_string());
-            if ty.is_some_and(|ty| ty.kind != any) {
-                return Err(Problem { message: format!("`{binder}` could be read before it has its value, by code that runs until then"), span });
-            }
-            return Ok((Some(TypeExpr { kind: any, span }), self.term(value, span)?));
-        }
-        // The type of a rest parameter is that of its items.
-        let ty = match ty {
-            Some(ty) if defined == Defined::Rest => Some(TypeExpr { kind: TypeExprKind::Apply("List".to_string(), vec![ty]), span }),
-            ty => ty,
-        };
-        Ok((ty, self.module.add(Term::Unset, span)))
+        Some(set)
     }
 
     /// Returns the arguments of a call of the procedure `name` of the library `scheme/effect`.
