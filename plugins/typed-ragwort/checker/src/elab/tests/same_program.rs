@@ -1,7 +1,7 @@
 use ragwort_typekernel::{Count, Lit, NumOp, Prim, Store, Term, TermId};
 
 use super::{Comparison, Done};
-use crate::Library;
+use crate::read;
 use crate::elab::{DataForm, Definitions, Name};
 use crate::term::Module;
 
@@ -38,6 +38,8 @@ const PROGRAMS: &[&str] = &[
     "(define: f (case-lambda (([x Int] [y Int]) -> Int (- x y)) (([x Int]) -> Int x) (([x Int] . [r Int]) -> Int (- x (length r))))) (define: (g [h (-> (Int Int) Int)] [a Int]) -> Int (h a 1)) (define: (k) -> Int (- (g f 3) (f 1 2 3)))",
     "(define: (g [h (-> (Int #:rest Int) Int)] [k (-> (Int #:rest Int) Int)]) -> (-> (Int #:opt Int) Int) (if (< (h 1 2) (k 3)) h k))",
     "(define: (g [x Int] [e Any]) -> Int (- x 1)) (define: (f [x Int] [y Int]) -> Int (rg/guard (e (if (int? e) (- e y) (rg/guard (d (g y d)) (g x e)))) (- (g x y) (g y x))))",
+    "(define: (f [a (Effect Int Int)] [b (Effect Int Int)] [x Int]) -> Int (handle (- (perform a x) (perform b 2)) [(a v k) (k (- v x))] [(b w j) (- (j w) v2)])) (define: v2 Int 7)",
+    "(define: (f [a (Effect Int Int)] [x Int]) -> Int (handle (- (perform a x) 1) [(a v k) (let ((other (effect/copy k))) (- (k v) (handle (other x) [(a w j) (effect/cancel j) (- w v)])))]))",
     "(define: (f [x Int]) -> Any (- 1 (rg/guard (e (begin (set! e x) (if (int? e) 2 3))) (let ((e x)) (- e 4)))))",
     "(define: (f [x (Nullable Int)] [y (Nullable Int)] [g (Nullable (-> (Int) Int))]) -> Any (if x (if g (g x) (- x 1)) (and y (- y 2))))",
     "(define: (f [x (Nullable Int)] [y (Nullable Int)]) -> Any (and (not (nil? x)) (or (nil? y) (< x y))))",
@@ -55,8 +57,10 @@ struct Damage {
     null: String,
     /// The constructors of records, with the names of the fields.
     records: Vec<(String, Vec<String>)>,
-    /// Whether all fields are parts of procedures. No program here has both those and fields of tables.
+    /// Whether all fields are parts of procedures, since the program has no structs or records. No program here has both.
     has_parts: bool,
+    /// The data types of procedures with several numbers of arguments.
+    procedures: Vec<u32>,
 }
 
 impl Definitions {
@@ -102,7 +106,8 @@ impl Damage {
             nil: format!("{:?}", Term::Ctor(*data, *ctor)).to_lowercase(),
             null: format!("{:?}", Lit::Other(definitions.null_base(), 0)),
             records,
-            has_parts: definitions.data.iter().any(|data| data.form == DataForm::Clauses),
+            has_parts: !definitions.data.iter().any(|data| data.form.is_table()),
+            procedures: (0..).zip(&definitions.data).filter(|(_, data)| data.form == DataForm::Clauses).map(|(number, _)| number).collect(),
         }
     }
 
@@ -111,7 +116,7 @@ impl Damage {
         if self.steps.contains(&(term, depth)) {
             return;
         }
-        if !matches!(self.store.get(term), Term::Arg(..) | Term::Done | Term::Case(..) | Term::Lam(..) | Term::Body(..)) {
+        if !matches!(self.store.get(term), Term::Arg(..) | Term::Done | Term::Case(..) | Term::Arm(..) | Term::Lam(..) | Term::Body(..)) {
             self.steps.push((term, depth));
         }
         for (index, (part, below)) in self.store.get(term).parts().iter().enumerate() {
@@ -128,6 +133,8 @@ impl Damage {
             Term::Down(..) => index == 1,
             Term::Ite(..) => matches!(index, 0 | 2 | 4),
             Term::Arg(Count::Erased, ..) => index == 1,
+            // The others are the types of the request and the continuation.
+            Term::Arm(..) => matches!(index, 0 | 3 | 4),
             _ => true,
         }
     }
@@ -169,6 +176,11 @@ impl Damage {
             Term::AppAny(function, arguments) => {
                 for wrong in self.wrong_arguments(arguments) {
                     made.push(Term::AppAny(function, wrong));
+                }
+            }
+            Term::Handle(body, arms) => {
+                if let Term::Arm(.., rest) = self.store.get(arms) {
+                    made.push(Term::Handle(body, rest));
                 }
             }
             Term::LetRun(count, assigned, ty, value, body) => made.push(Term::LetRun(count, !assigned, ty, value, body)),
@@ -273,6 +285,27 @@ impl Damage {
             }
             // A procedure that is read from a variable once, and then called with the same arguments.
             Term::LetRun(_, false, _, value, body) if self.is_call_of_own(body) => return self.text(value, names),
+            // `(if x y #f)` and `(if x y x)` are the same for a `Bool`. The comparison knows the types, and this does not.
+            Term::Ite(test, _, then, _, other) if let Term::Var(index) = self.store.get(test) => {
+                let test = self.text(test, names);
+                let mut shown = format!("(if {test}");
+                for (branch, outcome) in [(then, true), (other, false)] {
+                    names.push("nothing".to_string());
+                    let mut value = branch;
+                    while let Term::The(_, inner) | Term::Up(_, inner) | Term::Down(_, inner, _) = self.store.get(value) {
+                        value = inner;
+                    }
+                    let is_test = self.store.get(value) == Term::Var(index + 1) || self.store.get(value) == Term::Lit(Lit::Bool(outcome));
+                    shown += " ";
+                    shown += &if is_test {
+                        test.clone()
+                    } else {
+                        self.text(branch, names)
+                    };
+                    names.pop();
+                }
+                return shown;
+            }
             // A `match` on a struct that never changes only reads its fields.
             Term::Match(_, value, cases)
                 if let Term::Case(arm, rest) = self.store.get(cases)
@@ -373,7 +406,10 @@ impl Damage {
     /// Returns whether `term` has the parts of a procedure and `wrong` is that procedure, which is the same when the program runs.
     fn is_its_procedure(&self, term: TermId, wrong: TermId) -> bool {
         let Term::App(_, function, _) = self.store.get(term) else { return false };
-        let (Term::Ctor(..), Term::Var(index), true) = (self.store.get(function), self.store.get(wrong), self.has_parts) else { return false };
+        let (Term::Ctor(data, _), Term::Var(index)) = (self.store.get(function), self.store.get(wrong)) else { return false };
+        if !self.procedures.contains(&data) {
+            return false;
+        }
         let mut used = Vec::new();
         self.add_used(term, 0, &mut used);
         used.iter().all(|found| *found == index)
@@ -440,21 +476,20 @@ impl Damage {
 }
 
 /// Returns the definitions after the kernel accepted `module`, and its terms.
-fn accepted(library: &Library, standard: &Definitions, module: &Module, source: &str) -> (Definitions, Vec<Done>) {
+fn accepted(standard: &Definitions, module: &Module, source: &str) -> (Definitions, Vec<Done>) {
     let mut definitions = standard.clone();
-    let done = definitions.accept(module, library.builtins()).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
+    let done = definitions.accept(module).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
     (definitions, done)
 }
 
 /// Damages each step of each program in many ways. The comparison has to notice, whether or not the types are still right.
 #[test]
 fn every_damaged_step_is_noticed() {
-    let library = Library::load().expect("the library");
     let standard = Definitions::standard().expect("the definition files");
     let mut count = 0;
     for source in PROGRAMS {
-        let module = library.read(source).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
-        let (mut definitions, done) = accepted(&library, &standard, &module, source);
+        let module = read(source, &standard).unwrap_or_else(|problems| panic!("{source}\n{problems}"));
+        let (mut definitions, done) = accepted(&standard, &module, source);
         if let Err(problem) = definitions.check_same(&module, &done) {
             panic!("{source}\n{}", problem.message);
         }
@@ -487,11 +522,10 @@ fn every_damaged_step_is_noticed() {
 /// An item that is missing, and one that another item has.
 #[test]
 fn items_are_compared_in_order() {
-    let library = Library::load().expect("the library");
     let standard = Definitions::standard().expect("the definition files");
     let source = "(define: (f [x Int] [y Int]) -> Int (- x y)) (define: (g [x Int] [y Int]) -> Int (- y x)) (f 1 2)";
-    let module = library.read(source).expect("a module");
-    let (mut definitions, done) = accepted(&library, &standard, &module, source);
+    let module = read(source, &standard).expect("a module");
+    let (mut definitions, done) = accepted(&standard, &module, source);
     let [first, second, third] = *done.as_slice() else { panic!("three items") };
     assert!(definitions.check_same(&module, &done).is_ok());
     for wrong in [
@@ -507,7 +541,6 @@ fn items_are_compared_in_order() {
 /// Tests with many parts and long constants take few steps.
 #[test]
 fn large_programs_are_compared_fast() {
-    let library = Library::load().expect("the library");
     let standard = Definitions::standard().expect("the definition files");
     let mut tests = "a".to_string();
     for index in 0..60 {
@@ -519,8 +552,8 @@ fn large_programs_are_compared_fast() {
         format!("(define: (f) -> (List Int) '({}))", "7 ".repeat(5_000)),
         format!("(define: (f [a Int]) -> Int (+ {}))", "a ".repeat(200)),
     ] {
-        let module = library.read(&source).expect("a module");
-        let (mut definitions, done) = accepted(&library, &standard, &module, &source);
+        let module = read(&source, &standard).expect("a module");
+        let (mut definitions, done) = accepted(&standard, &module, &source);
         if let Err(problem) = definitions.check_same(&module, &done) {
             panic!("{}\n{source}", problem.message);
         }

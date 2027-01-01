@@ -76,7 +76,7 @@ fn the_expected_type_picks_between_a_list_and_a_pair() {
 fn generic_calls_find_their_types() {
     expect(&[
         ("(map (lambda (x) (number->string x)) (cons 1 '()))", "(List String)"),
-        ("(map number->string (cons 1 '()))", "(List String)"),
+        ("(map symbol->string (cons 'a '()))", "(List String)"),
         ("(map (lambda (x y) (+ x y)) (cons 1 '()) (cons 2.5 '()))", "(List Number)"),
         ("(foldl (lambda (x sum) (+ x sum)) 0 (cons 1 '()))", "Int"),
         ("(append (cons 1 '()) '() (cons 2 '()))", "(List Int)"),

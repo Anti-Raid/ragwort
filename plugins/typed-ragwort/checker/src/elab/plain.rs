@@ -42,6 +42,8 @@ pub(super) enum Node {
     Rec(Binder, NodeId, NodeId),
     /// `Guard(error, handler, body)`: the handler runs if the body raises a value, which is then in the variable.
     Guard(Binder, NodeId, NodeId),
+    /// The body, and the arms in order.
+    Handle(NodeId, Vec<HandledArm>),
     Lambda(Vec<Binder>, NodeId),
     Call(NodeId, Vec<NodeId>),
     /// A procedure with a part for each of these numbers of arguments. The last part can get the rest arguments as a list.
@@ -49,6 +51,15 @@ pub(super) enum Node {
     Pair(NodeId, NodeId),
     Field(NodeId, String),
     SetField(NodeId, String, NodeId),
+}
+
+/// An arm of a `handle`. The body sees the request and the continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HandledArm {
+    pub effect: NodeId,
+    pub request: Binder,
+    pub resume: Binder,
+    pub body: NodeId,
 }
 
 pub(super) type Made<T> = Result<T, Refusal>;
@@ -166,8 +177,9 @@ impl Plain {
         matches!(self.get(id), Node::Local(found) if self.original(*found) == self.original(var))
     }
 
-    fn is_one_of(&self, id: NodeId, vars: [Binder; 2]) -> bool {
-        vars.iter().any(|var| self.is_local(id, *var))
+    /// Returns whether a branch of an `If` is the value of its test, also if it reads the same variable again.
+    pub fn is_value_of(&self, branch: NodeId, test: NodeId) -> bool {
+        *self.get(branch) == Node::Kept || self.fixed_local(test).is_some_and(|var| self.is_local(branch, var))
     }
 
     /// Returns whether a literal is true as a test.
@@ -249,15 +261,13 @@ impl Plain {
     /// Returns `(let ((x value)) (if x then x))` and `(let ((x value)) (if x x other))` as an `if` that keeps the value of its test.
     fn kept(&mut self, var: Binder, value: NodeId, body: NodeId) -> Made<Option<NodeId>> {
         let Node::If(test, then, other) = *self.get(body) else { return Ok(None) };
-        // Another name for a variable and the variable itself are the same value.
-        let known = self.fixed_local(value);
-        let names = [var, known.unwrap_or(var)];
-        if !self.is_local(test, var) || !(self.is_one_of(then, names) || self.is_one_of(other, names)) {
+        if !self.is_local(test, var) || !(self.is_local(then, var) || self.is_local(other, var)) {
             return Ok(None);
         }
+        let known = self.fixed_local(value);
         let mut parts = [then, other];
         for part in &mut parts {
-            if self.is_one_of(*part, names) {
+            if self.is_local(*part, var) {
                 *part = self.add(Node::Kept)?;
             } else if known.is_none() && self.mentions(*part, var)? {
                 return Ok(None);
@@ -343,6 +353,10 @@ impl Plain {
                 Node::Let { value, body, .. } | Node::Rec(_, value, body) | Node::Guard(_, value, body) => todo.extend([*value, *body]),
                 Node::Declare(_, body) | Node::Lambda(_, body) | Node::Field(body, _) => todo.push(*body),
                 Node::Clauses(_, parts) => todo.extend(parts),
+                Node::Handle(body, arms) => {
+                    todo.push(*body);
+                    todo.extend(arms.iter().flat_map(|arm| [arm.effect, arm.body]));
+                }
                 Node::Call(function, arguments) => {
                     todo.push(*function);
                     todo.extend(arguments);

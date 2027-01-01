@@ -1,14 +1,14 @@
-//! The library procedures that no definition file has yet. Their types come from `builtins.rgt`, which the older checker uses too.
+//! Library procedures with optional or rest parameters, and those without a type.
 
 use std::sync::Arc;
 
-use ragwort_typekernel::{self as kernel, Base, Count, Prim};
+use ragwort_typekernel::{self as kernel, Base, Count};
 
-use super::{Definitions, Elab, Failure, Name, Overload, TypeName};
+use super::{Definitions, Elab, Name, Overload};
 use crate::sexpr::{SExpr, SExprKind, Shape};
-use crate::term::{Module, Problem, Span, Term};
+use crate::term::{Module, Span, Term};
 
-/// The parameters of a procedure, as `builtins.rgt` writes them.
+/// The parameters of a procedure, as the definition files write them.
 #[derive(Default)]
 pub(super) struct Params {
     required: Vec<SExpr>,
@@ -82,83 +82,32 @@ impl Params {
 }
 
 impl Definitions {
-    /// Adds each library procedure of `source` that has no definition yet.
-    pub fn load_signatures(&mut self, source: &str) -> Result<(), Problem> {
-        for form in SExpr::read_all(source)? {
-            let Some((kind, rest)) = form.call() else { continue };
-            let result = match (kind, rest) {
-                ("library", [name]) => {
-                    self.library = name.name("a library")?;
-                    Ok(())
-                }
-                ("declare", [name, ty]) => self.signature(&name.name("a name")?, ty, form.span),
-                ("predicate", [name, ty, rest @ ..]) => self.predicate(&name.name("a name")?, ty, rest.is_empty(), form.span),
-                ("untyped", names) => self.untyped(names, form.span),
-                ("untyped-only", [name]) => {
-                    let name = name.name("a name")?;
-                    let text = self.problem("untyped-only", &[("name", name.clone())], form.span).message;
-                    self.bind(&name, Name::Refused(text), form.span)
-                }
-                _ => Err(form.problem("unknown entry").into()),
-            };
-            if let Err(failure) = self.located(result, form.span) {
-                return Err(self.as_problem(failure, form.span));
-            }
-        }
-        Ok(())
-    }
-
-    fn untyped(&mut self, names: &[SExpr], span: Span) -> Elab<()> {
+    /// Adds procedures that are only known as an `Any`.
+    pub(super) fn untyped(&mut self, names: &[String], span: Span) -> Elab<()> {
         let any = self.add(kernel::Term::Base(Base::Any))?;
         for name in names {
-            let name = name.name("a name")?;
-            if !self.names.contains_key(&name) {
-                let context = self.kernel.assume(self.scope.context, Count::Many, any)?;
-                self.bind_variable(&name, context, span)?;
-            }
+            let context = self.kernel.assume(self.scope.context, Count::Many, any)?;
+            self.bind_variable(name, context, span)?;
         }
         Ok(())
     }
 
-    fn predicate(&mut self, name: &str, ty: &SExpr, is_exact: bool, span: Span) -> Elab<()> {
-        if self.names.contains_key(name) {
-            return Ok(());
-        }
-        if is_exact
-            && let Some(TypeName::Base(ty)) = ty.symbol().and_then(|name| self.types.get(name)).copied()
-            && let kernel::Term::Base(base) = self.kernel.store.get(ty)
-        {
-            let test = self.add(kernel::Term::Prim(Prim::Is(base)))?;
-            return self.bind(name, Name::Constant(test), span);
-        }
-        // What a true answer says about the value is not known here.
-        let any_value = SExpr::read_all("(forall (a) (=> (a) Bool))")?;
-        self.signature(name, &any_value[0], span)
-    }
-
+    /// `(primitive: name type)` with optional or rest parameters: a trusted type for each number of arguments.
     pub(super) fn signature(&mut self, name: &str, ty: &SExpr, span: Span) -> Elab<()> {
-        if self.names.contains_key(name) {
-            return Ok(());
-        }
         let (vars, function) = Params::split(ty);
         let params = match function.call() {
             Some(("->" | "=>", [params, _])) => params.items().and_then(Params::read),
             _ => None,
         };
         let Some(params) = params else {
-            return self.bind_unsupported(name, span);
+            return Err(ty.problem("expected `(-> (Type ... #:opt Type ... #:rest Type ...) Type)`").into());
         };
         if !params.rest.is_empty() {
             self.variadic.insert(name.to_string(), ty.clone());
         }
         let mut alternatives = Vec::new();
         for count in (params.required.len()..=params.most()).filter(|count| params.takes(*count)) {
-            match self.define_call(name, &Self::with_types(vars, function, params.first(count)), count, span) {
-                Ok(alternative) => alternatives.push(alternative),
-                // It has a type that no file has yet.
-                Err(Failure::Problem(_)) => return self.bind_unsupported(name, span),
-                Err(refusal) => return Err(refusal),
-            }
+            alternatives.push(self.define_call(name, &Self::with_types(vars, function, params.first(count)), count, span)?);
         }
         self.bind(name, Name::Overload(Arc::new(Overload { alternatives, fold: false, chain: false, any: None, otherwise: None })), span)
     }
@@ -177,26 +126,21 @@ impl Definitions {
     pub(super) fn define_calls(&mut self, module: &Module) -> Elab<()> {
         for term in module.terms() {
             let Term::Call(callee, arguments) = term else { continue };
-            let Term::Builtin(id) = module.term(*callee) else { continue };
-            let (name, count) = (self.builtin_name(*id).to_string(), arguments.len());
+            let Term::Builtin(name) = module.term(*callee) else { continue };
+            let count = arguments.len();
             if count <= Params::MOST || self.names.contains_key(&format!("{name}/{count}")) {
                 continue;
             }
-            let Some(ty) = self.variadic.get(&name).cloned() else { continue };
+            let Some(ty) = self.variadic.get(name).cloned() else { continue };
             let (vars, function) = Params::split(&ty);
             let Some(("->" | "=>", [params, _])) = function.call() else { continue };
             let Some(params) = params.items().and_then(Params::read).filter(|params| params.takes(count)) else { continue };
-            let alternative = self.define_call(&name, &Self::with_types(vars, function, params.first(count)), count, ty.span)?;
-            if let Some(Name::Overload(overload)) = self.names.get_mut(&name) {
+            let alternative = self.define_call(name, &Self::with_types(vars, function, params.first(count)), count, ty.span)?;
+            if let Some(Name::Overload(overload)) = self.names.get_mut(name) {
                 Arc::make_mut(overload).alternatives.push(alternative);
             }
         }
         Ok(())
-    }
-
-    fn bind_unsupported(&mut self, name: &str, span: Span) -> Elab<()> {
-        let text = self.problem("unsupported", &[("what", format!("`{name}`"))], span).message;
-        self.bind(name, Name::Refused(text), span)
     }
 
     fn with_types(vars: Option<&SExpr>, function: &SExpr, params: Vec<SExpr>) -> SExpr {

@@ -61,7 +61,7 @@ impl Definitions {
                 None => Parts::Simple,
             },
             term::Term::Call(callee, args) => match (module.term(*callee), args.as_slice()) {
-                (term::Term::Builtin(id), [arg]) => match self.answers.get(self.builtin_name(*id)) {
+                (term::Term::Builtin(name), [arg]) => match self.answers.get(name) {
                     Some((then, other)) => Parts::If(Code::Term(module, *arg), Part::Always(*then), Part::Always(*other)),
                     None => Parts::Simple,
                 },
@@ -171,7 +171,7 @@ impl Definitions {
                 None => false,
             },
             term::Term::Call(callee, _) => match module.term(*callee) {
-                term::Term::Builtin(id) => match self.names.get(self.builtin_name(*id)) {
+                term::Term::Builtin(name) => match self.names.get(name) {
                     Some(Name::Overload(overload)) => overload.alternatives.iter().all(|alternative| self.names.get(alternative).is_some_and(|name| self.ends_in_bool(name))),
                     Some(name) => self.ends_in_bool(name),
                     None => false,
@@ -495,10 +495,6 @@ impl Definitions {
         };
         let by = scope.depth - fact.depth;
         Ok(Typed { term: self.kernel.store.shift(fact.value.term, by)?, ty: self.kernel.store.shift(fact.value.ty, by)?, mode: fact.value.mode })
-    }
-
-    pub(super) fn builtin_name(&self, id: crate::builtins::BuiltinId) -> &str {
-        self.builtin_names.get(id.0 as usize).map_or("", String::as_str)
     }
 
     /// Returns the form of the language that a library procedure stands for.

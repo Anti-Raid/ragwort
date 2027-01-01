@@ -7,6 +7,7 @@
 
 mod clauses;
 mod conditions;
+mod effects;
 mod enums;
 mod holes;
 mod items;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 
 use ragwort_typekernel::{Base, Context, Count, Ctor, Data, Entry, Kernel, Limits, Mode, NumOp, NumRow, Place, Prim, Refusal, Term, TermId};
 
+use self::effects::KernelType;
 use crate::sexpr::{SExpr, SExprKind};
 use crate::term::{Problem, Span, VarId};
 use holes::Hole;
@@ -123,6 +125,7 @@ struct Coercion {
 enum TypeName {
     Base(TermId),
     Data(u32),
+    Kernel(KernelType),
     /// A `define-type`, which is a variable with a known value.
     Defined { level: u32, params: usize },
 }
@@ -270,8 +273,6 @@ pub struct Definitions {
     retries: u32,
     /// How many more parts of values one item can convert. Deep types that do not fit would otherwise take exponential time.
     conversions: u32,
-    /// The names of the library procedures in the module, by their numbers.
-    builtin_names: Vec<String>,
     /// The structs of the module by their names. A name of an imported one means nothing here.
     structs: HashMap<String, u32>,
     /// The number of the first struct. The others follow in the order of the module.
@@ -294,6 +295,11 @@ impl Definitions {
         ("list", include_str!("../../../definitions/list.rg")),
         ("vector", include_str!("../../../definitions/vector.rg")),
         ("table", include_str!("../../../definitions/table.rg")),
+        ("effect", include_str!("../../../definitions/effect.rg")),
+        ("general", include_str!("../../../definitions/general.rg")),
+        ("string", include_str!("../../../definitions/string.rg")),
+        ("bytevector", include_str!("../../../definitions/bytevector.rg")),
+        ("control", include_str!("../../../definitions/control.rg")),
     ];
 
     /// The errors of the language, each with the values that its text can use.
@@ -328,7 +334,6 @@ impl Definitions {
         ("duplicate-field", &["name"]),
         ("duplicate-type", &["name"]),
         ("duplicate-variant", &["name", "type"]),
-        ("untyped-only", &["name"]),
     ];
 
     /// Definitions nested this deeply still fit the native stack in a debug build.
@@ -366,7 +371,6 @@ impl Definitions {
             nesting: 0,
             retries: Self::MAX_RETRIES,
             conversions: Self::MAX_CONVERSIONS,
-            builtin_names: Vec::new(),
             structs: HashMap::new(),
             variadic: HashMap::new(),
             shapes: HashMap::new(),
@@ -403,6 +407,11 @@ impl Definitions {
     /// Returns the forms that nothing checks, in order.
     pub fn trusted(&self) -> &[String] {
         &self.trusted
+    }
+
+    /// Returns whether a file says something about the library procedure `name`.
+    pub fn has_procedure(&self, name: &str) -> bool {
+        self.specials.contains_key(name) || self.names.get(name).is_some_and(|found| !matches!(found, Name::Constructor { .. }))
     }
 
     /// Returns the library that a name belongs to.
@@ -591,6 +600,11 @@ impl Definitions {
                 self.texts.insert(key.clone(), text.clone());
             }
             ItemKind::PrimitiveType { name, kernel_name, literal } => self.primitive_type(name, kernel_name, literal.as_deref(), span)?,
+            ItemKind::Untyped(names) => self.untyped(names, span)?,
+            ItemKind::KernelType { name, kernel_name } => {
+                let kind = KernelType::named(kernel_name).ok_or_else(|| Problem { message: format!("the kernel has no type `{kernel_name}`"), span })?;
+                self.bind_type(name, TypeName::Kernel(kind), span)?;
+            }
             ItemKind::Enum { name, type_vars, variants } => self.declare_enum(name, type_vars, variants, span)?,
             ItemKind::Opaque { name, params, view } => self.declare_opaque(name, params, *view, span)?,
             ItemKind::Subtype(header) => {
@@ -781,6 +795,8 @@ impl Definitions {
             ItemKind::TestOf(header) => format!("test: {}", header.name),
             ItemKind::Kernel { name, .. } => format!("kernel: {name}"),
             ItemKind::PrimitiveType { name, .. } => format!("primitive-type: {name}"),
+            ItemKind::KernelType { name, .. } => format!("kernel-type: {name}"),
+            ItemKind::Untyped(names) => format!("untyped: {}", names.join(" ")),
             ItemKind::RuntimeForm { data, .. } => format!("runtime-form: {data}"),
             _ => String::new(),
         }
@@ -813,6 +829,9 @@ impl Definitions {
         if let [operation] = words {
             return match operation.as_str() {
                 "is-nil" => Some(Prim::IsNil),
+                "copy-resumption" => Some(Prim::Copy),
+                "call/cc" => Some(Prim::CallCc),
+                "cancel-resumption" => Some(Prim::Cancel),
                 _ => None,
             };
         }

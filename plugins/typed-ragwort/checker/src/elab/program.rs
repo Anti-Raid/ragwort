@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use ragwort_typekernel::{Base, Count, Ctor, Data, Entry, Lit, Mode, Place, Refusal, Term, TermId};
 
 use super::conditions::Next;
+use super::effects::KernelType;
 use super::same_program::Done;
 use super::terms::{ArmSource, Argument, Branch, Code};
 use super::{DataForm, DataNames, Definitions, Elab, Failure, Name, NativeForm, Scope, TypeName, Typed, VariantNames};
-use crate::builtins::Builtins;
 use crate::term::{self, Binding, FieldDecl, Item, Lambda, Literal, Module, Pattern, Problem, Range, SignatureExpr, Span, TypeDecl, TypeExpr, TypeExprKind, Use, VarId};
 use crate::Problems;
 
@@ -40,19 +40,18 @@ impl Definitions {
     /// A quoted list with more items is made of parts, since the kernel has a limit on nesting.
     const PART: usize = 100;
 
-    /// Loads the files of ragwort, and the types of all procedures that they do not have yet.
+    /// Loads the files of ragwort.
     pub fn standard() -> Result<Self, Problem> {
         let mut definitions = Self::new();
         for (_, source) in Self::FILES {
             definitions.load(source)?;
         }
-        definitions.load_signatures(Builtins::SOURCE)?;
         Ok(definitions)
     }
 
     /// Checks a module. These definitions then know its types too, so each module needs its own.
-    pub fn check_module(mut self, module: &Module, builtins: &Builtins) -> Result<Confirmed, Problems> {
-        let done = self.accept(module, builtins)?;
+    pub fn check_module(mut self, module: &Module) -> Result<Confirmed, Problems> {
+        let done = self.accept(module)?;
         self.check_same(module, &done).map_err(|problem| Problems(vec![problem]))?;
         let mut confirmed = Confirmed { types: Vec::new(), written: Vec::new(), open: Vec::new(), items: done.len() };
         for index in 0..module.globals.len() as u32 {
@@ -66,8 +65,7 @@ impl Definitions {
     }
 
     /// Returns the kernel's terms for a module, which the kernel accepted. Nothing has compared them with the source yet.
-    pub(super) fn accept(&mut self, module: &Module, builtins: &Builtins) -> Result<Vec<Done>, Problems> {
-        self.builtin_names = builtins.iter().map(|builtin| builtin.name.clone()).collect();
+    pub(super) fn accept(&mut self, module: &Module) -> Result<Vec<Done>, Problems> {
         self.globals = vec![None; module.globals.len()];
         self.holes.clear();
         let mut problems = Vec::new();
@@ -101,7 +99,8 @@ impl Definitions {
                 Err(failure) => problems.push(self.as_problem(failure, span)),
             }
         }
-        if problems.is_empty() {
+        // A part that is not supported hides no mistake of untyped code.
+        if problems.iter().all(Problem::is_unsupported) {
             self.check_boundary(module, &mut problems);
         }
         if problems.is_empty() {
@@ -136,7 +135,7 @@ impl Definitions {
     // Types
 
     /// Returns the type that is written in a module.
-    fn written(&mut self, scope: &Scope, ty: &TypeExpr) -> Elab<TermId> {
+    pub(super) fn written(&mut self, scope: &Scope, ty: &TypeExpr) -> Elab<TermId> {
         match &ty.kind {
             TypeExprKind::Named(name) => self.written_name(scope, name, &[], ty.span),
             TypeExprKind::Apply(name, arguments) => self.written_name(scope, name, arguments, ty.span),
@@ -180,6 +179,7 @@ impl Definitions {
         let (function, params) = match found {
             Some(TypeName::Base(ty)) => (ty, 0),
             Some(TypeName::Data(data)) => (self.add(Term::Data(data))?, self.data[data as usize].params),
+            Some(TypeName::Kernel(_)) => (self.kernel.store.done(), KernelType::PARAMS),
             _ if Self::LATER.contains(&name) => return Err(self.unsupported(&format!("the type `{name}`"), span)),
             _ => return Err(self.problem("unknown-type", &[("name", name.to_string())], span).into()),
         };
@@ -190,6 +190,10 @@ impl Definitions {
         if let Some(TypeName::Base(_)) = found {
             return Ok(function);
         }
+        if let (Some(TypeName::Kernel(kind)), [first, second]) = (found, arguments) {
+            let (first, second) = (self.written(scope, first)?, self.written(scope, second)?);
+            return self.kernel_type(kind, first, second);
+        }
         let mut list = Vec::with_capacity(params);
         for argument in arguments {
             list.push((Count::Erased, self.written(scope, argument)?));
@@ -199,7 +203,7 @@ impl Definitions {
     }
 
     /// The types of the language that no definition file has yet.
-    const LATER: &'static [&'static str] = &["Vector", "FrozenVector", "Table", "FrozenTable", "Box", "Effect", "Coro"];
+    const LATER: &'static [&'static str] = &["Vector", "FrozenVector", "Table", "FrozenTable", "Box", "Coro"];
 
     /// Returns the type of a procedure with only required parameters.
     pub(super) fn written_signature(&mut self, scope: &Scope, signature: &SignatureExpr) -> Elab<TermId> {
@@ -431,6 +435,8 @@ impl Definitions {
             Term::Base(_) => true,
             Term::Nullable(inner) | Term::Ret(Mode::Prog, inner) => self.is_safe(inner),
             Term::Pi(Count::Many, domain, rest) => self.is_any(domain) && self.is_safe(rest),
+            Term::Effect(request, answers) => self.is_any_effect(request, answers),
+            Term::Resumption(answer, result) => self.is_any(answer) && self.is_safe(result),
             Term::App(_, function, arguments) => {
                 let Term::Data(data) = self.kernel.store.get(function) else { return false };
                 let names = &self.data[data as usize];
@@ -635,7 +641,9 @@ impl Definitions {
             match item {
                 Item::Untyped { uses, .. } => {
                     for used in uses {
-                        if !self.is_open_to_untyped(used).unwrap_or(false) {
+                        // Without a type, the definition has a problem of its own.
+                        let is_known = problems.is_empty() || !matches!(self.globals[used.global.0 as usize], None | Some(Global::Variable(_))) || self.global_type(used.global.0).is_some();
+                        if is_known && !self.is_open_to_untyped(used).unwrap_or(false) {
                             let name = module.globals[used.global.0 as usize].name.clone();
                             let key = if used.writes {
                                 "untyped-set"
@@ -660,8 +668,6 @@ impl Definitions {
             term::Term::If { test, then, other } => {
                 self.conditional(scope, Code::Term(module, *test), Next::Code(Code::Term(module, *then)), Next::Code(Code::Term(module, *other)), hint)
             }
-            // Only the older checkers get this.
-            term::Term::WasFalse(_) => Err(self.unsupported("this `and`", span)),
             term::Term::Sequence(terms) => {
                 let codes: Vec<Code<'_>> = terms.iter().map(|term| Code::Term(module, *term)).collect();
                 self.in_sequence(scope, &codes, hint)
@@ -686,10 +692,7 @@ impl Definitions {
                 let value = self.global(scope, module, *global, span)?;
                 self.instantiated(scope, value, hint)
             }
-            term::Term::Builtin(id) => {
-                let name = self.builtin_name(*id).to_string();
-                self.builtin_value(scope, &name, hint, span)
-            }
+            term::Term::Builtin(name) => self.builtin_value(scope, name, hint, span),
             term::Term::SetLocal(var, value) => {
                 let Some(level) = Self::level_of(scope, *var) else { return Err(self.unknown_variable(module, *var, span)) };
                 let variable = self.variable(scope, level)?;
@@ -740,7 +743,7 @@ impl Definitions {
             term::Term::Guard { var, handler, body } => self.guard(scope, module, *var, Code::Term(module, *body), Code::Term(module, *handler), hint),
             term::Term::Assert(..) => Err(self.unsupported("`assert-type`", span)),
             term::Term::Inst(..) => Err(self.unsupported("`inst`", span)),
-            term::Term::MakeEffect(_) | term::Term::Perform { .. } | term::Term::Handle { .. } => Err(self.unsupported("effects", span)),
+            term::Term::Handle { body, arms } => self.handle(scope, module, Code::Term(module, *body), arms, hint),
         }
     }
 
@@ -969,6 +972,9 @@ impl Definitions {
         if let [only] = overload.alternatives.as_slice() {
             return self.named(scope, only, span);
         }
+        if let Some(hint) = self.below(hint, scope, 0)? {
+            return Err(self.problem("mismatch", &[("expected", self.show(scope, hint)), ("got", name.to_string())], span).into());
+        }
         Err(self.unsupported(&format!("the overloaded procedure `{name}` as a value"), span))
     }
 
@@ -1147,7 +1153,7 @@ impl Definitions {
     }
 
     /// Returns the body of a procedure. A parameter that a `set!` names becomes a variable with its value.
-    fn body(&mut self, scope: &Scope, module: &Module, params: &[VarId], body: Code<'_>, hint: Option<TermId>) -> Elab<Typed> {
+    pub(super) fn body(&mut self, scope: &Scope, module: &Module, params: &[VarId], body: Code<'_>, hint: Option<TermId>) -> Elab<Typed> {
         let mut inside = scope.clone();
         let mut values = Vec::new();
         for var in params {
@@ -1287,7 +1293,7 @@ impl Definitions {
         match module.term(argument) {
             term::Term::Lambda(lambda) => lambda.params.iter().any(|param| param.ty.is_none()),
             term::Term::CaseLambda(lambdas) => lambdas.iter().any(|lambda| lambda.params.iter().any(|param| param.ty.is_none())),
-            term::Term::Builtin(id) => matches!(self.names.get(self.builtin_name(*id)), Some(Name::Overload(_))),
+            term::Term::Builtin(name) => matches!(self.names.get(name), Some(Name::Overload(_))),
             term::Term::Global(global) => self.global_test(global.0).is_some(),
             _ => false,
         }
@@ -1295,7 +1301,7 @@ impl Definitions {
 
     fn call(&mut self, scope: &Scope, module: &Module, callee: term::TermId, arguments: &[term::TermId], hint: Option<TermId>, span: Span) -> Elab<Typed> {
         let builtin = match module.term(callee) {
-            term::Term::Builtin(id) => Some(self.builtin_name(*id).to_string()),
+            term::Term::Builtin(name) => Some(name.clone()),
             term::Term::Global(global) => self.global_test(global.0),
             _ => None,
         };

@@ -66,7 +66,9 @@
 (overload: map map/one map/two)
 (define: (for-each/one [a b] [f (-> (a) b)] [xs (List a)]) -> Void
   (match xs [Nil (void)] [(Cons x rest) (begin (f x) (for-each/one f rest))]))
-(overload: for-each for-each/one)
+(define: (for-each/two [a b c] [f (-> (a b) c)] [xs (List a)] [ys (List b)]) -> Void
+  (match xs [Nil (void)] [(Cons x xs) (match ys [Nil (void)] [(Cons y ys) (begin (f x y) (for-each/two f xs ys))])]))
+(overload: for-each for-each/one for-each/two)
 (define: (filter [a] [keep? (-> (a) Any)] [xs (List a)]) -> (List a)
   (match xs [Nil '()] [(Cons x rest) (if (keep? x) (Cons x (filter keep? rest)) (filter keep? rest))]))
 (define: (foldl [a b] [f (-> (a b) b)] [start b] [xs (List a)]) -> b

@@ -1,133 +1,10 @@
-//! The new elaborator ([`ragwort_typechk::elab`]) next to the old one, on all programs of the other tests.
+//! What the checker knows, one part of the language after the other.
 
+mod common;
+
+use common::confirm;
 use ragwort_typechk::elab::Definitions;
-use ragwort_typechk::{Config, Library, confirm_source};
-
-/// Returns the texts of the string literals in Rust source that hold a typed program.
-fn programs(rust: &str) -> Vec<String> {
-    let (mut programs, mut letters) = (Vec::new(), rust.chars());
-    while let Some(letter) = letters.next() {
-        match letter {
-            // A character, so that `'"'` starts no string. Lifetimes do not occur in the tests.
-            '\'' => {
-                if letters.next() == Some('\\') {
-                    letters.next();
-                }
-            }
-            '/' if letters.as_str().starts_with('/') => {
-                letters.by_ref().find(|letter| *letter == '\n');
-            }
-            '"' => {
-                let mut text = String::new();
-                while let Some(letter) = letters.next() {
-                    match letter {
-                        '"' => break,
-                        '\\' => match letters.next() {
-                            Some('n') => text.push('\n'),
-                            // The line goes on after the blanks of the next one.
-                            Some('\n') => {
-                                while letters.as_str().starts_with(' ') {
-                                    letters.next();
-                                }
-                            }
-                            Some(escaped) => text.push(escaped),
-                            None => {}
-                        },
-                        _ => text.push(letter),
-                    }
-                }
-                if text.contains("define:") || text.contains("struct:") {
-                    programs.push(text);
-                }
-            }
-            _ => {}
-        }
-    }
-    programs
-}
-
-fn verdict<T>(result: &Result<T, ragwort_typechk::Problems>) -> &'static str {
-    match result {
-        Ok(_) => "right",
-        Err(problems) if problems.0.iter().any(|problem| problem.message.contains("internal error")) => "internal error",
-        Err(problems) if problems.0.iter().any(|problem| problem.is_unsupported()) => "unsupported",
-        Err(_) => "wrong",
-    }
-}
-
-/// Programs that are right, and for which the older checker wants a type that the new elaborator finds. The kernel has checked them.
-const FOUND: &[&str] = &["(let loop ((i 0))", "(let l ((i 0))", "(foldl (lambda (x [sum Int])", "(table-set! m 'a (lambda ([x Int]) x)) 1)", "-> Any (table-freeze! t))", "(if x\n              x\n              0)"];
-
-/// The verdicts on the programs of one test file.
-#[derive(Default)]
-struct Comparison {
-    compared: usize,
-    confirmed: usize,
-    different: Vec<String>,
-}
-
-impl Comparison {
-    fn of(source: &str) -> Self {
-        let library = Library::load().expect("the library");
-        let definitions = Definitions::standard().expect("the definition files");
-        let mut comparison = Self::default();
-        for program in programs(source) {
-            // A template of `format!`
-            if program.contains('{') && !program.contains("{'") {
-                continue;
-            }
-            let module = library.read(&program);
-            let old_module = library.read_old(&program);
-            let old = old_module.clone().and_then(|module| library.elaborate(&module));
-            let new = module.and_then(|module| library.confirm(&module, &definitions));
-            let checked = old_module.and_then(|module| library.check(&module, Config::default()));
-            comparison.compared += 1;
-            if verdict(&new) == "right" {
-                comparison.confirmed += 1;
-            }
-            let fine = match (verdict(&checked), verdict(&old), verdict(&new)) {
-                (_, _, "internal error") => false,
-                ("right", "right", new) => new == "right",
-                ("right", _, "wrong") => false,
-                ("wrong", _, "right") => FOUND.iter().any(|part| program.contains(part)),
-                _ => true,
-            };
-            if !fine {
-                let answer = match &new {
-                    Ok(_) => "right".to_string(),
-                    Err(problems) => problems.to_string(),
-                };
-                comparison.different.push(format!("{program}\n  checker: {}\n  old: {}\n  new: {answer}", verdict(&checked), verdict(&old)));
-            }
-        }
-        comparison
-    }
-}
-
-#[test]
-fn the_new_elaborator_is_at_least_as_good() {
-    let sources = [
-        include_str!("elaborate.rs"),
-        include_str!("accepted.rs"),
-        include_str!("soundness.rs"),
-        include_str!("spec.rs"),
-        include_str!("lists.rs"),
-        include_str!("examples.rs"),
-    ];
-    let mut all = Comparison::default();
-    std::thread::scope(|scope| {
-        let threads = sources.map(|source| scope.spawn(move || Comparison::of(source)));
-        for thread in threads {
-            let part = thread.join().expect("a comparison");
-            all.compared += part.compared;
-            all.confirmed += part.confirmed;
-            all.different.extend(part.different);
-        }
-    });
-    assert!(all.compared > 400, "only {} programs were compared", all.compared);
-    assert!(all.confirmed > 180, "only {} programs were confirmed", all.confirmed);
-    assert!(all.different.is_empty(), "{} of {} differ:\n\n{}", all.different.len(), all.compared, all.different.join("\n\n"));
-}
+use ragwort_typechk::read;
 
 /// A pair whose parts never fit has many ways to be converted, which all fail.
 #[test]
@@ -137,7 +14,7 @@ fn deep_types_that_do_not_fit_take_few_steps() {
         from = format!("(Pair Int {from})");
         to = format!("(Pair Any {to})");
     }
-    assert!(confirm_source(&format!("(define: (f [p {from}]) -> {to} p)")).is_err());
+    assert!(confirm(&format!("(define: (f [p {from}]) -> {to} p)")).is_err());
 }
 
 /// Several values are never taken for one, and types do not know the answers of tests whose values have several forms.
@@ -149,7 +26,7 @@ fn what_is_not_known_is_not_used() {
         ("(define: (f [x Any]) -> Int (match x ((P a) 1)))", "is not a variant"),
         ("(struct: P ([a Int])) (define: (f [x Any]) -> Int (match x ((P a) a)))", "non-exhaustive"),
     ] {
-        match confirm_source(program) {
+        match confirm(program) {
             Ok(_) => panic!("accepted: {program}"),
             Err(problems) => assert!(problems.to_string().contains(message), "{program}\n{problems}"),
         }
@@ -158,7 +35,7 @@ fn what_is_not_known_is_not_used() {
 
 fn assert_confirmed(programs: &[&str]) {
     for program in programs {
-        if let Err(problems) = confirm_source(program) {
+        if let Err(problems) = confirm(program) {
             panic!("refused: {program}\n{problems}");
         }
     }
@@ -166,7 +43,7 @@ fn assert_confirmed(programs: &[&str]) {
 
 fn assert_refused(programs: &[(&str, &str)]) {
     for (program, message) in programs {
-        match confirm_source(program) {
+        match confirm(program) {
             Ok(_) => panic!("accepted: {program}"),
             Err(problems) => assert!(problems.to_string().contains(message), "{program}\n{problems}"),
         }
@@ -266,17 +143,17 @@ fn untyped_code_gets_only_what_it_cannot_break() {
 /// The elaborator knows `not` only from its definition.
 #[test]
 fn what_not_means_is_in_its_definition() {
-    let library = Library::load().expect("the library");
     let definition = "(total: (not [a] [x a]) -> Bool (if x #f #t))";
-    let negated = library.read("(define: (f [x Any]) -> Int (if (not (int? x)) 0 x))").expect("a module");
-    let plain = library.read("(define: (f [x Any]) -> Int (if (not (int? x)) x 0))").expect("a module");
+    let standard = Definitions::standard().expect("the definition files");
+    let negated = read("(define: (f [x Any]) -> Int (if (not (int? x)) 0 x))", &standard).expect("a module");
+    let plain = read("(define: (f [x Any]) -> Int (if (not (int? x)) x 0))", &standard).expect("a module");
     for (written, [first, second]) in [(definition, [true, false]), ("(total: (not [a] [x a]) -> Bool (if x #t #f))", [false, true])] {
         let mut definitions = Definitions::new();
         for (_, source) in Definitions::FILES {
             definitions.load(&source.replace(definition, written)).expect("a definition file");
         }
-        assert_eq!(library.confirm(&negated, &definitions).is_ok(), first, "{written}");
-        assert_eq!(library.confirm(&plain, &definitions).is_ok(), second, "{written}");
+        assert_eq!(definitions.clone().check_module(&negated).is_ok(), first, "{written}");
+        assert_eq!(definitions.check_module(&plain).is_ok(), second, "{written}");
     }
     assert_confirmed(&[
         "(define: (f [x Any] [y Any]) -> Int (if (not (and (int? x) (not (string? y)))) 0 x))",
@@ -362,6 +239,51 @@ fn enums() {
 }
 
 /// A mutable container keeps its type exactly, and only one of `Any`s can go to untyped code.
+/// Each arm of a `handle` gets the request and a `k` that returns what the whole `handle` returns.
+#[test]
+fn effects() {
+    let ask = "(define: [Ask (Effect Void Int)] (make-effect)) ";
+    for program in [
+        "(define: (f [n Int]) -> Int (handle (+ 1 (perform Ask (void))) [(Ask _ k) (k n)]))",
+        "(define: (f) -> Int (handle (perform Ask (void)) [(Ask _ k) 7]))",
+        "(define: (f) -> Int (handle 1))",
+        // A `k` can be kept, and it can be used as a procedure.
+        "(define: (f [kept (Box (-> (Int) Int))]) -> Int (handle (perform Ask (void)) [(Ask _ k) (set-box! kept k) 1]))",
+        "(define: (f [later (-> ((-> () Int)) Void)]) -> Int (handle (perform Ask (void)) [(Ask _ k) (later (lambda () (k 1))) 1]))",
+        "(define: (f) -> Int (handle (perform Ask (void)) [(Ask _ k) (effect/cancel k) 1]))",
+        "(define: (f) -> Int (handle (perform Ask (void)) [(Ask _ k) (let ((other (effect/copy k))) (+ (k 1) (other 2)))]))",
+        "(define: (f) -> Int (handle (perform Ask (void)) [(Ask _ k) (begin (set! k (effect/copy k)) (k 1))]))",
+        // Only one of these calls runs.
+        "(define: (f [b Bool]) -> Int (handle (perform Ask (void)) [(Ask _ k) (if b (k 1) (k 2))]))",
+        "(define: (f) -> Int (handle (perform Ask (void)) [(Ask _ k) (guard (e (#t (k 0))) (k (raise 'x)))]))",
+        "(define: (f) -> Int (let ((r (handle (perform Ask (void)) [(Ask _ k) (k 1)]))) (+ r 1)))",
+        "(struct: S ([ask (Effect Int Int)])) (define: (f [s S]) -> Int (perform s.ask 1))",
+        "(define: Log (Effect Any Any) (make-effect 'Log)) (define (f) (handle (perform Log 1) ((Log x k) (k x))))",
+    ] {
+        let program = format!("{ask}{program}");
+        confirm(&program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+    }
+    for (program, message) in [
+        ("(define: (f) -> Int (perform Ask 1))", "expected `Void`, got `Int`"),
+        ("(define: (f) -> String (perform Ask (void)))", "expected `String`, got `Int`"),
+        ("(define: (f) -> Int (handle 1 [(Ask _ k) (k \"s\")]))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (handle 1 [(Ask _ k) \"s\"]))", "expected `Int`, got `String`"),
+        ("(define: (f) -> Int (handle 1 [(1 _ k) 1]))", "expected an effect, got `Int`"),
+        ("(define: (f) -> (Effect Int Int) Ask)", "expected `(Effect Int Int)`, got `(Effect Void Int)`"),
+        ("(define (f) (perform Ask 1))", "untyped code cannot use `Ask`"),
+        ("(define: (f) -> Any (handle 1 [(Ask _ k) k]))", "expected `Any`, got `(Resume Int Any)`"),
+        // `effect/cancel` calls it with a symbol.
+        ("(define: (f) -> Int (handle 1 [(Ask _ k) (effect/cancel (lambda ([x Int]) x)) 1]))", "expected `(Resume "),
+        ("(define: (f) -> Int (handle 1 [(Ask _ k) (+ (k 1) (k 2))]))", "`k` may be used up here"),
+        ("(define: (f [b Bool]) -> Int (handle 1 [(Ask _ k) (when b (k 1)) (k 2)]))", "`k` may be used up here"),
+        ("(define: (f) -> Int (handle 1 [(Ask _ k) ((lambda () (k 1) (k 2)))]))", "`k` may be used up here"),
+    ] {
+        let program = format!("{ask}{program}");
+        let problems = confirm(&program).map(|_| ()).expect_err(&program);
+        assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
+    }
+}
+
 /// A `guard` has the type of its body and its handler together, and the raised value can be anything.
 #[test]
 fn guards() {
@@ -375,7 +297,7 @@ fn guards() {
         "(define: (f [x Int]) -> Int (+ 1 (guard (e (#t (guard (d (#t 3)) (raise e)))) (raise 'a))))",
         "(define: (f [x Int]) -> Int (guard (e (#t (set! e 5) (if (int? e) 1 2))) x))",
     ] {
-        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+        confirm(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
     }
     for (program, message) in [
         ("(define: (f [x Int]) -> Int (rg/guard (e e) x))", "expected `Int`, got `Any`"),
@@ -384,7 +306,7 @@ fn guards() {
         ("(define: (f) -> Int (rg/guard (e (let ((mess (lambda () (set! e \"s\")))) (if (int? e) (begin (mess) e) 0))) 1))", "expected `Int`, got `Any`"),
         ("(define: (f [v (Vector Int)]) -> Int (guard (e (#t 0)) (raise v)))", "expected `Any`, got `(Vector Int)`"),
     ] {
-        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        let problems = confirm(program).map(|_| ()).expect_err(program);
         assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
     }
 }
@@ -407,11 +329,14 @@ fn a_true_value_is_not_nil() {
         "(define: (f [b Bool]) -> Int (let ((r (if b 1 #nil))) (if r (+ r 1) 0)))",
         "(define: (f [n (Nullable Int)]) -> Int (let ((m n)) (if m m 0)))",
         "(define: (f [n (Nullable Bool)]) -> Bool (if n n #f))",
+        // The same variable as the test and in a branch
+        "(define: (f [a Bool]) -> Bool (or a a)) (define: (g [a Bool]) -> Int (if (and a a) 1 0))",
+        "(define: (f [a Bool] [n (Nullable Int)]) -> Any (if (or a a) (and n n) (let ((m n)) (or m (and n m a)))))",
         "(struct: P ([x Int])) (define: (f [p (Nullable P)]) -> Int (if p p.x 0))",
         "(define: (f [a] [x (Nullable a)] [d a]) -> a (if x x d))",
         "(define: (f [x Int] [cb (Nullable (-> (Int) Int)) #nil]) -> Int (if cb (cb x) x)) (define: (g) -> Int (+ (f 1) (f 1 (lambda (y) (+ y 1)))))",
     ] {
-        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+        confirm(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
     }
     for (program, message) in [
         ("(define: (f [n (Nullable Int)]) -> Int (if n 0 n))", "expected `Int`, got `Nil`"),
@@ -421,7 +346,7 @@ fn a_true_value_is_not_nil() {
         // `#f` is no `#nil`.
         ("(define: (f [n (Nullable Bool)]) -> Nil (if n #nil n))", "expected `Nil`, got `(Nullable Bool)`"),
     ] {
-        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        let problems = confirm(program).map(|_| ()).expect_err(program);
         assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
     }
 }
@@ -445,7 +370,7 @@ fn several_numbers_of_arguments() {
         "(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g) -> Any (lambda ([x Any]) (f x)))",
         "(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g [xs (List Int)]) -> (List Any) (map f xs))",
     ] {
-        confirm_source(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+        confirm(program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
     }
     let hidden = "untyped code could pass it more arguments";
     for (program, message) in [
@@ -462,7 +387,7 @@ fn several_numbers_of_arguments() {
         ("(define: (k [a] [h (-> (a #:opt Int) Int)]) -> (-> (a) Int) h)", hidden),
         ("(define: (f [x Any] [y Int 1]) -> Any (+ y 1)) (define: (g [xs (List Any)]) -> (List Any) (map f xs))", hidden),
     ] {
-        let problems = confirm_source(program).map(|_| ()).expect_err(program);
+        let problems = confirm(program).map(|_| ()).expect_err(program);
         assert!(problems.to_string().contains(message), "expected `{message}`:\n{program}\n{problems}");
     }
 }
@@ -543,8 +468,6 @@ fn containers() {
 /// Two containers that differ become one that can be read, with the narrowest parts that fit.
 #[test]
 fn branches_with_different_containers() {
-    let library = Library::load().expect("the library");
-    let definitions = Definitions::standard().expect("the definition files");
     for (first, second, joined) in [
         ("(Table Symbol Int)", "(FrozenTable Symbol Int)", "(ReadTable Symbol Int)"),
         ("(FrozenTable Symbol Int)", "(Table Symbol Int)", "(ReadTable Symbol Int)"),
@@ -559,8 +482,7 @@ fn branches_with_different_containers() {
         ("(Table Symbol Int)", "(Table Symbol Int)", "(Table Symbol Int)"),
     ] {
         let program = format!("(define: (f [c Bool] [x {first}] [y {second}]) (if c x y))");
-        let module = library.read(&program).expect("a module");
-        let confirmed = library.confirm(&module, &definitions).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
+        let confirmed = confirm(&program).unwrap_or_else(|problems| panic!("{program}\n{problems}"));
         let ty = confirmed.types[0].clone().expect("a type");
         assert!(ty.ends_with(&format!(" {joined})")), "{program}\n{ty}");
     }

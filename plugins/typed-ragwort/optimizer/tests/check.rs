@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort_optimizer::{Compiled, Session, Verdict};
-use ragwort_typechk::{check_source, confirm_source};
+use ragwort_typechk::confirm_source;
 
 fn session() -> Session {
     static COMPILED: OnceLock<Compiled> = OnceLock::new();
@@ -67,7 +67,7 @@ fn programs(rust: &str) -> Vec<String> {
 fn the_programs_of_the_checker_get_the_same_verdict() {
     let mut session = session();
     let sources = [
-        include_str!("../../checker/tests/elaborate.rs"),
+        include_str!("../../checker/tests/basics.rs"),
         include_str!("../../checker/tests/soundness.rs"),
         include_str!("../../checker/tests/spec.rs"),
         include_str!("../../checker/tests/accepted.rs"),
@@ -77,10 +77,7 @@ fn the_programs_of_the_checker_get_the_same_verdict() {
         let report = session.check("main", "main.rg", &typed(&program)).expect("a report");
         let there = match confirm_source(&program) {
             Ok(_) => "right",
-            Err(problems) if problems.0.iter().any(|problem| problem.is_unsupported()) => match check_source(&program) {
-                Ok(_) => "right, unconfirmed",
-                Err(_) => "wrong",
-            },
+            Err(problems) if problems.0.iter().all(|problem| problem.is_unsupported()) => "right, unconfirmed",
             Err(_) => "wrong",
         };
         let here = match &report.verdict {
@@ -125,7 +122,7 @@ const LIBRARY: &str = "(require scheme scheme/typed)
 (define: (pass [n Any]) -> Any n)
 (define: start 0)
 (define: [limit Int] 10)
-(define: (sized [e (Effect Int Void)]) -> Int 1)
+(define: (sized [n Int]) -> Int (let-values (((a b) (values n 1))) a))
 (define (plain x) x)
 (define-syntax-rule (scaled p) (scale p 2))";
 
@@ -134,8 +131,8 @@ fn types_go_between_modules() {
     let mut session = session();
     let report = session.add("lib", "lib.rg", LIBRARY).expect("a report");
     assert!(matches!(report.verdict, Verdict::Unconfirmed(_)), "{report}");
-    let without_effects = LIBRARY.replace("(define: (sized [e (Effect Int Void)]) -> Int 1)", "");
-    let report = session.add("lib2", "lib2.rg", &without_effects).expect("a report");
+    let without_values = LIBRARY.replace("(define: (sized [n Int]) -> Int (let-values (((a b) (values n 1))) a))", "");
+    let report = session.add("lib2", "lib2.rg", &without_values).expect("a report");
     assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
     let head = "(require scheme scheme/typed lib2)";
     for source in [
@@ -167,9 +164,19 @@ fn types_go_between_modules() {
     // No `Any` is a `Point`, which has a typed field that can change, so the first branch never runs.
     let report = session.check("main", "main.rg", &format!("{head} (define: (f [v Any]) -> Int (if (Point? v) v.x 0))")).expect("a report");
     assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
-    // The module `lib` is only checked by the checker, whose types come from what is written.
-    reports(&mut session, "(require scheme scheme/typed lib) (define: (f [e (Effect Int Void)]) -> Int (inc (sized e)))", &["main.rg: ok, but the kernel could not confirm it"]);
+    // A part of `lib` was not checked, so its types are those that are written.
+    reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int (inc (sized 1)))", &["main.rg: ok"]);
     reports(&mut session, "(require scheme scheme/typed lib) (define: (f) -> Int start)", &["the type of `start` is not known here: write it in the module `lib`"]);
+}
+
+/// A part that the checker does not know hides no mistake in the other parts.
+#[test]
+fn what_was_not_checked_is_reported() {
+    let mut session = session();
+    let part = "(define: (f) -> Int (let-values (((a b) (values 1 2))) a))";
+    reports(&mut session, &typed(part), &["main.rg: no mistakes found, but some of it was not checked", "not supported yet: several values"]);
+    let report = session.check("main", "main.rg", &typed(&format!("{part} (define: (g) -> Int \"a\")"))).expect("a report");
+    assert!(report.is_wrong() && report.to_string().contains("expected `Int`, got `String`") && !report.to_string().contains("several values"), "{report}");
 }
 
 /// Types that are not written, and types that only the kernel's checker knows, reach the modules that import them.
@@ -277,6 +284,58 @@ fn procedures_with_several_numbers_of_arguments_go_between_modules() {
         let report = session.check("main", "main.rg", &format!("{head} {source}")).expect("a report");
         assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
     }
+}
+
+#[test]
+fn effects_of_real_modules() {
+    let ask = "(require scheme/effect) (define: Ask (Effect Void Int) (make-effect 'Ask)) ";
+    let mut session = session();
+    for source in [
+        "(define: (f [n Int]) -> Int (handle (+ 1 (perform Ask (void))) ((Ask v k) (k n))))",
+        "(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ k) 7)))",
+        "(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ _) 7)))",
+        "(define: (f [n Int]) -> Int (handle (+ 1 2)))",
+        "(define: Put (Effect Int Void) (make-effect))
+         (define: (f [n Int]) -> Int
+           (let (([state (Box Int)] (box n)))
+             (handle (let () (perform Put (+ (perform Ask (void)) 1)) (perform Ask (void)))
+               ((Ask _ k) (k (unbox state)))
+               ((Put n k) (set-box! state n) (k (void))))))",
+        "(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ k) (let ((other (effect/copy k))) (+ (k 1) (other 2))))))",
+        "(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ k) (effect/cancel k) 1)))",
+        "(define: (f [n Int]) -> Int (handle (handle (perform Ask (void)) ((Ask _ k) (k (perform Ask (void))))) ((Ask _ k) (k n))))",
+        // The arms can use names that the library uses too.
+        "(define: (f [value Int]) -> Int (let ((handler 1)) (handle (perform Ask (void)) ((Ask performed k) (k (+ value handler))))))",
+    ] {
+        let report = session.check("main", "main.rg", &typed(&format!("{ask}{source}"))).expect("a report");
+        assert_eq!(report.verdict, Verdict::Confirmed, "{source}\n{report}");
+    }
+    for (source, message) in [
+        ("(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask v k) (k \"s\"))))", "expected `Int`, got `String`"),
+        ("(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ k) \"s\")))", "expected `Int`, got `String`"),
+        ("(define: (f [n Int]) -> Int (handle (perform Ask n) ((Ask _ k) 1)))", "expected `Void`, got `Int`"),
+        ("(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((n _ k) 1)))", "expected an effect, got `Int`"),
+        ("(define: (f [n Int]) -> Int (handle (perform Ask (void)) ((Ask _ k) (+ (k 1) (k 2)))))", "`k` may be used up here"),
+        ("(define (f) (perform Ask 1))", "untyped code cannot use `Ask`"),
+    ] {
+        let report = session.check("main", "main.rg", &typed(&format!("{ask}{source}"))).expect("a report");
+        assert!(report.is_wrong() && report.to_string().contains(message), "expected `{message}`:\n{source}\n{report}");
+    }
+}
+
+/// A module can handle an effect of another one.
+#[test]
+fn effects_go_between_modules() {
+    let mut session = session();
+    let asks = typed("(require scheme/effect) (provide Ask ask) (define: Ask (Effect String Int) (make-effect 'Ask)) (define: (ask [text String]) -> Int (perform Ask text))");
+    let report = session.add("asks", "asks.rg", &asks).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let right = typed("(require scheme/effect asks) (define: (f) -> Int (handle (ask \"a\") ((Ask text k) (k (string-length text)))))");
+    let report = session.check("main", "main.rg", &right).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    let wrong = typed("(require scheme/effect asks) (define: (f) -> Int (handle (ask \"a\") ((Ask text k) (k text))))");
+    let report = session.check("main", "main.rg", &wrong).expect("a report");
+    assert!(report.is_wrong() && report.to_string().contains("expected `Int`, got `String`"), "{report}");
 }
 
 #[test]

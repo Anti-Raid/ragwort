@@ -43,7 +43,7 @@
 (message: not-total "`{name}` has to be total, but something in it is not")
 (message: unsupported "not supported yet: {what}")
 (message: kernel "internal error, please report it: the kernel refused this: {reason}")
-(message: too-large "this definition is too large to check")
+(message: too-large "not supported yet: a definition as large or as deeply nested as this one")
 (message: immutable "cannot mutate immutable field `{name}` of struct `{type}`")
 (message: untyped-use "untyped code cannot use `{name}` (type is not AnySafe)")
 (message: untyped-set "untyped code cannot `set!` typed binding `{name}`")
@@ -52,7 +52,6 @@
 (message: duplicate-field "duplicate field `{name}`")
 (message: duplicate-variant "duplicate variant `{name}` in enum `{type}`")
 (message: duplicate-type "the type `{name}` is defined twice")
-(message: untyped-only "`{name}` is only for untyped code: call the constructor of the type")
 
 ; What can break the types of typed code
 ; The error of a failed `vector-ref` has the vector itself, whatever its type is.
@@ -75,10 +74,11 @@
 (primitive: void (=> () Void))
 (special: apply unsupported)
 (special: values unsupported)
+(refuse: apply "not supported yet: `apply` as a value")
+(refuse: values "not supported yet: `values` as a value")
 (special: table-ref field)
 (special: table-set! set-field)
 (test: boolean? Bool)
-(test: string? String)
 ; The first one is for a `Nullable` whose values untyped code cannot use.
 (kernel: nil?/nullable is-nil)
 (test: nil?/any Nil)
@@ -87,7 +87,6 @@
 (test: void? Void)
 (test: symbol? Symbol)
 (test: keyword? Keyword)
-(test: char? Char)
 (primitive: symbol->string (=> (Symbol) String))
 (primitive: string->symbol (=> (String) Symbol))
 (primitive: box (forall (a) (-> (a) (Box a))))

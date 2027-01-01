@@ -40,9 +40,9 @@ accepted ──► erase ──► must equal the resolved terms ──► compi
 ```
 
 1. **The kernel is a crate of its own**, `plugins/typed-ragwort/kernel`, and depends only on the digits of `runtime/common/num`. The elaborator depends on it only to build kernel programs. It does not use the kernel's rules or its equality, so a mistake must be made twice to get through.
-2. **The kernel checks the program that runs.** The elaborator writes one typed program (`elaborate/code.rs`), and both the kernel terms and the compiler's code are made from it. Otherwise a bug in the
+2. **The kernel checks the program that runs.** The elaborator writes one typed program (`checker/src/elab`), and both the kernel terms and the compiler's code are made from it. Otherwise a bug in the
    elaborator could get a different program checked than the one that is compiled.
-3. **The elaborated program is compared with the source** (user, 2026-12-31), by code of its own (`elaborate/same_program.rs`). The kernel checks types only, so it would accept two `Int`
+3. **The elaborated program is compared with the source** (user, 2026-12-31), by code of its own (`elab/same_program.rs`). The kernel checks types only, so it would accept two `Int`
    arguments in the wrong order. The comparison refuses every difference that it does not know: casts, `and` / `or` / `not` as several `if`s, `>` as `<`, and a few more. It found a bug on
    its first day: a loop whose result was dropped gave `#<void>` to its own body. What is still trusted: the translations of the typed program to the kernel and to the compiler's code. Tests
    run typed programs next to the same programs without types for that.
@@ -52,7 +52,7 @@ accepted ──► erase ──► must equal the resolved terms ──► compi
 ### What still has to be trusted
 
 - The kernel, and the erasure step.
-- The table of primitive signatures. A wrong line in `builtins.rgt` is a false axiom, and no kernel can notice it. The kernel gets its own reviewed table, with a mode for each primitive (section 3).
+- The table of primitive signatures. A wrong `primitive:` in the definition files is a false axiom, and no kernel can notice it. The kernel gets its own reviewed table, with a mode for each primitive (section 3).
 - The runtime behaviour that each rule assumes, for example that typed `Int` arithmetic traps on overflow (section 10).
 - The expander and the compiler after the kernel.
 
@@ -527,6 +527,8 @@ The kernel knows few things. Most of the language is defined with them, and the 
 
 ### The entries of `builtins.rgt`
 
+This table of the older checker is gone since 2027-01-01. Its entries are in the definition files, see [DEFINITION-FILES.md](DEFINITION-FILES.md).
+
 | Entries | Number | In the kernel |
 |---|---|---|
 | Fixed arguments of basic types, such as `string->symbol`, `char-upcase`, `bytevector-u8-ref` | 99 | A trusted signature each, all with one rule (`Prim.host` in Lean) |
@@ -602,11 +604,12 @@ overloads, narrowing, conversions and the texts of errors are in files. The plan
 
 ### The first elaborator
 
-**Started on 2026-12-31** in `plugins/typed-ragwort/checker/src/elaborate`. `elaborate_source` turns a module into kernel terms, and the kernel checks them.
+**The first version** (2026-12-31, in `checker/src/elaborate`) is gone since 2027-01-01, together with the old checker. This is what it did:
 
+- `elaborate_source` turns a module into kernel terms, and the kernel checks them.
 - It covers procedures with a fixed number of arguments, local and module variables, `set!`, named `let`, arithmetic, `struct:`, tests that narrow a variable (`int?`, `nil?`, `P?`, also below
   `and`, `or` and `not`), and library procedures on basic types. Everything else is an error that says "not supported yet".
-- The old checker is unchanged. All its test programs run through both, and they have to agree. Of 295 programs, 41 have typed code that the elaborator covers completely.
+- The old checker was unchanged. All its test programs ran through both, and they had to agree. Of 295 programs, 41 have typed code that the elaborator covers completely.
 - A test made of `and`, `or` and `not` becomes several `if`s, so that the kernel gets one simple proof for each fact. A branch that is reached from several places becomes a local procedure.
 - What the kernel cannot notice: untyped code that uses a typed definition, since it never sees untyped code (`check_boundary`), and a wrong entry in the table of library procedures.
 - Limits: terms nested more than 400 deep are refused, which is a `cond` with about 200 clauses. The old checker takes 2,000. Checking 2,000 small procedures takes 39 ms, and 8 ms
@@ -842,7 +845,7 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | Resuming a coroutine twice at the same place is an error | A coroutine that runs, waits for an effect or has ended cannot be resumed |
 | The number of arguments picks the clause of a `case-lambda`, and the rest arguments become a new list | It does. This has to stay the same as in section 5a |
 | Native containers behave like their definitions | Tests have to compare them, see section 5a |
-| An operation of the runtime gives a result of its declared type, or raises an error | Each signature in `builtins.rgt` is trusted. A test has to call each one |
+| An operation of the runtime gives a result of its declared type, or raises an error | Each `primitive:` in the definition files is trusted. `optimizer/tests/definitions.rs` calls each one |
 | `+`, `-` and `*` on `Int` give an `Int` or an error | **Not needed since 2026-12-31**, see below. **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Where an `Int` is expected, typed code tests the result, see below. Where a `BigInt` is expected, it uses the untyped ones |
 | Numbers are computed as in `Numbers.lean` | Tests compare them. On 2026-12-31, 180,000 random cases of `runtime/common/num` gave the same, to the last bit. They cover `+`, `-`, `*`, `/`, `<` and `=` for all kinds of numbers |
 | `(int? x)` is true only for an `Int` | It is the test `exact-integer?`. `integer?` is true for `2.0` |
@@ -870,7 +873,7 @@ A test runs `+`, `-`, `*` and `quotient` at both limits, in compiled code and in
    - Typed code has its own form: **`(make-typed-table: T v ...)`** (user, 2026-12-31). `T` is a type that is known at compile time, such as `Handler` or
      `(Pair Int String)`. The kernel checks each value against the type of its field, so nothing is checked at run time. For the kernel, it is a call of the
      constructor and needs no new rule. `(Handler f)` means the same.
-   - Typed code cannot use the untyped `make-typed-table`, also not as a value. `typechk` refuses it since 2026-12-31 (`untyped-only` in `builtins.rgt`). A plain
+   - Typed code cannot use the untyped `make-typed-table`, also not as a value. The checker refuses it since 2026-12-31 (`refuse:` in `table.rg`). A plain
      `define` can still call it and hand the result to typed code as an `Any`. This is why the check at run time is needed: `assert-type` would take a fake struct
      for a real one.
    - **Plain code may use the new form too, and it is checked there** (user, 2026-12-31). `Any` is the mark for a value that nobody checked: the kernel never lets an

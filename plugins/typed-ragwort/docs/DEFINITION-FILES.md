@@ -15,7 +15,7 @@ The reason is how much one new type costs without them. Lists needed no change i
 | Kernel (Rust, as it is) | Checks that program | Yes. Its rules are proven in Lean |
 | `same_program` | Checks that the kernel program is still the one in the source | Yes |
 
-`ragwort-optimizer` uses the new elaborator. The old checker (`check.rs`, with `old_front.rs`) still judges modules with parts that the new one does not support, which are then reported as not confirmed. The old elaborator (`checker/src/elaborate`) is only there for comparison. Nothing is deleted without asking the user.
+`ragwort-optimizer` uses this. An older checker with a table of its own (`check.rs`, `builtins.rgt`) is gone since 2027-01-01. If a module has a part that the elaborator does not know, the report names it, and the rest is still checked.
 
 ## 2. An example
 
@@ -84,6 +84,8 @@ An item sees only the items before it, except for the types of one group that me
 | `(primitive-each: name [T A B ...] type #:else "text")` | The same, for each of the types `A B ...` in place of `T` |
 | `(test: name T)`, `(test: (name [a ...] [x From]) T)` | The test takes any value, or one of the type `From`, and is true only for values of the type `T`. For `Null` and types with parts, types do not know the answer: the runtime sees the same value in several kernel types |
 | `(runtime-form: D [C value] ... #:join name)` | These native values are the constructors. Quoted data and rest arguments use this. `#:join` names the procedure that joins two of them, for long constants |
+| `(untyped: name ...)` | These procedures have no type here. They are an `Any`, which is always right if they give out nothing that untyped code could misuse |
+| `(kernel-type: Name kernel-name)` | The name stands for this type of the kernel, which takes two others: `effect` or `resumption` |
 | `(kernel: name operation ...)`, `(primitive-type: Name kernel-name #:literal kind)` | The name stands for this operation or type of the kernel |
 
 Two more things are trusted: a library procedure behaves as the type of its `define:` says, and a step of `coerce:` or `narrow:` changes nothing at run time (section 7).
@@ -149,7 +151,7 @@ For the kernel, a record is a data type of its own, and a struct is converted by
 1. **A record never becomes an `Any`.** The struct can have a field that the record does not show, such as a `(-> (Int) Int)`. Untyped code could find it and call it with a string.
 2. **The conversion is total**, so it reads no field that can change. The kernel would see a copy, while the record is the struct itself and changes with it.
 
-`same_program` checks for every conversion that it only builds its argument again, with the same parts at the same places, that it is total, and that no record type is open to untyped code. `checker/tests/both.rs` has hostile programs for both rules. A `Record` without fields is refused, since the value would not occur in its conversion.
+`same_program` checks for every conversion that it only builds its argument again, with the same parts at the same places, that it is total, and that no record type is open to untyped code. `checker/tests/features.rs` has hostile programs for both rules. A `Record` without fields is refused, since the value would not occur in its conversion.
 
 **Proven in Lean** on 2027-01-01 (`LeaveOut.same_outcome` in [the proofs](../proofs/README.md)): with these two rules, and if no `match` is on a record, leaving the step out does not change how a program ends or what it
 gives. Examples show that each of the two rules is needed. Not proven: that the rules of the kernel ensure these conditions in every step of an accepted program, and the same for conversions inside of a list or a procedure and for a
@@ -214,6 +216,18 @@ field with such a procedure is never open to untyped code. A generic one cannot 
 The kernel has a rule for it: the raised value is an `Any`, and the body and the handler have one type. A clause such as `((string? e) e)` narrows `e` like any other test. Without a clause that fits, the value is raised again, which
 fits every type. What `raise` takes has to fit `Any`, so a typed vector cannot be raised. The errors of the runtime are the exception, see `rg/danger` below.
 
+### Effects
+
+`effect.rg` has the types `(Effect Request Answer)` and `(Resume Answer Result)`, and the procedures of `scheme/effect`. `perform` and `make-effect` are definitions there, whose bodies use the steps of the kernel
+(`kernel-perform`, `kernel-make-effect`). Only `handle` is a form that the elaborator knows, and the kernel's rule for it was there before.
+
+- The type of the whole `handle` is the expected one, or that of its body. Each arm has to fit it, and its `k` returns it. If an arm returns another type than the body, write the type.
+- `k` is a `(Resume Answer Result)`. It can be used as a procedure, but no procedure can be used as a `k`, since `effect/copy` and `effect/cancel` call it with a symbol.
+- A second call of `k` is an error where one call can follow another. Calls in different branches are fine, and so is one in the body of a `guard` and one in its handler. Calls in a procedure count only within it, since
+  nothing says when it runs. The runtime checks every call.
+- Which effects a procedure performs is not in its type. Without a handler, `perform` raises `unhandled-effect`.
+- A real module has what `handle` expands to. The translator knows it by the call of `%run`, a private procedure of the library that no other code can name.
+
 ### `rg/danger` and `rg/unsafe`
 
 | | `(rg/danger expr)` | `(rg/unsafe fast safe)` |
@@ -229,7 +243,7 @@ unless no module has typed code. So a plain `ok` means that the types hold, if a
 
 To this checker, an `rg/unsafe` is an `if` whose test nobody knows, so both versions are checked. It does not report them: wrong unsafe code can break anything, and looking for `rg/unsafe` in the source finds it.
 
-An unsafe intrinsic has its type in `builtins.rgt`, in the library `unsafe`. So far there is only `dummy-unsafe`, which returns its argument.
+An unsafe intrinsic has its type in `general.rg`, in the library `unsafe`. So far there is only `dummy-unsafe`, which returns its argument.
 
 ### What `same_program` trusts
 
@@ -246,31 +260,32 @@ It uses nothing that the elaborator found out, and refuses every difference that
 | 1 | Lean: leaving out a conversion does not change what a program does | **Done** for a struct as a record, see section 7 for what is missing |
 | 2 | The reader of the files, and `core`, `number` and `list` | **Done:** `checker/tests/definitions.rs`. The kernel accepts each definition, and 11 planted mistakes are refused |
 | 3 | The trusted forms of these files | **Done:** `optimizer/tests/definitions.rs`, which is made from the files. Each definition runs next to the library procedure, each trusted type is compared with results, and types compute like the runtime. 14 mistakes that the kernel accepts are found |
-| 4 | Calls: generic ones of any rank, parameter types that depend on arguments, overloads, conversions | **Done:** `checker/tests/both.rs`, together with step 5 |
-| 5 | `if`, narrowing, loops, `struct:`, `Record` | **Done:** `checker/tests/both.rs` runs all test programs through both elaborators. No program gets a worse verdict, and `a_record_never_becomes_an_any` and `a_record_has_no_field_that_can_change` test the rules of section 7 |
+| 4 | Calls: generic ones of any rank, parameter types that depend on arguments, overloads, conversions | **Done:** `checker/tests/features.rs`, together with step 5 |
+| 5 | `if`, narrowing, loops, `struct:`, `Record` | **Done:** `checker/tests/features.rs` runs all test programs through both elaborators. No program gets a worse verdict, and `a_record_never_becomes_an_any` and `a_record_has_no_field_that_can_change` test the rules of section 7 |
 | 6 | `same_program` for the new elaborator | **Done:** `checker/src/elab/same_program.rs`. It writes both programs without types (`plain.rs`) and compares them. Its test makes about 16,000 wrong versions of 21 programs, and each is noticed |
-| 7 | All test programs through both, then `ragwort-optimizer` uses the new one | **Done:** no program gets a worse verdict, with the checker's own front and with the real expander (`optimizer/tests/check.rs`). The translator has a `Reader::Old` for the old checker, which goes with it |
+| 7 | All test programs through both, then `ragwort-optimizer` uses the new one | **Done:** no program gets a worse verdict, with the checker's own front and with the real expander (`optimizer/tests/check.rs`). The older checker and its tests are gone since |
 | 8 | Dependent types in programs: `total:`, and proofs from tests | Needs the number of a local variable in types, see below |
-| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes, tables, optional and rest parameters, `case-lambda` and `guard`:** `containers`, `enums`, `several_numbers_of_arguments` and `guards` in `checker/tests/both.rs`, and the tests of the same names in `optimizer/tests/check.rs` |
+| 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes, tables, optional and rest parameters, `case-lambda`, `guard` and effects:** `containers`, `enums`, `several_numbers_of_arguments`, `guards` and `effects` in `checker/tests/features.rs`, and the tests of the same names in `optimizer/tests/check.rs` |
 
 One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the data of an expanded module names `n`, but does not say which variable of that name it is (`core_data.rs`, `docs/EXPANDED-MODULES.md`, `ragwort::host::expanded`).
 
 ## 9. What is known, and what is open
 
-- `builtins.rgt` has 403 names: 116 plain operations, 32 tests, 46 generic ones, 59 with optional or rest arguments, 29 on numbers whose types only Rust knows, 78 without a type, 38 that need vectors, tables, boxes, coroutines or several values, and 5 others. Until a file has a name, its type comes from there.
+- All procedures of the libraries are in the files, and `checker/tests/libraries.rs` compares the names and the numbers of arguments with the sources. About 80 are `untyped:`, which means that they are an `Any`.
 - All entries can be loaded for each check: 2,000 small procedures take the kernel about 130 ms with 50 or with 300 entries, and 72 ms without any.
 - The definitions of ragwort's own files are checked by a test, and not in each run.
 - Refused as not supported: `(down x)`, `struct:` in a definition file, a `total:` definition that calls itself, and quoted constants other than `'()`.
-- Names that no file has yet get their type from `builtins.rgt`. Optional and rest arguments become an overload for each number of arguments, up to 8. What their tests say about a value is not used.
+- Optional and rest arguments of a `primitive:` become an overload for each number of arguments, up to 8 and as many as a module needs.
 - `'()` is a `Null`, which becomes a list where one is needed. `(cons 1 '())` without an expected type is a list.
 - A call is tried again with the expected type and the common types if its arguments alone give no fitting type. Retries and conversions of parts have a limit for each definition.
-- Loading all files and `builtins.rgt` takes 17 ms in a release build. One session needs this once.
+- Loading all files takes about 20 ms in a release build. One session needs this once.
 - The error object of a runtime fault has the values of the failed operation in `error-object-irritants`, as they are. So a `(Vector Int)` from a failed `vector-ref` can get to untyped code, which can write a string to it. The
   user wants to keep live values there, so this is not prevented but reported: see the next section.
 - A program with `rg/danger` can have values that do not fit their types. So an optimizer must not remove a check of the runtime because of a type in such a program, or wrong types would become damaged memory.
 - A future optimizer must not conclude from the type `Table` or `Vector` that a value can be written: `table-freeze!` freezes a table that other code still has as a `Table`, and a test on an `Any` gives a `Vector` for a frozen
   one too. It also must not expect a resumption to get only values of its type, since `effect/cancel` and `effect/copy` pass it a symbol.
 - `(if x ...)` says in its first branch that a `(Nullable T)` is a `T`. In the second one it is `#nil`, unless a `T` can count as false too: `Bool`, `None`, `Any` and type variables. So `(and f (f 1))` is the result of `f` or `#nil`.
+- *Open:* several values, `apply` with a list, `assert-type`, `inst`, and a field of a struct whose name is computed. Only the older checker knew them, and nothing checked its work.
 - *Open:* a constant such as `#(1 2)`. The data of an expanded module has its items, and the checker does not read them yet.
 - *Open:* a `(List (Vector Int))` is no `(List (ReadVector Int))`. A conversion works on the value itself, not inside of a list or another container, as for records.
 - *Open:* `#:symbols` works in the checker only. The `enum` of the runtime has no such form, so `enum:` of `scheme/typed` refuses it.

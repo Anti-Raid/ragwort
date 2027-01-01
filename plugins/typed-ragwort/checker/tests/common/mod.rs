@@ -3,46 +3,46 @@
 // Each test program uses only some of them.
 #![allow(dead_code)]
 
-use ragwort_typechk::{check_source, elaborate_source};
+use std::sync::OnceLock;
 
-/// Checks that the elaborator and the kernel agree with the checker about a program, unless it has something that they do not support yet.
-#[track_caller]
-pub fn compare(source: &str) {
-    let checked = check_source(source);
-    match (elaborate_source(source), checked) {
-        (Ok(_), Ok(_)) => {}
-        // The checker asks for a type here that the elaborator finds.
-        (Ok(_), Err(problems)) if problems.to_string().contains("the result type of loop") => {}
-        (Ok(_), Err(problems)) => panic!("the kernel accepts what the checker rejects:\n{source}\n\n{problems}"),
-        (Err(problems), checked) => {
-            let text = problems.to_string();
-            assert!(!text.contains("internal error"), "the kernel refuses what the elaborator wrote:\n{source}\n\n{text}");
-            if checked.is_ok() {
-                assert!(text.contains("not supported yet"), "only the elaborator rejects this:\n{source}\n\n{text}");
-            }
-        }
-    }
+use ragwort_typechk::elab::{Confirmed, Definitions};
+use ragwort_typechk::{Problems, read};
+
+/// Checks `source` with the definition files, which are loaded once.
+pub fn confirm(source: &str) -> Result<Confirmed, Problems> {
+    static STANDARD: OnceLock<Definitions> = OnceLock::new();
+    let definitions = STANDARD.get_or_init(|| Definitions::standard().expect("the definition files"));
+    definitions.clone().check_module(&read(source, definitions)?)
 }
 
-/// Checks that each program has no type errors.
+/// Checks that the kernel confirms each program.
 #[track_caller]
 pub fn accepts(sources: &[&str]) {
+    let mut wrong = String::new();
     for source in sources {
-        if let Err(problems) = check_source(source) {
-            panic!("rejected:\n{source}\n\n{problems}");
+        if let Err(problems) = confirm(source) {
+            wrong += &format!("\nrefused:\n{source}\n{problems}\n");
         }
-        compare(source);
     }
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 /// Checks that each program has an error whose message contains the text next to it.
 #[track_caller]
 pub fn rejects(cases: &[(&str, &str)]) {
+    let mut wrong = String::new();
     for (source, message) in cases {
-        match check_source(source) {
-            Ok(_) => panic!("accepted, but expected `{message}`:\n{source}"),
-            Err(problems) => assert!(problems.to_string().contains(message), "expected `{message}`:\n{source}\n\n{problems}"),
+        match confirm(source) {
+            Ok(_) => wrong += &format!("\naccepted, but expected `{message}`:\n{source}\n"),
+            Err(problems) if problems.to_string().contains(message) => {}
+            Err(problems) => wrong += &format!("\nexpected `{message}`:\n{source}\n{problems}\n"),
         }
-        compare(source);
     }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Checks `source` on a thread with the stack of a main program. An optimized build needs far less.
+pub fn on_a_thread(source: String) -> Result<Confirmed, Problems> {
+    let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(move || confirm(&source));
+    thread.expect("a thread").join().expect("the checker never panics")
 }

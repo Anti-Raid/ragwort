@@ -47,7 +47,7 @@ Inside a typed `define:`, polymorphic read-only builtins (`display`, `equal?`, `
         acc)))
 ```
 
-All host functions have type `(-> (Any ...) Any)`, and values from plain `(define ...)` enter typed code at `Any`. Passing `Any` to a typed parameter **requires** a compiler-verified predicate check or `assert-type`:
+All host functions have type `(-> (Any ...) Any)`, and values from plain `(define ...)` enter typed code at `Any`. Passing `Any` to a typed parameter **requires** a predicate check, which the checker learns from:
 
 ```scheme
 ;; Callable from plain `define` / Rust — AnySafe((-> (Any Any) Float)) = true!
@@ -67,7 +67,7 @@ All host functions have type `(-> (Any ...) Any)`, and values from plain `(defin
 ;; Calling a Rust host function (typed as (-> (Any ...) Any)):
 (define: (scale-from-host) -> Float
   (let ((raw (host/get-scale)))          ;; raw : Any
-    (sum-scaled 100 (assert-type Float raw))))
+    (sum-scaled 100 (if (float? raw) raw 1.0))))
 ```
 
 ---
@@ -126,7 +126,7 @@ Only **sealed shaped-table enums** and **`#:symbols` enums** are allowed in type
     [(Shape:Rect w h) (* w h)]
     [Shape:Empty      0.0]))             ;; omitting Empty is a compile-time error!
 
-;; A (Nullable T) requires explicit `(nil? x)` (bare `(if x ...)` does NOT narrow (Nullable T)):
+;; A test shows that a (Nullable T) is not `#nil`. `(if x x 0)` works too:
 (define: (or-zero [x (Nullable Int)]) -> Int
   (if (nil? x)
       0
@@ -158,7 +158,7 @@ Two-phase generic checking synthesizes non-lambda arguments **once** (`O(AST)` l
 
 ;; Explicit 1-line adapter at the dynamic boundary:
 (define: [dyn-cb Any]
-  (lambda (x) (double (assert-type Int x)))) ;; OK! (-> (Any) Int) is AnySafe
+  (lambda (x) (if (int? x) (double x) 0)))   ;; OK! (-> (Any) Int) is AnySafe
 ```
 
 ---

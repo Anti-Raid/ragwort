@@ -51,3 +51,11 @@
 (primitive: table->list (forall (k v) (-> ((ReadTable k v)) (List (Pair k v)))))
 (primitive: list->table (forall (k v) (-> ((List (Pair k v))) (Table k v))))
 (primitive: table-for-each (forall (k v a) (-> ((-> (k v) a) (ReadTable k v)) Void)))
+
+; It does not check the types of the fields.
+(refuse: make-typed-table "`make-typed-table` is only for untyped code: call the constructor of the type")
+(primitive: table-frozen? (forall (a) (-> (a #:opt Any) Bool)))
+(primitive: table-sealed? (forall (a) (-> (a) Bool)))
+(primitive: table-strict? (forall (a) (-> (a) Bool)))
+(test: table-type? TableType)
+(untyped: make-table-type table-of-type? variant-index table->vector table-meta table-set-meta! table-meta-ref)

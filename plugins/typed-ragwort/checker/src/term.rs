@@ -3,7 +3,6 @@
 //! A front end makes it. Each local variable has a number of its own, so shadowing is no concern of the checker. The tree is
 //! stored flat, so dropping deeply nested code does not recurse.
 
-use crate::builtins::BuiltinId;
 
 /// A range of bytes in the source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -241,10 +240,9 @@ pub enum Term {
     Quoted(Vec<TermId>, Option<TermId>),
     Local(VarId),
     Global(GlobalId),
-    Builtin(BuiltinId),
+    /// A procedure of a library, by its name.
+    Builtin(String),
     If { test: TermId, then: TermId, other: TermId },
-    /// Only for the older checkers: the value of the test of an `if`, as its second branch. `(and a b)` is `(if a b <the value of a>)`, since it can be `#f`, `#nil` or `#none`.
-    WasFalse(TermId),
     /// At least one term. The last one gives the value.
     Sequence(Vec<TermId>),
     /// The values are outside the scope of the variables.
@@ -264,8 +262,6 @@ pub enum Term {
     The(TypeExpr, TermId),
     Assert(TypeExpr, TermId),
     Inst(TermId, Vec<TypeExpr>),
-    MakeEffect(Option<Box<(TypeExpr, TypeExpr)>>),
-    Perform { effect: TermId, arg: TermId },
     Handle { body: TermId, arms: Vec<HandleArm> },
 }
 

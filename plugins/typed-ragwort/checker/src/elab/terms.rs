@@ -297,6 +297,8 @@ impl Definitions {
                     let ty = self.ty(scope, ty)?;
                     return self.check(scope, Code::Form(value), ty);
                 }
+                ("kernel-make-effect", [request, answer]) => return self.make_effect(scope, request, answer),
+                ("kernel-perform", [effect, request]) => return self.perform(scope, effect, request),
                 ("absurd", [proof]) => return self.absurd(scope, proof, hint, span),
                 _ => {}
             }
@@ -624,6 +626,13 @@ impl Definitions {
         if let Term::Base(Base::Any) = self.kernel.store.get(ty) {
             return self.apply_any(scope, function, arguments, ty);
         }
+        let procedure = self.as_procedure_type(ty)?;
+        let function = if procedure == ty {
+            function
+        } else {
+            ty = procedure;
+            Typed { term: self.add(Term::Up(ty, function.term))?, ty, mode: function.mode }
+        };
         if !matches!(self.kernel.store.get(ty), Term::Pi(..) | Term::Ret(..)) {
             return Err(self.problem("not-procedure", &[("name", name.to_string()), ("got", self.show(scope, ty))], span).into());
         }

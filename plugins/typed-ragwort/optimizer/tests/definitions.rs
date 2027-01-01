@@ -10,7 +10,7 @@ use ragwort_typechk::elab::Definitions;
 use ragwort_typechk::sexpr::{SExpr, SExprKind, Shape};
 
 /// What the tests share in ragwort: calls with all combinations of arguments, and what happened in them.
-const PRELUDE: &str = "(require scheme scheme/typed)
+const PRELUDE: &str = "(require scheme scheme/typed scheme/effect)
 (define seen '())
 (define failures '())
 (define compared 0)
@@ -34,11 +34,15 @@ const PRELUDE: &str = "(require scheme scheme/typed)
     (lambda (args) (if (equal? (outcome mine args) (outcome library args)) (void) (fail! name args (outcome mine args) (outcome library args))))
     samples))
 (define (returns! name library total right? samples)
+  (define returned #f)
   (for-each-combination
     (lambda (args)
       (let ((result (car (outcome library args))))
+        (if (eq? result 'raised) (void) (set! returned #t))
         (if (if (eq? result 'raised) (not total) (right? (cadr result))) (void) (fail! name args result))))
-    samples))
+    samples)
+  ; If each call is an error, nothing was compared.
+  (if (or returned (memq name '(raise error table-frozen? table-sealed? table-strict?))) (void) (fail! name 'no-result)))
 (define (tests! name test value expected)
   (set! compared (+ compared 1))
   (if (eq? (test value) expected) (void) (fail! name value expected)))
@@ -70,11 +74,46 @@ const VALUES: &[(&str, &str)] = &[
     ("(vector 1)", "Vector"),
     ("(box 1)", "Box"),
     ("{'a 1}", "Table"),
+    ("(make-table-type 'A '(a) '())", "TableType"),
+    ("(string-cursor-start \"a\")", "StringCursor"),
+    ("(make-string-buffer)", "StringBuffer"),
+    ("(make-string-builder)", "StringBuilder"),
+    ("(make-bytevector 3)", "Bytes"),
+    ("(guard (e (#t e)) (error 'a))", "Error"),
+    ("(make-coroutine (lambda () 1))", "Coro"),
+    ("(syntax a)", "Syntax"),
     ("car", ""),
 ];
 
+/// Procedures that cannot be tried here: those of hosts, operations that are no procedures, one that leaves the whole comparison, and those on values that only a host makes.
+const SKIPPED: &[&str] = &["display", "write", "newline", "dummy-unsafe", "co/yield", "external?", "external-kind"];
+
+/// Procedures whose result can be as large as an argument says. They get small numbers, since running out of memory ends the whole comparison.
+const SIZES: &[&str] = &["expt", "arithmetic-shift", "make-string", "make-bytevector", "make-string-buffer", "make-string-builder", "logical-shift-left", "logical-shift-right", "bit-field-replace", "bit-field"];
+
+/// Procedures that return a procedure, which is equal to no other one.
+const GIVES_A_PROCEDURE: &[&str] = &["compose", "negate"];
+
 /// Helpers of other definitions, which the library does not have.
 const HELPERS: &[&str] = &["reverse-onto"];
+
+/// The procedures of `effect.rg`. What they do shows only in a `handle`, so [`CHECKS`] compares them.
+const EFFECTS: &[&str] = &["make-effect/unnamed", "make-effect/named", "perform", "effect/copy", "effect/cancel"];
+
+/// Checks that are written by hand. What the types of effects promise: the request reaches the arm, the answer comes back, a copy goes on with the same body, a cancelled body gives nothing, and a second
+/// call of `k` is an error.
+const CHECKS: &str = "(computes! 'table-frozen? '() (map table-frozen? (list (table 1 2) (table-freeze! (table 1 2)))) '(#f #t))
+(computes! 'table-sealed? '() (map table-sealed? (list (table 1 2) (table-seal! (table 1 2)))) '(#f #t))
+(computes! 'table-strict? '() (map table-strict? (list (table 1 2) (table-strict! (table 1 2)))) '(#f #t))
+(computes! 'compose '(5) ((compose (lambda (x) (* x 2)) (lambda (x) (+ x 1))) 5) 12)
+(computes! 'negate '(5) (map (negate (lambda (x) (< x 3))) '(1 5)) '(#f #t))
+(define one (make-effect)) (define other (make-effect 'one))
+(computes! 'perform '(20) (handle (+ 1 (perform one 20)) ((one x k) (k (* x 2)))) 41)
+(computes! 'perform '(other) (handle (list (perform other 1) (perform one 2)) ((one x k) (k (list 'one x))) ((other x k) (k (list 'other x)))) '((other 1) (one 2)))
+(computes! 'effect/copy '(1) (handle (list (perform one 1)) ((one x k) (let ((again (effect/copy k))) (append (k x) (again 2))))) '(1 2))
+(computes! 'effect/cancel '(1) (handle (perform one 1) ((one x k) (void? (effect/cancel k)))) #t)
+(computes! 'handle '(1) (guard (e (#t 'raised)) (handle (perform one 1) ((one x k) (list (k 1) (k 2))))) 'raised)
+";
 
 /// The definition files as they are read, without any check.
 struct Files {
@@ -122,6 +161,12 @@ impl Files {
 
     fn name(form: &SExpr) -> String {
         form.symbol().expect("a name").to_string()
+    }
+
+    /// Returns whether other checks are for this procedure, or none are possible.
+    fn is_skipped(target: &SExpr) -> bool {
+        let name = target.call().map_or_else(|| Self::name(target), |(name, _)| name.to_string());
+        [EFFECTS, SKIPPED, GIVES_A_PROCEDURE].iter().any(|names| names.contains(&name.as_str()))
     }
 
     fn library_name<'f>(&'f self, name: &'f str) -> &'f str {
@@ -214,14 +259,23 @@ impl Samples {
         if let Some(name) = ty.symbol() {
             return match chosen.get(name).copied().unwrap_or(name) {
                 "Int" => "(list 0 1 2 -3 4611686018427387904 -1000000000000000000000000000000)",
+                "SmallInt" => "(list 0 1 2 -3 70)",
+                "SmallNumber" => "(list 0 2 1.5 -1/2 1+2i +inf.0)",
                 "Float" => "(list 0.0 1.5 -2.5 1e300 +inf.0 +nan.0)",
                 "Number" => "(list 0 2 1.5 -1/2 1+2i 1000000000000000000000000000000 +inf.0)",
                 "String" => "(list \"\" \"a\" \"b c\")",
                 "Symbol" => "(list 'a 'b '||)",
                 "Bool" => "(list #t #f)",
-                "Any" => "(list #f 1 #nil \"a\" '())",
+                "Any" => "(list #f 1 #nil \"a\" '() (table 1 2))",
                 "Void" => "(list (void))",
                 "Null" => "(list '())",
+                "Char" => "(list #\\a #\\Z #\\5 #\\space)",
+                "Keyword" => "(list '#:a '#:b '#:c)",
+                "StringCursor" => "(list (string-cursor-start \"b c\") (string-cursor-next \"b c\" (string-cursor-start \"b c\")) (string-cursor-end \"b c\"))",
+                "StringBuffer" => "(list (make-string-buffer) (make-string-buffer 5))",
+                "StringBuilder" => "(list (make-string-builder) (make-string-builder 5))",
+                "Bytes" => "(list (make-bytevector 0) (make-bytevector 9 200) (make-bytevector 9 1))",
+                "Error" => "(list (guard (e (#t e)) (error \"a\" 1)) (guard (e (#t e)) (vector-ref (vector) 5)) (guard (e (#t e)) (car 1)))",
                 other => panic!("no samples of `{other}`"),
             }
             .to_string();
@@ -249,6 +303,7 @@ impl Samples {
                 format!("(let ((keys {keys}) (values {values})) {tables})")
             }
             ("->" | "=>", [_, result]) => format!("(list (sample-procedure {}))", Self::of(result, chosen)),
+            ("Coro", _) => "(list (make-coroutine (lambda () 1)) (make-coroutine (lambda () (co/yield 1) 2)) (make-coroutine (lambda () (error \"a\"))) (make-coroutine (lambda args 1)) (let ((waits (make-coroutine (lambda () (guard (e (#t 5)) (co/yield 1)))))) (co/resume waits) waits))".to_string(),
             (other, _) => panic!("no samples of `{other}`"),
         }
     }
@@ -266,6 +321,14 @@ impl Samples {
                 "Void" => "void?",
                 "Null" => "null?",
                 "Any" => "(lambda (value) #t)",
+                "Never" => "(lambda (value) #f)",
+                "Char" => "char?",
+                "Keyword" => "keyword?",
+                "StringCursor" => "string-cursor?",
+                "StringBuffer" => "string-buffer?",
+                "StringBuilder" => "string-builder?",
+                "Bytes" => "bytevector?",
+                "Error" => "error-object?",
                 other => panic!("no test for `{other}`"),
             }
             .to_string();
@@ -282,6 +345,9 @@ impl Samples {
             ("Table", [key, value]) => {
                 format!("(lambda (value) (and (table? value) (every {} (table-keys value)) (every {} (table-values value))))", Self::test(key, chosen), Self::test(value, chosen))
             }
+            ("Coro", _) => "coroutine?".to_string(),
+            // What it gives shows only when it is called.
+            ("->" | "=>", _) => "procedure?".to_string(),
             (other, _) => panic!("no test for `{other}`"),
         }
     }
@@ -316,8 +382,8 @@ fn sources(changes: &[(&str, &str)]) -> Vec<String> {
     sources
 }
 
-/// Returns a module that compares everything in the files, and raises what it found.
-fn comparison(sources: &[String]) -> String {
+/// Returns the definitions for a comparison of everything in the files, and a line for each check.
+fn comparison(sources: &[String]) -> (String, Vec<String>) {
     let files = Files::read(sources);
     let mut definitions = Definitions::new();
     for source in sources {
@@ -327,6 +393,7 @@ fn comparison(sources: &[String]) -> String {
     let mut checks = String::new();
     for form in &files.forms {
         match form.call().expect("a definition") {
+            ("define:" | "kernel:" | "primitive:" | "test:", [target, ..]) if Files::is_skipped(target) => {}
             (kind @ ("total:" | "define:" | "coerce:"), [header, _, _, body]) => {
                 let (name, header) = header.call().expect("a header");
                 code += &format!("(define my/{name} {})\n", files.procedure(header, body));
@@ -414,7 +481,8 @@ fn comparison(sources: &[String]) -> String {
             _ => {}
         }
     }
-    format!("{code}{checks}(error \"compared\" compared failures)")
+    checks += CHECKS;
+    (code, checks.lines().map(str::to_string).collect())
 }
 
 /// Returns the check that a trusted procedure returns what its type says.
@@ -441,7 +509,11 @@ fn returns_type(files: &Files, name: &str, ty: &str) -> String {
     };
     let mut checks = String::new();
     for chosen in Samples::choices(&vars) {
-        let samples = Samples::lists(params.items().expect("the parameters").iter(), &chosen);
+        let mut small = chosen.clone();
+        if SIZES.contains(&name) {
+            small.extend([("Int".to_string(), "SmallInt"), ("Number".to_string(), "SmallNumber")]);
+        }
+        let samples = Samples::lists(params.items().expect("the parameters").iter(), &small);
         checks += &format!("(returns! '|{name}| {} {total} {} {samples})\n", files.library_name(name), Samples::test(result, &chosen));
     }
     checks
@@ -463,31 +535,46 @@ fn computes(definitions: &mut Definitions, files: &Files, name: &str) -> String 
     checks
 }
 
-/// Runs the comparison, and returns the number of calls that were compared and what was different.
-fn compare(changes: &[(&str, &str)]) -> (usize, String) {
-    let module = comparison(&sources(changes));
+/// The checks in one module. One that needs too much memory then does not stop the others.
+const TOGETHER: usize = 40;
+
+/// Runs the checks, or only those of the procedure `name`. Returns the number of calls that were compared, and what was different.
+fn compare(changes: &[(&str, &str)], name: Option<&str>) -> (usize, String) {
+    let (code, mut checks) = comparison(&sources(changes));
+    if let Some(name) = name {
+        checks.retain(|check| check.contains(&format!("'|{name}|")) || check.contains(&format!("'{name} ")));
+    }
     let asset = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
     static COMPILED: std::sync::OnceLock<Compiled> = std::sync::OnceLock::new();
     let compiled = COMPILED.get_or_init(|| {
         let asset = std::fs::read(asset).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
         Compiled::new(&asset).expect("the compiled runtime")
     });
-    let mut session = Session::start(compiled).expect("a session");
-    let report = session.add("comparison", "comparison.rg", &module).expect("a report");
-    let Verdict::Wrong(problems) = &report.verdict else { panic!("{report}") };
-    let message = &problems[0].message;
-    let Some((_, found)) = message.split_once("compared: ") else {
-        let line = problems[0].place.and_then(|(line, _)| module.lines().nth(line - 1));
-        panic!("{message}\n{line:?}")
-    };
-    let (count, failures) = found.split_once(' ').expect("a number and a list");
-    (count.parse().expect("a number"), failures.to_string())
+    let (mut compared, mut failures) = (0, String::new());
+    for part in checks.chunks(TOGETHER) {
+        let module = format!("{code}{}\n(error \"compared\" compared failures)", part.join("\n"));
+        let mut session = Session::start(compiled).expect("a session");
+        let report = session.add("comparison", "comparison.rg", &module).unwrap_or_else(|error| panic!("{error}\n{}", part.join("\n")));
+        let Verdict::Wrong(problems) = &report.verdict else { panic!("{report}") };
+        let message = &problems[0].message;
+        let Some((_, found)) = message.split_once("compared: ") else {
+            let line = problems[0].place.and_then(|(line, _)| module.lines().nth(line - 1));
+            panic!("{message}\n{line:?}")
+        };
+        let (count, different) = found.split_once(' ').expect("a number and a list");
+        compared += count.parse::<usize>().expect("a number");
+        if different.lines().next() != Some("()") {
+            failures += different;
+            failures.push('\n');
+        }
+    }
+    (compared, failures)
 }
 
 #[test]
 fn the_library_behaves_like_the_definitions() {
-    let (compared, failures) = compare(&[]);
-    assert_eq!(failures.lines().next(), Some("()"), "{failures}");
+    let (compared, failures) = compare(&[], None);
+    assert!(failures.is_empty(), "{failures}");
     assert!(compared > 2000, "only {compared} calls were compared");
 }
 
@@ -508,7 +595,7 @@ fn the_comparison_finds_mistakes_that_the_kernel_cannot_see() {
         ("(test: int? Int)", "(test: int? Number)", "int?"),
         ("(test: (list?/nullable [a] [xs (Nullable (List a))]) (List a))", "(test: (list?/nullable [a] [xs (Nullable (List a))]) (Pair a (List a)))", "list?/nullable"),
         ("(primitive: abs/number (-> (Number)", "(primitive: abs/number (=> (Number)", "abs/number"),
-        ("(primitive: number->string (=> (Number) String))", "(primitive: number->string (=> (Number) Symbol))", "number->string"),
+        ("(primitive: number->string/decimal (=> (Number) String))", "(primitive: number->string/decimal (=> (Number) Symbol))", "number->string/decimal"),
         ("(primitive-each: quotient [T Int Float Number] (-> (T T) T)", "(primitive-each: quotient [T Int Float Number] (=> (T T) T)", "quotient/int"),
         ("(primitive-each: min [T Int Float Number] (-> (T T) T)", "(primitive-each: min [T Int Float Number] (-> (T T) String)", "min/float"),
         ("(primitive: table-ref/table (forall (k v) (-> ((ReadTable k v) k) (Nullable v))))", "(primitive: table-ref/table (forall (k v) (-> ((ReadTable k v) k) v)))", "table-ref/table"),
@@ -519,6 +606,13 @@ fn the_comparison_finds_mistakes_that_the_kernel_cannot_see() {
         ("(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (Table k v))))", "(primitive: table-copy (forall (k v) (-> ((ReadTable k v)) (FrozenTable k v))))", "table-copy"),
         ("(primitive: unbox (forall (a) (-> ((ReadBox a)) a)))", "(primitive: unbox (forall (a) (-> ((ReadBox a)) (Box a))))", "unbox"),
         ("(test: table?/any (Table Any Any))", "(test: table?/any (Box Any))", "table?/any"),
+        ("(primitive: string-length (-> (String) Int))", "(primitive: string-length (-> (String) String))", "string-length"),
+        ("(primitive: string->list (-> (String #:opt Int Int) (List Char)))", "(primitive: string->list (-> (String #:opt Int Int) (List String)))", "string->list"),
+        ("(primitive: string-cursor-next (-> (String StringCursor) StringCursor))", "(primitive: string-cursor-next (-> (String StringCursor) Int))", "string-cursor-next"),
+        ("(primitive: bytevector-copy (-> (Bytes #:opt Int Int) Bytes))", "(primitive: bytevector-copy (-> (Bytes #:opt Int Int) Int))", "bytevector-copy"),
+        ("(primitive: bytevector-u8-ref (-> (Bytes Int) Int))", "(primitive: bytevector-u8-ref (=> (Bytes Int) Int))", "bytevector-u8-ref"),
+        ("(primitive: error-object-kind (-> (Error) Symbol))", "(primitive: error-object-kind (-> (Error) String))", "error-object-kind"),
+        ("(primitive: call/ec (forall (a) (-> ((-> ((-> (a) Never)) a)) a)))", "(primitive: call/ec (forall (a) (-> ((-> ((-> (a) Never)) a)) Never)))", "call/ec"),
         // Types that would compute something else
         ("(kernel: -/int sub exact)", "(kernel: -/int add exact)", "-/int"),
         ("(kernel: </int less exact)", "(kernel: </int equal exact)", "</int"),
@@ -527,7 +621,7 @@ fn the_comparison_finds_mistakes_that_the_kernel_cannot_see() {
     std::thread::scope(|scope| {
         for (right, wrong, name) in mistakes {
             scope.spawn(move || {
-                let (_, failures) = compare(&[(right, wrong)]);
+                let (_, failures) = compare(&[(right, wrong)], Some(name));
                 assert!(failures.contains(&format!("({name} ")), "not found: {wrong}\n{failures}");
             });
         }

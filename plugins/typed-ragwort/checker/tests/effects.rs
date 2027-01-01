@@ -33,7 +33,7 @@ fn programs_with_effects() {
         // Resuming twice.
         "(define: [Flip (Effect Void Bool)] (make-effect))
          (define: (both) -> (List Int)
-           (handle (list (if (perform Flip (void)) 1 2)) [(Flip _ k) (append (k #t) (k #f))]))",
+           (handle (list (if (perform Flip (void)) 1 2)) [(Flip _ k) (let ((other (effect/copy k))) (append (k #t) (other #f)))]))",
         // An effect of any values is usable from untyped code.
         "(define: [Log (Effect Any Any)] (make-effect)) (define (f) (perform Log 1))",
     ]);
@@ -49,8 +49,8 @@ fn wrong_uses() {
         ("(define: (f) -> Int (handle 1 [(1 v k) 1]))", "expected an effect, got `Int`"),
         ("(define: (f) -> (Effect Int Int) Ask)", "expected `(Effect Int Int)`, got `(Effect Void Int)`"),
         ("(define (f) (handle 1 [(Ask v k) (k \"s\")]))", "cannot use `Ask`"),
-        ("(define: (f) -> Any (let ((e (make-effect))) e))", "cannot infer the type of this effect"),
-        ("(define: (f) -> Any (handle 1 [(Ask v k) k]))", "not AnySafe"),
+        ("(define: (f) -> Any (let ((e (make-effect))) e))", "expected `Any`, got `(Effect _ _)`"),
+        ("(define: (f) -> Any (handle 1 [(Ask v k) k]))", "expected `Any`, got `(Resume Int Any)`"),
     ];
     for (source, message) in cases {
         rejects(&[(&format!("{ask}{source}"), message)]);

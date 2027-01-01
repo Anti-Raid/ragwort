@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::builtins::Builtins;
+use crate::elab::Definitions;
 use crate::sexpr::{SExpr, SExprKind, Shape};
 use crate::term::{
     Arity, Binding, FieldDecl, GlobalId, HandleArm, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, Span, Term, TermId, TypeDecl,
@@ -13,7 +13,7 @@ use crate::term::{
 };
 
 pub struct Front<'a> {
-    builtins: &'a Builtins,
+    definitions: &'a Definitions,
     module: Module,
     globals: HashMap<String, GlobalId>,
     type_names: HashSet<String>,
@@ -34,13 +34,13 @@ enum Name {
 type Lowered<T> = Result<T, Problem>;
 
 impl<'a> Front<'a> {
-    pub fn read(source: &str, builtins: &'a Builtins) -> Result<Module, Vec<Problem>> {
+    pub fn read(source: &str, definitions: &'a Definitions) -> Result<Module, Vec<Problem>> {
         let forms = match SExpr::read_all(source) {
             Ok(forms) => forms,
             Err(problem) => return Err(vec![problem]),
         };
         let mut front = Self {
-            builtins,
+            definitions,
             module: Module::default(),
             globals: HashMap::new(),
             type_names: HashSet::new(),
@@ -344,10 +344,10 @@ impl<'a> Front<'a> {
     }
 
     fn call_builtin(&mut self, name: &str, args: Vec<TermId>, span: Span) -> Lowered<TermId> {
-        let Some(id) = self.builtins.id(name) else {
-            return Err(Problem { message: format!("`{name}` is not in `builtins.rgt`"), span });
-        };
-        let callee = self.module.add(Term::Builtin(id), span);
+        if !self.definitions.has_procedure(name) {
+            return Err(Problem { message: format!("no definition file has `{name}`"), span });
+        }
+        let callee = self.module.add(Term::Builtin(name.to_string()), span);
         Ok(self.module.add(Term::Call(callee, args), span))
     }
 
@@ -359,16 +359,14 @@ impl<'a> Front<'a> {
         let term = match self.find(name) {
             Some(Name::Local(var)) => Term::Local(var),
             Some(Name::Global(global)) => Term::Global(global),
-            None => match self.builtins.id(name) {
-                Some(id) => Term::Builtin(id),
-                None => match name.rsplit_once('.') {
-                    Some((table, key)) if name.split('.').all(|part| !part.is_empty()) => {
-                        let table = self.variable(table, span)?;
-                        let key = self.literal(Literal::Symbol(key.to_string()), span);
-                        return self.call_builtin("table-ref", vec![table, key], span);
-                    }
-                    _ => return Err(Problem { message: format!("unbound variable `{name}`"), span }),
-                },
+            None if self.definitions.has_procedure(name) => Term::Builtin(name.to_string()),
+            None => match name.rsplit_once('.') {
+                Some((table, key)) if name.split('.').all(|part| !part.is_empty()) => {
+                    let table = self.variable(table, span)?;
+                    let key = self.literal(Literal::Symbol(key.to_string()), span);
+                    return self.call_builtin("table-ref", vec![table, key], span);
+                }
+                _ => return Err(Problem { message: format!("unbound variable `{name}`"), span }),
             },
         };
         Ok(self.module.add(term, span))
@@ -697,18 +695,19 @@ impl<'a> Front<'a> {
                 }
                 Term::Match { value, arms: lowered }
             }
-            ("make-effect", []) => Term::MakeEffect(None),
-            ("make-effect", [req, res]) => Term::MakeEffect(Some(Box::new((TypeExpr::read(req)?, TypeExpr::read(res)?)))),
-            ("perform", [effect, arg]) => Term::Perform { effect: self.term(effect)?, arg: self.term(arg)? },
+            // The effects are worked out first, as by the macro of the library.
             ("handle", [body, arms @ ..]) => {
                 let body = self.term(body)?;
                 let mut lowered = Vec::with_capacity(arms.len());
+                let mut effects = Vec::with_capacity(arms.len());
                 for arm in arms {
                     let [head, arm_body @ ..] = arm.list("an arm `[(effect value k) body ...]`")? else {
                         return Err(arm.problem("expected an arm"));
                     };
                     let [effect, value, resume] = head.list("`(effect value k)`")? else { return Err(head.problem("expected `(effect value k)`")) };
-                    let effect = self.term(effect)?;
+                    let var = self.module.local(effect.symbol().unwrap_or("this effect"));
+                    effects.push(Binding { var, ty: None, value: self.term(effect)? });
+                    let effect = self.module.add(Term::Local(var), effect.span);
                     self.scopes.push(HashMap::new());
                     let value = self.bind(&value.name("a variable")?);
                     let resume = self.bind(&resume.name("a variable")?);
@@ -716,7 +715,11 @@ impl<'a> Front<'a> {
                     self.scopes.pop();
                     lowered.push(HandleArm { effect, value, resume, body, span: arm.span });
                 }
-                Term::Handle { body, arms: lowered }
+                let handle = self.module.add(Term::Handle { body, arms: lowered }, span);
+                if effects.is_empty() {
+                    return Ok(Some(handle));
+                }
+                Term::Let(effects, handle)
             }
             ("rg/guard" | "guard", [spec, body @ ..]) => {
                 let [var, clauses @ ..] = spec.list("`(name handler)`")? else { return Err(spec.problem("expected `(name handler)`")) };
@@ -737,7 +740,7 @@ impl<'a> Front<'a> {
             }
             (
                 "quote" | "quasiquote" | "if" | "when" | "unless" | "case" | "let" | "let*" | "letrec" | "letrec*" | "let-values" | "set!" | "lambda" | "λ"
-                | "typed-lambda" | "inst" | "the" | "assert-type" | "match" | "make-effect" | "perform" | "handle" | "rg/guard" | "guard" | "define"
+                | "typed-lambda" | "inst" | "the" | "assert-type" | "match" | "handle" | "rg/guard" | "guard" | "define"
                 | "define:",
                 _,
             ) => return Err(form.problem(&format!("malformed `{name}`"))),

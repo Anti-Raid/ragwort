@@ -3,6 +3,8 @@
 use ragwort_typekernel::{Base, Count, Entry, Level, Mode, Term, TermId};
 
 use super::clauses::Written;
+use super::effects::KernelType;
+use super::library::Params;
 use super::terms::Code;
 use crate::term::{SignatureExpr, TypeExpr, TypeExprKind};
 use super::{DataForm, Definitions, Elab, Scope, TypeName};
@@ -28,6 +30,11 @@ impl Definitions {
             return Err(form.problem("expected a type").into());
         };
         match (head, rest) {
+            // These have a part for each number of arguments, as in a program.
+            ("->" | "case->", _) if head == "case->" || Params::has_sections(form) => {
+                let ty = TypeExpr::read(form)?;
+                self.written(scope, &ty)
+            }
             ("->", [params, result]) => self.function_type(scope, params.list("the types of the parameters")?, result, Mode::Prog),
             ("=>", [params, result]) => self.function_type(scope, params.list("the types of the parameters")?, result, Mode::Total),
             ("forall", [vars, ty]) => self.generic_type(scope, vars.list("the type variables")?, ty),
@@ -97,6 +104,7 @@ impl Definitions {
         let (function, params) = match named {
             TypeName::Base(ty) => (ty, 0),
             TypeName::Data(data) => (self.add(Term::Data(data))?, self.data[data as usize].params),
+            TypeName::Kernel(_) => (self.kernel.store.done(), KernelType::PARAMS),
             TypeName::Defined { level, params } => {
                 let index = scope.depth - 1 - level;
                 (self.kernel.store.var(index)?, params)
@@ -105,6 +113,10 @@ impl Definitions {
         if arguments.len() != params {
             let values = [("name", name.to_string()), ("expected", params.to_string()), ("count", arguments.len().to_string())];
             return Err(self.problem("type-arguments", &values, span).into());
+        }
+        if let (TypeName::Kernel(kind), [first, second]) = (named, arguments) {
+            let (first, second) = (self.ty(scope, first)?, self.ty(scope, second)?);
+            return self.kernel_type(kind, first, second);
         }
         if let TypeName::Data(_) = named {
             // All parameters are types. The kernel may not know the data type yet, in its own declaration.
@@ -222,6 +234,14 @@ impl Definitions {
                 }
             }
             Term::Pi(..) | Term::Ret(..) => self.show_function(names, term),
+            Term::Effect(..) | Term::Resumption(..) if let Some((name, first, second, is_below)) = self.kernel_type_parts(term) => {
+                let first = self.show_term(names, first);
+                let outside = names.len();
+                names.resize(outside + usize::from(is_below), String::new());
+                let second = self.show_term(names, second);
+                names.truncate(outside);
+                format!("({name} {first} {second})")
+            }
             // The kernel has a nested one from a generic type, which means the same.
             Term::Nullable(inner) if matches!(self.kernel.store.get(inner), Term::Nullable(_)) => self.show_term(names, inner),
             Term::Nullable(inner) => format!("(Nullable {})", self.show_term(names, inner)),
@@ -261,6 +281,16 @@ impl Definitions {
                     DataForm::Clauses => return None,
                     DataForm::Defined | DataForm::Opaque => TypeExprKind::Apply(known.name.clone(), written),
                 }
+            }
+            Term::Effect(..) | Term::Resumption(..) => {
+                let (name, first, second, is_below) = self.kernel_type_parts(ty)?;
+                let name = name.to_string();
+                let first = self.written_back(first, names)?;
+                let outside = names.len();
+                names.resize(outside + usize::from(is_below), String::new());
+                let second = self.written_back(second, names);
+                names.truncate(outside);
+                TypeExprKind::Apply(name, vec![first, second?])
             }
             Term::Pi(Count::Erased, ..) => {
                 let outside = names.len();

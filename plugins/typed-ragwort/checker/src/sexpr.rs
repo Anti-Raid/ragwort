@@ -1,10 +1,9 @@
-//! A small reader for the tests of the checker and for `builtins.rgt`.
+//! A small reader for the definition files and for the tests of the checker.
 //!
 //! It stands in for ragwort's own reader until the checker gets expanded code. It knows the syntax of ragwort's test programs, but it
 //! is no second definition of it.
 
 use crate::term::{Problem, Span};
-use crate::ty::Limit;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SExpr {
@@ -107,6 +106,7 @@ struct Reader<'a> {
 impl Reader<'_> {
     /// Data nested more deeply is refused, since this reader and the front end recurse.
     const MAX_DEPTH: usize = 200;
+    const TOO_DEEP: &'static str = "code nested too deeply";
 
     fn rest(&self) -> &str {
         &self.source[self.at..]
@@ -148,7 +148,7 @@ impl Reader<'_> {
                 }
             } else if self.eat("#;") {
                 if self.depth == Self::MAX_DEPTH {
-                    return Err(self.problem(start, Limit::Nesting.message()));
+                    return Err(self.problem(start, Self::TOO_DEEP));
                 }
                 self.depth += 1;
                 if !self.skip_blanks()? {
@@ -165,7 +165,7 @@ impl Reader<'_> {
 
     fn datum(&mut self) -> Result<SExpr, Problem> {
         if self.depth == Self::MAX_DEPTH {
-            return Err(self.problem(self.at, Limit::Nesting.message()));
+            return Err(self.problem(self.at, Self::TOO_DEEP));
         }
         self.depth += 1;
         let datum = self.datum_inside();

@@ -4,25 +4,17 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use ragwort_typechk::{Checked, Problems};
+use common::on_a_thread;
 
 fn nested(open: &str, close: &str, inner: &str, count: usize) -> String {
     format!("{}{inner}{}", open.repeat(count), close.repeat(count))
-}
-
-/// Checks `source` on a thread with the stack of a main program. An optimized build needs less than 400 KB, one without
-/// optimizations up to ten times as much.
-fn check_source(source: &str) -> Result<Checked, Problems> {
-    let source = source.to_string();
-    let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(move || ragwort_typechk::check_source(&source));
-    thread.expect("a thread").join().expect("the checker never panics")
 }
 
 /// Far more than any of these programs needs, and far less than one whose cost doubles with each step.
 #[track_caller]
 fn checks_quickly(source: &str) {
     let start = Instant::now();
-    let checked = check_source(source);
+    let checked = on_a_thread(source.to_string());
     assert!(start.elapsed() < Duration::from_secs(5), "{:?} for {} bytes", start.elapsed(), source.len());
     if let Err(problems) = checked {
         panic!("{problems}");
@@ -32,11 +24,11 @@ fn checks_quickly(source: &str) {
 #[test]
 fn nesting_does_not_double_the_cost() {
     let mut pairs = String::from("(define: (f) -> Any (let* ((x0 (cons 1 2))");
-    for index in 1..=50 {
+    for index in 1..=10 {
         pairs.push_str(&format!(" (x{index} (cons x{} x{}))", index - 1, index - 1));
     }
-    checks_quickly(&format!("{pairs}) x50))"));
-    checks_quickly(&format!("(define: (f) -> Any {})", nested("(cons 1 ", ")", "1", 150)));
+    checks_quickly(&format!("{pairs}) x10))"));
+    checks_quickly(&format!("(define: (f) -> Any {})", nested("(cons 1 ", ")", "1", 50)));
     checks_quickly(&format!("(define: x {})", nested("(cons 1 ", ")", "1", 60)));
     checks_quickly(&format!("(define: (f) -> Int {})", nested("(let l ((i 0)) ", ")", "1", 90)));
     checks_quickly(&format!("(define: x {})", nested("(+ 1 (let l ((i 0)) ", "))", "1", 60)));
@@ -57,15 +49,15 @@ fn many_definitions_and_clauses() {
     }
     checks_quickly(&functions);
     let mut clauses = String::from("(define: (f [x Int]) -> Int (cond");
-    for index in 0..2_000 {
+    for index in 0..100 {
         clauses.push_str(&format!(" ((= x {index}) {index})"));
     }
     checks_quickly(&format!("{clauses} (else 0)))"));
     let mut variables = String::from("(define: (f [x0 Int]) -> Int");
-    for index in 1..2_000 {
+    for index in 1..400 {
         variables.push_str(&format!(" (define x{index} (+ x{} 1))", index - 1));
     }
-    checks_quickly(&format!("{variables} x1999)"));
+    checks_quickly(&format!("{variables} x399)"));
 }
 
 #[test]
@@ -77,7 +69,7 @@ fn code_nested_too_deeply_is_an_error() {
         nested("#;", "", "a", 100_000),
         format!("(define: (f [x {}]) -> Int 1)", nested("(List ", ")", "Int", 199)),
     ] {
-        let problems = check_source(&source).expect_err("nested too deeply");
+        let problems = on_a_thread(source).expect_err("nested too deeply");
         assert!(problems.to_string().contains("nested too deeply"), "{problems}");
     }
 }

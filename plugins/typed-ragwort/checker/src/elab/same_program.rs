@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use ragwort_typekernel::{Base, Context, Count, Entry, Lit, Mode, NumOp, Place, Prim, Refusal, Term, TermId};
 
 use super::clauses::Shape;
-use super::plain::{Binder, Made, Node, NodeId, Plain};
+use super::plain::{Binder, HandledArm, Made, Node, NodeId, Plain};
 use super::{DataForm, Definitions, Global, Inline, Name, NativeForm};
 use crate::sexpr::{SExpr, SExprKind};
 use crate::term::{self, Binding, Dispatch, GlobalId, Item, Lambda, Literal, Module, Pattern, Problem, Range, TypeDecl, VarId};
@@ -245,10 +245,7 @@ impl<'a> Comparison<'a> {
             }
             term::Term::Local(var) => self.source_local(*var),
             term::Term::Global(global) => self.source_global(*global),
-            term::Term::Builtin(id) => {
-                let name = self.definitions.builtin_name(*id).to_string();
-                self.plain.add(Node::Library(name))
-            }
+            term::Term::Builtin(name) => self.plain.add(Node::Library(name.clone())),
             term::Term::If { test, then, other } => {
                 let tested = self.source_value(*test)?;
                 let then = self.source_value(*then)?;
@@ -327,14 +324,19 @@ impl<'a> Comparison<'a> {
                 let Node::Lambda(params, handler) = self.plain.get(handler).clone() else { return Err(DIFFERENT) };
                 self.plain.add(Node::Guard(params[0], handler, body))
             }
+            term::Term::Handle { body, arms } => {
+                let body = self.source_value(*body)?;
+                let mut read = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let effect = self.source_value(arm.effect)?;
+                    let procedure = self.source_procedure(&[arm.value, arm.resume], arm.body)?;
+                    let Node::Lambda(params, body) = self.plain.get(procedure).clone() else { return Err(DIFFERENT) };
+                    read.push(HandledArm { effect, request: params[0], resume: params[1], body });
+                }
+                self.plain.add(Node::Handle(body, read))
+            }
             // The elaborator does not support these.
-            term::Term::WasFalse(_)
-            | term::Term::Receive { .. }
-            | term::Term::Assert(..)
-            | term::Term::Inst(..)
-            | term::Term::MakeEffect(_)
-            | term::Term::Perform { .. }
-            | term::Term::Handle { .. } => Err(DIFFERENT),
+            term::Term::Receive { .. } | term::Term::Assert(..) | term::Term::Inst(..) => Err(DIFFERENT),
         }
     }
 
@@ -536,16 +538,15 @@ impl<'a> Comparison<'a> {
 
     fn source_call(&mut self, callee: term::TermId, arguments: &[term::TermId]) -> Made<NodeId> {
         let module = self.module;
-        let term::Term::Builtin(id) = module.term(callee) else {
+        let term::Term::Builtin(name) = module.term(callee) else {
             let function = self.source_value(callee)?;
             let arguments = self.source_values(arguments)?;
             return self.plain.call(function, arguments);
         };
-        let name = self.definitions.builtin_name(*id).to_string();
-        match (self.definitions.special(&name).map(str::to_string).as_deref(), arguments) {
+        match (self.definitions.special(name).map(str::to_string).as_deref(), arguments) {
             (None, _) => {
                 let arguments = self.source_values(arguments)?;
-                self.library_call(&name, arguments)
+                self.library_call(name, arguments)
             }
             (Some("field"), [table, key]) if let Some(name) = self.source_key(*key) => {
                 let table = self.source_value(*table)?;
@@ -558,7 +559,7 @@ impl<'a> Comparison<'a> {
             }
             (Some("field" | "set-field"), _) => {
                 let arguments = self.source_values(arguments)?;
-                self.library_call(&name, arguments)
+                self.library_call(name, arguments)
             }
             _ => Err(DIFFERENT),
         }
@@ -816,6 +817,22 @@ impl<'a> Comparison<'a> {
                 let binder = self.plain.bound(false);
                 let handler = self.below(context, Entry::plain(Count::Many, any), Meaning::Value(binder), handler)?;
                 self.plain.add(Node::Guard(binder, handler, body))
+            }
+            Term::Handle(body, arms) => {
+                let body = self.kernel_value(context, body)?;
+                let mut read = Vec::new();
+                let mut rest = arms;
+                while let Term::Arm(count, effect, request_type, resume_type, arm, next) = self.get(rest) {
+                    let effect = self.kernel_value(context, effect)?;
+                    let (request, resume) = (self.plain.bound(false), self.plain.bound(false));
+                    let inside = self.definitions.kernel.extend(context, Entry::plain(Count::Many, request_type))?;
+                    self.meanings.push(Meaning::Value(request));
+                    let arm = self.below(inside, Entry::plain(count, resume_type), Meaning::Value(resume), arm);
+                    self.meanings.pop();
+                    read.push(HandledArm { effect, request, resume, body: arm? });
+                    rest = next;
+                }
+                self.plain.add(Node::Handle(body, read))
             }
             Term::Declare(ty, body) => {
                 let binder = self.plain.binder();
@@ -1273,9 +1290,10 @@ impl<'a> Comparison<'a> {
             (Node::If(test, then, other), Node::If(found_test, found_then, found_other)) => {
                 self.compare(test, found_test)?;
                 for (source, found, outcome) in [(then, found_then, true), (other, found_other, false)] {
+                    let is_kept = self.plain.is_value_of(source, test);
                     // The value of a `Bool` is `#t` or `#f`.
-                    let is_known = *self.plain.get(source) == Node::Kept && *self.plain.get(found) == Node::Literal(Lit::Bool(outcome)) && self.bools.contains(&found_test);
-                    if !is_known {
+                    let is_known = *self.plain.get(found) == Node::Literal(Lit::Bool(outcome)) && self.bools.contains(&found_test);
+                    if !is_kept || !(is_known || self.plain.is_value_of(found, found_test)) {
                         self.compare(source, found)?;
                     }
                 }
@@ -1294,6 +1312,16 @@ impl<'a> Comparison<'a> {
             (Node::Rec(var, value, body), Node::Rec(found_var, found_value, found_body)) => {
                 self.pair(var, found_var)?;
                 self.compare(value, found_value)?;
+                Ok(Some((body, found_body)))
+            }
+            (Node::Handle(body, arms), Node::Handle(found_body, found_arms)) => {
+                Self::require(arms.len() == found_arms.len())?;
+                for (arm, found) in arms.into_iter().zip(found_arms) {
+                    self.compare(arm.effect, found.effect)?;
+                    self.pair(arm.request, found.request)?;
+                    self.pair(arm.resume, found.resume)?;
+                    self.compare(arm.body, found.body)?;
+                }
                 Ok(Some((body, found_body)))
             }
             (Node::Guard(var, handler, body), Node::Guard(found_var, found_handler, found_body)) => {

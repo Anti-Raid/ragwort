@@ -29,7 +29,7 @@ Plain `(define ...)` remains 100% backwards-compatible untyped Scheme with zero 
    - No Typed Racket higher-order contracts, no dynamic-entry check trampolines on Ragwort calls, and no field-type checks on `table-ref` or typed `(S ...)` construction.
    - Enforced statically by **`AnySafe(T)`**, unforgeable typed-struct construction, and an `Any`-only host FFI boundary.
 5. **Linear-time, local, zero-row-polymorphism checking:**
-   - No global constraint solver, no structural subtyping except for the immutable fields of a `Record` (only in the new elaborator, see [DEFINITION-FILES.md](DEFINITION-FILES.md)), no arbitrary unions `A | B` (use nominal `enum:` and `T?`), and **no effect rows / effect polymorphism** — algebraic effects use first-class typed handles `(Effect Req Res)` so generic HOFs (`map`, `filter`, `collect`) compose freely with zero function coloring.
+   - No global constraint solver, no structural subtyping except for the immutable fields of a `Record` (see [DEFINITION-FILES.md](DEFINITION-FILES.md)), no arbitrary unions `A | B` (use nominal `enum:` and `T?`), and **no effect rows / effect polymorphism** — algebraic effects use first-class typed handles `(Effect Req Res)` so generic HOFs (`map`, `filter`, `collect`) compose freely with zero function coloring.
 
 ---
 
@@ -328,10 +328,7 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
 
 ```text
 (T-MakeEff-Chk) ──────────────────────────────────────
-                Γ ⊢ (make-effect) ⇐ (Effect Req Res)
-
-(T-MakeEff-Syn) ──────────────────────────────────────────────
-                Γ ⊢ (make-effect Req Res) ⇒ (Effect Req Res)
+                Γ ⊢ (make-effect) ⇐ (Effect Req Res)          also (make-effect name), where the name is only for messages
 
 (T-Perform)     Γ ⊢ eff ⇒ (Effect Req Res)    Γ ⊢ arg ⇐ Req
                 ────────────────────────────────────────────
@@ -349,6 +346,8 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
                 ───────────────────────────────────────────────────────────
                 Γ ⊢ (handle body [(eff_1 v_1 k_1) arm_1] ...) ⇐ R
 ```
+
+*(`k_i` has the type `(Resume Res_i R)`, which can be used as `(-> (Res_i) R)`. `effect/copy` and `effect/cancel` take only a `Resume`. A second call of `k_i` that can follow another one is an error, since it works once.)*
 
 *(Note: a resumed body runs under the same handlers, so `k_i` returns whatever the whole `handle` returns, including the value of another arm. If an arm returns another type than the body, write the type: `(the R (handle ...))`.)*
 
@@ -460,25 +459,19 @@ Existing optimizations continue to work on untyped `(define ...)` code as usual,
 
 ## 7. Implementation Architecture (`plugins/typed-ragwort/checker/`)
 
-Self-contained crate that checks resolved terms (with spans on all of them), zero dependencies on the compiler. For now a small reader and front end make these terms from source, for the tests only. Later ragwort's own expander will make them, and `sexpr.rs` and `front.rs` go away.
+The checker turns resolved terms into terms of the kernel, which checks them. `ragwort-optimizer` makes the resolved terms from expanded modules. A small reader and front end make them from source, for the tests only.
 
 ```text
-plugins/typed-ragwort/checker/src/
-├── lib.rs          -- entry point (`check_source`)
-├── term.rs         -- the resolved terms that the checker reads
-├── ty.rs           -- interned `TypeId` DAG arena, work limit, coinductive `AnySafe`, `is_subtype`, `join`
-├── names.rs        -- type expressions and the types that names stand for
-├── narrow.rs       -- facts that tests tell, `meet` and `diff`
-├── check.rs        -- bidirectional checking of definitions and terms, loops, `match`, `handle`/`perform`
-├── infer.rs        -- linear two-phase generic calls
-├── operations.rs   -- procedures whose result follows their arguments: arithmetic, pairs, containers, tables
-├── builtins.rgt    -- signatures of all procedures of ragwort's libraries (a test compares them with the libraries)
-├── builtins.rs     -- loads `builtins.rgt`
-├── sexpr.rs        -- reader, for the tests
-└── front.rs        -- name resolution and core forms, for the tests
+plugins/typed-ragwort/
+├── definitions/        -- what is known about the libraries, see DEFINITION-FILES.md
+└── checker/src/
+    ├── term.rs         -- the resolved terms
+    ├── names.rs        -- types as source writes them
+    ├── elab/           -- finds types, overloads, conversions and proofs, and writes the terms of the kernel
+    │   └── same_program.rs, plain.rs   -- compare those terms with the source
+    ├── sexpr.rs        -- reader, for the definition files and the tests
+    └── front.rs        -- name resolution and core forms, for the tests
 ```
 
-- **Complexity:** `O(AST size)` linear time (two-phase generic checking + interned `TypeId` DAG + work limit).
-- **Limits:** the number of types, the work of a module and the nesting depth (200) are limited, so no program can make the checker hang or overflow the stack.
+- **Limits:** the steps of the kernel and the nesting depth are limited, so no program can make the checker hang or overflow the stack. A `cond` with about 200 clauses, or 1,000 definitions in one body, is too large. The report says so, and it is no mistake.
 - **Error reporting:** every mismatch carries an exact span and prints types in user s-expr syntax. All problems of a module are reported, up to 100.
-- **Not in ragwort yet:** the procedures `int?` and `float?`, and `make-effect`, `perform` and `handle`, which need a runtime.

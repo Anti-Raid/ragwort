@@ -145,6 +145,20 @@ impl Definitions {
             (Term::Ret(_, result), Term::Ret(_, other)) | (Term::Nullable(result), Term::Nullable(other)) | (Term::BoxOf(result), Term::BoxOf(other)) => {
                 self.unify(context, depth, result, other)
             }
+            (Term::Effect(first, second), Term::Effect(other_first, other_second)) | (Term::Resumption(first, second), Term::Resumption(other_first, other_second)) => {
+                self.unify(context, depth, first, other_first)?;
+                self.unify(context, depth, second, other_second)
+            }
+            (Term::Lam(count, domain, body), Term::Lam(other, other_domain, other_body)) if count == other => {
+                self.unify(context, depth, domain, other_domain)?;
+                let inside = self.kernel.extend(context, Entry::plain(count, domain))?;
+                self.unify(inside, depth + 1, body, other_body)
+            }
+            (Term::Body(_, result), Term::Body(_, other)) => self.unify(context, depth, result, other),
+            (Term::Resumption(..), Term::Pi(..)) => {
+                let left = self.as_procedure_type(left)?;
+                self.unify(context, depth, left, right)
+            }
             (_, Term::Nullable(other)) => self.unify(context, depth, left, other),
             _ => Ok(()),
         }

@@ -59,6 +59,10 @@ pub enum ItemKind {
     Kernel { name: String, operation: Vec<String> },
     PrimitiveType { name: String, kernel_name: String, literal: Option<String> },
     /// The constructors with the forms of their native values.
+    /// Procedures that are only known as an `Any`.
+    Untyped(Vec<String>),
+    /// A type of the kernel that takes other types.
+    KernelType { name: String, kernel_name: String },
     RuntimeForm { data: String, forms: Vec<(String, SExpr)>, join: Option<String> },
     /// A procedure that stands for an expression. It is checked in each place where it is used.
     Inline { name: String, params: Vec<String>, body: SExpr },
@@ -80,7 +84,7 @@ pub struct Item {
 impl ItemKind {
     /// Returns whether nothing checks that the form is right.
     pub fn is_trusted(&self) -> bool {
-        matches!(self, Self::Primitive { .. } | Self::Subtype(_) | Self::PrimitiveEach { .. } | Self::Test { .. } | Self::TestOf(_) | Self::Kernel { .. } | Self::PrimitiveType { .. } | Self::RuntimeForm { .. })
+        matches!(self, Self::Primitive { .. } | Self::Subtype(_) | Self::PrimitiveEach { .. } | Self::Test { .. } | Self::TestOf(_) | Self::Kernel { .. } | Self::PrimitiveType { .. } | Self::KernelType { .. } | Self::Untyped(_) | Self::RuntimeForm { .. })
     }
 }
 
@@ -182,6 +186,14 @@ impl Item {
                 };
                 ItemKind::PrimitiveType { name: name.name("a type name")?, kernel_name: kernel_name.name("a type of the kernel")?, literal }
             }
+            ("untyped:", names) => {
+                let mut untyped = Vec::with_capacity(names.len());
+                for name in names {
+                    untyped.push(name.name("a name")?);
+                }
+                ItemKind::Untyped(untyped)
+            }
+            ("kernel-type:", [name, kernel_name]) => ItemKind::KernelType { name: name.name("a type name")?, kernel_name: kernel_name.name("a type of the kernel")? },
             ("runtime-form:", [data, rest @ ..]) => {
                 let (rest, join) = match rest {
                     [rest @ .., SExpr { kind: SExprKind::Keyword(keyword), .. }, join] if keyword == "join" => (rest, Some(join.name("a procedure")?)),

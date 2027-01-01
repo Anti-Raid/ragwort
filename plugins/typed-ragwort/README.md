@@ -5,7 +5,8 @@ Types for ragwort, as a plugin: ragwort itself does not know of them. It runs ty
 | Folder | What it is |
 | --- | --- |
 | `optimizer` | The program. It lets the normal runtime expand a module and gives the code to the checker. |
-| `checker` | Finds the types. One part knows the whole language, and one writes a program for the kernel. |
+| `checker` | Finds the types, and writes a program for the kernel. |
+| `definitions` | What the checker knows about ragwort's libraries: their types, which tests say what, and the texts of errors. See [DEFINITION-FILES.md](docs/DEFINITION-FILES.md). |
 | `kernel` | Confirms the types. It is small, and its rules are proven to be sound. |
 | `proofs` | The proofs, in Lean. |
 | `docs` | [SPEC.md](docs/SPEC.md) has the rules, [EXAMPLES.md](docs/EXAMPLES.md) shows them, and [EXP-LAMBDA-KERNEL.md](docs/EXP-LAMBDA-KERNEL.md) is the plan. `drafts` has older designs. |
@@ -32,7 +33,7 @@ needed. `main.rg` does not run.
 | Output | Meaning |
 | --- | --- |
 | `main.rg: ok` | The kernel confirmed the types. |
-| `main.rg: ok, but the kernel could not confirm it` | The checker found no mistake, but the kernel does not know all of the code yet, such as effects. The next lines say what. |
+| `main.rg: no mistakes found, but some of it was not checked` | The next lines are the parts that the checker does not know yet, such as functions with several values. |
 | `main.rg: ok, no typed code` | Nothing is typed here, and nothing breaks the types of other modules. |
 | `main.rg: the types do not hold if these places break them:` | The next lines are places with an operation such as `error-object-irritants`, which can give a typed value to code that breaks its type. They are allowed, and up to you to check. |
 | `main.rg:3:31: ...` | A mistake, or something that the checker cannot read yet. |
@@ -45,7 +46,7 @@ The first run compiles the runtime to machine code and keeps it in your cache fo
 ## What is missing
 
 - Types make no code faster yet.
-- `scheme/typed` does not have `enum:` with `#:symbols`, `declare`, `inst`, `assert-type`, type variables or the types of `make-effect` yet.
+- `scheme/typed` does not have `enum:` with `#:symbols`, `declare`, `inst`, `assert-type`, or type variables yet.
 - The type of a rest parameter is written `. #^(type Int) xs`. `. [xs Int]` reads as two more parameters.
 - A module that uses functions of a host cannot run here, so no module that requires it can be checked.
-- If the kernel cannot confirm a module, other modules see only the types that are written in it.
+- If a part of a module was not checked, other modules see only the types that are written in it.

@@ -10,14 +10,14 @@ use ragwort::host::modules::{MODULES, SCHEME};
 use ragwort::host::{CompilerOptions, Expanded, Fault, Host, HostFunctions, Loaded, Root, RunResult, Runtime, Tier};
 use ragwort_typechk::elab::{Confirmed, Definitions};
 use ragwort_typechk::term::{GlobalId, Item, TypeExpr};
-use ragwort_typechk::{Config, Library, Problem, Problems};
+use ragwort_typechk::{Problem, Problems};
 use ragwort_wasm_engine::Engine;
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::cache::Cache;
 use crate::danger::Dangers;
 use crate::known::{Known, KnownType};
-use crate::translate::{Reader, Translated, Translator};
+use crate::translate::{Translated, Translator};
 
 /// Why a session cannot go on. A mistake in a module is no such error: see [`Verdict::Wrong`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ impl Report {
             Verdict::Untyped => write!(formatter, "{file}: ok, no typed code"),
             Verdict::Confirmed => write!(formatter, "{file}: ok"),
             Verdict::Unconfirmed(missing) => {
-                write!(formatter, "{file}: ok, but the kernel could not confirm it")?;
+                write!(formatter, "{file}: no mistakes found, but some of it was not checked")?;
                 for located in missing {
                     write!(formatter, "\n{file}:{located}")?;
                 }
@@ -149,7 +149,6 @@ pub struct Session {
     runtime: Runtime<Wasmtime>,
     /// The table in which `require` finds modules.
     libraries: Root,
-    library: Library,
     /// What the definition files say about the libraries.
     definitions: Definitions,
     known: Known,
@@ -175,9 +174,8 @@ impl Session {
         host.set_compiler_options(&CompilerOptions { tier: Tier::Bytecode, ..CompilerOptions::DEFAULT })?;
         let table = host.push_table()?;
         let libraries = host.root_slot(table)?;
-        let library = Library::load().map_err(|problem| SessionError(format!("the types of the libraries: {problem}")))?;
         let definitions = Definitions::standard().map_err(|problem| SessionError(format!("the definitions of the libraries: {problem}")))?;
-        let mut session = Self { runtime, libraries, library, definitions, known: Known::default(), modules: HashSet::new(), types: Vec::new() };
+        let mut session = Self { runtime, libraries, definitions, known: Known::default(), modules: HashSet::new(), types: Vec::new() };
         for &(name, source) in MODULES.iter().chain([&SCHEME]) {
             if let Err(problem) = session.load(name, name, source, &[])? {
                 return Err(SessionError(format!("the library `{name}` does not load: {problem}")));
@@ -315,10 +313,10 @@ impl Session {
     // Types
 
     fn judge(&mut self, expanded: &ExpandedModule, file: &str, source: &str) -> Result<Verdict, SessionError> {
-        let (library, definitions, known) = (&self.library, &self.definitions, &mut self.known);
+        let (definitions, known) = (&self.definitions, &mut self.known);
         // The scope ends with the thread, whose stack has room for code that is nested as deeply as the checker allows.
         let judged = std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(Self::STACK).spawn_scoped(scope, || Judge { library, definitions, known }.judge(expanded, file));
+            let thread = std::thread::Builder::new().stack_size(Self::STACK).spawn_scoped(scope, || Judge { definitions, known }.judge(expanded, file));
             thread.map(|thread| thread.join())
         });
         match judged {
@@ -367,20 +365,17 @@ impl Judged {
 
 /// Checks one module.
 struct Judge<'s> {
-    library: &'s Library,
     definitions: &'s Definitions,
     known: &'s mut Known,
 }
 
 impl Judge<'_> {
     fn judge(self, expanded: &ExpandedModule, file: &str) -> Judged {
-        // The translation for the older checker adds the structs of the module again.
-        let mut before = self.known.clone();
-        let translated = match Translator::translate(Reader::Kernel, expanded, file, self.library.builtins(), self.known) {
+        let translated = match Translator::translate(expanded, file, self.definitions, self.known) {
             Ok(translated) => translated,
             Err(problems) => return Judged::Wrong(problems),
         };
-        let judged = match self.library.confirm(&translated.module, self.definitions) {
+        let judged = match self.definitions.clone().check_module(&translated.module) {
             Ok(confirmed) => {
                 let is_typed = translated.typed || confirmed.items > 0;
                 self.keep(expanded, &translated, Some(&confirmed));
@@ -390,23 +385,17 @@ impl Judge<'_> {
                     Judged::Untyped
                 };
             }
-            Err(Problems(problems)) if problems.iter().any(Problem::is_unsupported) => match self.check_old(expanded, file, &mut before) {
-                Ok(()) => Judged::Unconfirmed(problems.into_iter().filter(Problem::is_unsupported).collect()),
-                Err(problems) => Judged::Wrong(problems),
-            },
-            Err(Problems(problems)) => Judged::Wrong(problems),
+            Err(Problems(problems)) => {
+                let (missing, wrong): (Vec<_>, Vec<_>) = problems.into_iter().partition(Problem::is_unsupported);
+                if wrong.is_empty() {
+                    Judged::Unconfirmed(missing)
+                } else {
+                    Judged::Wrong(wrong)
+                }
+            }
         };
         self.keep(expanded, &translated, None);
         judged
-    }
-
-    /// Lets the older checker judge a module. It knows more of the language, and nothing checks its work.
-    fn check_old(&self, expanded: &ExpandedModule, file: &str, known: &mut Known) -> Result<(), Vec<Problem>> {
-        let translated = Translator::translate(Reader::Old, expanded, file, self.library.builtins(), known)?;
-        match self.library.check(&translated.module, Config::default()) {
-            Ok(_) => Ok(()),
-            Err(Problems(problems)) => Err(problems),
-        }
     }
 
     /// Keeps the types of the module's variables for the modules that import them. Without `confirmed`, only the types that are written are known.

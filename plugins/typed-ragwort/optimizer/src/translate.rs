@@ -10,10 +10,10 @@ use ragwort::host::expanded::{
     Binder, Binding, Clause, Datum, DatumId, Expression, ExpressionId, Form, Library as Origin, LocalId, Meaning, Module as Expanded, Place, Property, TableTypeId, TypeDeclaration, TypeKind, VariableSlot,
 };
 use ragwort::host::modules::{MODULES, SCHEME};
-use ragwort_typechk::builtins::Builtins;
+use ragwort_typechk::elab::Definitions;
 use ragwort_typechk::sexpr::{SExpr, SExprKind, Shape};
 use ragwort_typechk::term::{
-    Arity, Binding as Bound, FieldDecl, GlobalId, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId, VariantDecl,
+    Arity, Binding as Bound, FieldDecl, GlobalId, HandleArm, Item, Lambda, Literal, MatchArm, Module, Param, Pattern, Problem, SignatureExpr, Span, Term, TermId, TypeDecl, TypeExpr, TypeExprKind, Use, VarId, VariantDecl,
 };
 
 use crate::known::{Known, KnownField, KnownKind, KnownStruct, Part};
@@ -29,21 +29,11 @@ pub struct Translated {
     pub typed: bool,
 }
 
-/// The checker that the terms are for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reader {
-    /// The one that lets the kernel confirm a module.
-    Kernel,
-    /// The older one, which still judges what the other does not support. It has a form of its own for `and`.
-    Old,
-}
-
 pub struct Translator<'m> {
-    reader: Reader,
     expanded: &'m Expanded,
     /// The name of the module's own file.
     file: &'m str,
-    builtins: &'m Builtins,
+    definitions: &'m Definitions,
     known: &'m mut Known,
     module: Module,
     numbers: Vec<u32>,
@@ -71,7 +61,7 @@ impl<'m> Translator<'m> {
     const MAX_PARTS: u32 = 1 << 20;
 
     /// Reads `expanded`, the module in `file`, for the checker. The structs of the module are added to `known`.
-    pub fn translate(reader: Reader, expanded: &'m Expanded, file: &'m str, builtins: &'m Builtins, known: &'m mut Known) -> Result<Translated, Vec<Problem>> {
+    pub fn translate(expanded: &'m Expanded, file: &'m str, definitions: &'m Definitions, known: &'m mut Known) -> Result<Translated, Vec<Problem>> {
         let (mut uses, mut jumps) = (HashMap::new(), HashSet::new());
         for expression in expanded.expressions() {
             match expression {
@@ -90,10 +80,9 @@ impl<'m> Translator<'m> {
             module.globals[global.0 as usize].assigned = variable.assigned;
         }
         let mut translator = Self {
-            reader,
             expanded,
             file,
-            builtins,
+            definitions,
             known,
             module,
             numbers: Vec::new(),
@@ -760,6 +749,9 @@ impl<'m> Translator<'m> {
             }
             Expression::Let(bindings, body) => return self.let_term(bindings, *body, span),
             Expression::Letrec(bindings, body) => {
+                if let Some(handle) = self.handle_term(bindings, *body, span)? {
+                    return Ok(handle);
+                }
                 for binding in bindings {
                     self.bind(&binding.binder);
                 }
@@ -862,9 +854,10 @@ impl<'m> Translator<'m> {
     }
 
     fn builtin(&mut self, name: &str, span: Span) -> Read<TermId> {
-        match self.builtins.id(name) {
-            Some(id) => Ok(self.module.add(Term::Builtin(id), span)),
-            None => Err(Self::missing(span, &format!("`{name}`, which has no type"))),
+        if self.definitions.has_procedure(name) {
+            Ok(self.module.add(Term::Builtin(name.to_string()), span))
+        } else {
+            Err(Self::missing(span, &format!("`{name}`, which has no type")))
         }
     }
 
@@ -933,12 +926,6 @@ impl<'m> Translator<'m> {
             return Ok(None);
         }
         let is_and = self.is_local(other, local);
-        if is_and && self.reader == Reader::Old {
-            let test = self.term(binding.value, span)?;
-            let then = self.term(then, span)?;
-            let other = self.module.add(Term::WasFalse(test), span);
-            return Ok(Some(self.module.add(Term::If { test, then, other }, span)));
-        }
         if !is_and && !self.is_local(then, local) {
             return Ok(None);
         }
@@ -974,6 +961,77 @@ impl<'m> Translator<'m> {
         }
         let body = self.term(clause.body, span)?;
         Ok(Some(self.module.add(Term::Loop { name, bindings: bound, body }, span)))
+    }
+
+    /// Reads what `handle` expands to. Only that macro can name the private procedure `%run` of the library, so it cannot be anything else.
+    ///
+    /// ```scheme
+    /// (letrec ((handler (lambda (resumption performed value)
+    ///                     (cond ((eq? performed tag) arm) ...))))
+    ///   (%run (make-tagged-coroutine (lambda (start) (values #f #f body)) (list tag ...)) #f handler))
+    /// ```
+    fn handle_term(&mut self, bindings: &'m [Binding], body: ExpressionId, span: Span) -> Read<Option<TermId>> {
+        let expanded = self.expanded;
+        let Some([coroutine, _, _]) = self.effect_call(body, "%run") else { return Ok(None) };
+        let unknown = Self::missing(span, "this `handle`");
+        let ([binding], Some([procedure, _])) = (bindings, self.operation(*coroutine, "make-tagged-coroutine")) else { return Err(unknown) };
+        let (Expression::Lambda(start), Expression::Lambda(handler)) = (expanded.expression(self.bare(*procedure)), expanded.expression(self.bare(binding.value))) else {
+            return Err(unknown);
+        };
+        let (Some([_, _, body]), [resumption, performed, value]) = (self.operation(start.body, "values"), handler.parameters.as_slice()) else { return Err(unknown) };
+        let body = self.term(*body, span)?;
+        let mut arms = Vec::new();
+        let mut rest = handler.body;
+        while let Expression::If { test, then, other } = expanded.expression(self.bare(rest)) {
+            let Some([found, effect]) = self.operation(*test, "eq?") else { return Err(unknown) };
+            if !self.is_local(*found, performed.binder.local) {
+                return Err(unknown);
+            }
+            let effect = self.term(*effect, span)?;
+            // An arm that does not name `k` ends the body first, which has no meaning for the types.
+            let mut inner = *then;
+            if let Expression::Let(closed, next) = expanded.expression(self.bare(inner))
+                && let [closed] = closed.as_slice()
+                && self.operation(closed.value, "co/close").is_some_and(|arguments| matches!(arguments, [closed] if self.is_local(*closed, resumption.binder.local)))
+            {
+                inner = *next;
+            }
+            let Expression::Let(requests, next) = expanded.expression(self.bare(inner)) else { return Err(unknown) };
+            let mut inner = *next;
+            let [request] = requests.as_slice() else { return Err(unknown) };
+            if !self.is_local(request.value, value.binder.local) {
+                return Err(unknown);
+            }
+            let request = self.bind(&request.binder);
+            let resume = match expanded.expression(self.bare(inner)) {
+                Expression::Let(resumes, next) if let [resume] = resumes.as_slice() && self.effect_call(resume.value, "%resume").is_some() => {
+                    inner = *next;
+                    self.bind(&resume.binder)
+                }
+                _ => self.module.local("_"),
+            };
+            let place = self.span(inner, span);
+            arms.push(HandleArm { effect, value: request, resume, body: self.term(inner, span)?, span: place });
+            rest = *other;
+        }
+        Ok(Some(self.module.add(Term::Handle { body, arms }, span)))
+    }
+
+    /// Returns the arguments of a call of the procedure `name` of the library `scheme/effect`.
+    fn effect_call(&self, id: ExpressionId, name: &str) -> Option<&'m [ExpressionId]> {
+        let Expression::Call(procedure, arguments) = self.expanded.expression(self.bare(id)) else { return None };
+        match self.expanded.expression(self.bare(*procedure)) {
+            Expression::Import { module, name: Some(found), .. } if module == "scheme/effect" && found == name => Some(arguments),
+            _ => None,
+        }
+    }
+
+    /// Returns the arguments of the operation `name` of the runtime.
+    fn operation(&self, id: ExpressionId, name: &str) -> Option<&'m [ExpressionId]> {
+        match self.expanded.expression(self.bare(id)) {
+            Expression::Primitive { name: found, arguments, spread: false, .. } if found == name => Some(arguments),
+            _ => None,
+        }
     }
 
     fn lambda(&mut self, clause: &'m Clause, span: Span) -> Read<Lambda> {
@@ -1051,7 +1109,7 @@ impl<'m> Translator<'m> {
         }
     }
 
-    /// Reads the jump table of a `match` on an enum, which has an arm for each variant, as a `match`. The older checker gets a test for one variant after the other.
+    /// Reads the jump table of a `match` on an enum, which has an arm for each variant, as a `match`.
     fn switch(&mut self, index: ExpressionId, arms: &'m [ExpressionId], other: ExpressionId, span: Span) -> Read<TermId> {
         let expanded = self.expanded;
         let missing = Self::missing(span, "a jump table");
@@ -1059,28 +1117,16 @@ impl<'m> Translator<'m> {
         let ("variant-index", &[value, ty]) = (name.as_str(), arguments.as_slice()) else { return Err(missing) };
         let (Expression::Local(local), Expression::Quote(datum)) = (expanded.expression(self.bare(value)), expanded.expression(self.bare(ty))) else { return Err(missing) };
         let Datum::TableType(whole) = *expanded.datum(*datum) else { return Err(missing) };
-        let mut result = self.term(other, span)?;
-        if self.reader == Reader::Kernel {
-            let value = self.local(*local, span)?;
-            let value = self.module.add(Term::Local(value), span);
-            let mut read = Vec::with_capacity(arms.len() + 1);
-            for (position, arm) in arms.iter().enumerate() {
-                let test = self.variant_test(whole, position, span)?;
-                read.push(MatchArm { pattern: Pattern::Test(test), body: self.term(*arm, span)?, span: self.span(*arm, span) });
-            }
-            read.push(MatchArm { pattern: Pattern::Wildcard, body: result, span });
-            return Ok(self.module.add(Term::Match { value, arms: read }, span));
-        }
-        for (position, arm) in arms.iter().enumerate().rev() {
+        let other = self.term(other, span)?;
+        let value = self.local(*local, span)?;
+        let value = self.module.add(Term::Local(value), span);
+        let mut read = Vec::with_capacity(arms.len() + 1);
+        for (position, arm) in arms.iter().enumerate() {
             let test = self.variant_test(whole, position, span)?;
-            let test = self.module.add(Term::Global(test), span);
-            let value = self.local(*local, span)?;
-            let value = self.module.add(Term::Local(value), span);
-            let test = self.module.add(Term::Call(test, vec![value]), span);
-            let then = self.term(*arm, span)?;
-            result = self.module.add(Term::If { test, then, other: result }, span);
+            read.push(MatchArm { pattern: Pattern::Test(test), body: self.term(*arm, span)?, span: self.span(*arm, span) });
         }
-        Ok(result)
+        read.push(MatchArm { pattern: Pattern::Wildcard, body: other, span });
+        Ok(self.module.add(Term::Match { value, arms: read }, span))
     }
 
     /// Returns the variable with the test for the variant at `position` of the enum `whole`.
