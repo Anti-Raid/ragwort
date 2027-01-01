@@ -140,7 +140,16 @@ fn procedures_that_call_each_other_stop_when_the_fuel_is_used_up() {
         let run = "(lambda (x) (if (< x 0) ended (let ((result (p12 x))) (set! ended #t) result)))";
         local.push_str(&format!(") {run})"));
         top_level.push_str(run);
-        for source in [local, top_level] {
+        // The same with code between the procedures that fills a Wasm module after every fourth, so that some calls go to another one.
+        let mut apart = String::from("(require scheme) (define ended #f) ");
+        for (number, body) in bodies.iter().enumerate() {
+            apart.push_str(&format!("(define (p{number} x) {body})"));
+            for index in 0..if number % 4 == 3 { 100 } else { 0 } {
+                apart.push_str(&format!("(define (between{number}-{index} x) (list (p{number} x) {big} {big} {big}))"));
+            }
+        }
+        apart.push_str(run);
+        for source in [local, top_level, apart] {
             let mut loader = Loader::scheme(HEAP);
             let procedure = loader.last(&source);
             assert_eq!(call(&mut loader, &procedure, &[1], 1_000), Err(Fault::OutOfFuel), "{source}");

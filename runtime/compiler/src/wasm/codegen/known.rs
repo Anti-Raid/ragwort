@@ -82,12 +82,24 @@ pub(super) struct Code {
     pub native: Option<u32>,
     /// The most calls that a call of the native variant can lead to, with the call itself.
     pub calls: u32,
+    /// Whether the native variant has a table slot, where other Wasm modules find it.
+    pub shared: bool,
 }
 
 /// The procedure that an earlier form stores in a module variable: the clauses that a call can run, in order.
 #[derive(Clone)]
 pub(super) struct Defined {
     clauses: Vec<(Takes, Code)>,
+    /// Whether the code is in another Wasm module.
+    elsewhere: bool,
+}
+
+impl Defined {
+    /// Makes this what the next Wasm module knows of the procedure. Returns whether it can use it: a procedure with one clause, whose native variant is shared.
+    pub(super) fn leave(&mut self) -> bool {
+        self.elsewhere = true;
+        matches!(self.clauses.as_slice(), [(_, code)] if code.shared)
+    }
 }
 
 /// The function that a call runs directly.
@@ -97,6 +109,8 @@ pub(super) enum Callee {
     Own(u32),
     /// One of an earlier form.
     Earlier(Code),
+    /// A native function in another Wasm module. A call of it can lead to this many calls.
+    Elsewhere(u32),
 }
 
 pub(super) struct Known {
@@ -263,6 +277,7 @@ impl Known {
             calls += match self.native_callee(index, f, count)? {
                 (Callee::Own(callee), _) => self.calls[callee as usize],
                 (Callee::Earlier(code), _) => code.calls,
+                (Callee::Elsewhere(calls), _) => calls,
             };
             if calls > NATIVE_CALLS {
                 return None;
@@ -295,6 +310,9 @@ impl Known {
             (self.takes[clause as usize], Callee::Own(clause))
         } else {
             let defined = self.earlier.get(self.read[index].get(&f.0)?)?;
+            if defined.elsewhere {
+                return None;
+            }
             let &(takes, code) = defined.clauses.iter().find(|(takes, _)| takes.fits(count))?;
             (takes, Callee::Earlier(code))
         };
@@ -312,7 +330,7 @@ impl Known {
             for &clause in &self.clauses[function as usize] {
                 clauses.push((self.takes[clause as usize], code[clause as usize]));
             }
-            found.push((slot, Defined { clauses }));
+            found.push((slot, Defined { clauses, elsewhere: false }));
         }
         found
     }
@@ -324,12 +342,19 @@ impl Known {
         self.native_callee(index, *f, args.len())
     }
 
-    /// Returns what [`Known::direct`] does, if that function is native.
+    /// Returns what [`Known::direct`] does, if that function is native. It can also be in another Wasm module.
     pub(super) fn native_callee(&self, index: usize, f: Val, count: usize) -> Option<(Callee, usize)> {
+        if let Some(defined) = self.read[index].get(&f.0).and_then(|slot| self.earlier.get(slot))
+            && defined.elsewhere
+        {
+            let (takes, code) = defined.clauses.iter().find(|(takes, _)| takes.fits(count))?;
+            return Some((Callee::Elsewhere(code.calls), takes.positional));
+        }
         let (callee, positional) = self.direct(index, f, count)?;
         let native = match callee {
             Callee::Own(function) => self.native[function as usize],
             Callee::Earlier(code) => code.native.is_some(),
+            Callee::Elsewhere(_) => true,
         };
         if native {
             Some((callee, positional))

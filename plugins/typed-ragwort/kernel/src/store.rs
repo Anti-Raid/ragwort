@@ -1,7 +1,7 @@
 //! Storage for terms and contexts, with renaming and substitution. See `Syntax.lean`.
 
-use std::collections::HashMap;
 
+use crate::hash::HashMap;
 use crate::count::Count;
 use crate::integer::Integer;
 use crate::refusal::{Limits, Refusal};
@@ -55,10 +55,12 @@ pub struct Store {
     facts: Vec<Facts>,
     ids: HashMap<Term, TermId>,
     texts: Vec<String>,
-    text_ids: HashMap<String, TextId>,
+    text_ids: std::collections::HashMap<String, TextId>,
     /// The values of the texts that were read as integers, or nothing for a text that is none.
     pub(crate) integers: HashMap<TextId, Option<Integer>>,
     contexts: Vec<(Entry, Context)>,
+    /// For each context, the number of its variables and a context further out. With these links, [`Store::entry`] finds a variable without a walk through all that are inside of it.
+    links: Vec<(u32, Context)>,
     context_ids: HashMap<(Entry, Context), Context>,
     /// Results of [`Store::shift_from`] and [`Store::replace`]. Without them, a term with shared parts could take exponential time.
     shifted: HashMap<(TermId, u32, u32), TermId>,
@@ -72,14 +74,15 @@ impl Store {
         let mut store = Self {
             terms: Vec::new(),
             facts: Vec::new(),
-            ids: HashMap::new(),
+            ids: HashMap::default(),
             texts: Vec::new(),
-            text_ids: HashMap::new(),
-            integers: HashMap::new(),
+            text_ids: std::collections::HashMap::new(),
+            integers: HashMap::default(),
             contexts: Vec::new(),
-            context_ids: HashMap::new(),
-            shifted: HashMap::new(),
-            replaced: HashMap::new(),
+            links: Vec::new(),
+            context_ids: HashMap::default(),
+            shifted: HashMap::default(),
+            replaced: HashMap::default(),
             limits,
             depth: 0,
         };
@@ -154,7 +157,12 @@ impl Store {
 
     /// Returns whether a term has no free variables.
     pub fn is_closed(&self, term: TermId) -> bool {
-        self.facts[term.0 as usize].free == 0
+        self.free(term) == 0
+    }
+
+    /// Returns a number that is larger than the index of each free variable of a term.
+    pub fn free(&self, term: TermId) -> u32 {
+        self.facts[term.0 as usize].free
     }
 
     pub fn get(&self, id: TermId) -> Term {
@@ -269,14 +277,42 @@ impl Store {
         }
         self.step()?;
         self.contexts.push((entry, context));
+        let (size, far) = self.link(context);
+        let (far_size, farther) = self.link(far);
+        // Two links of the same length become one of twice that length.
+        let link = if size > 0 && size - far_size == far_size - self.link(farther).0 {
+            farther
+        } else {
+            context
+        };
+        self.links.push((size + 1, link));
         let id = Context(u32::try_from(self.contexts.len()).map_err(|_| Refusal::Limit)?);
         self.context_ids.insert((entry, context), id);
         Ok(id)
     }
 
+    /// Returns the number of variables of a context, and a context further out.
+    fn link(&self, context: Context) -> (u32, Context) {
+        match context.0.checked_sub(1) {
+            Some(index) => self.links[index as usize],
+            None => (0, Context::EMPTY),
+        }
+    }
+
     /// Returns the variable `index`.
     pub fn entry(&self, context: Context, index: u32) -> Option<Entry> {
-        self.entries(context).nth(index as usize)
+        let (mut size, mut far) = self.link(context);
+        let wanted = size.checked_sub(index).filter(|wanted| *wanted > 0)?;
+        let mut context = context;
+        while size > wanted {
+            context = if self.link(far).0 >= wanted {
+                far
+            } else {
+                self.contexts[context.0 as usize - 1].1
+            };
+            (size, far) = self.link(context);
+        }
+        Some(self.contexts[context.0 as usize - 1].0)
     }
 
     /// Returns the variables in scope, from the innermost one on.

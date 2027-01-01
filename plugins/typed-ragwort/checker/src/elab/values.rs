@@ -189,8 +189,9 @@ impl Definitions {
     pub(super) fn receive(&mut self, scope: &Scope, module: &Module, vars: &[VarId], values: term::TermId, body: term::TermId, hint: Option<TermId>) -> Elab<Typed> {
         if let [var] = vars {
             let layer = self.let_bindings(scope, module, &[Binding { var: *var, ty: None, value: values }])?;
-            let hint = self.below(hint, scope, 1)?;
+            let hint = self.below(hint, scope, layer.inside.depth - scope.depth)?;
             let body = self.infer(&layer.inside, Code::Term(module, body), hint)?;
+            let body = self.with_lemmas(layer.inside.depth, &layer.lemmas, body)?;
             return self.wrapped(&layer.inside, layer.values, body);
         }
         let value = self.infer(scope, Code::Term(module, values), None)?;

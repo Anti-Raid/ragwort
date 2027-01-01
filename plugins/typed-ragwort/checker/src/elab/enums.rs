@@ -151,15 +151,14 @@ impl Definitions {
         Ok(())
     }
 
-    /// Notes that the test for a variant failed, and returns what the variable is if only one variant is left. `inside` is the scope of the branch, whose innermost variable
-    /// is the proof.
-    pub(super) fn rule_out(&mut self, inside: &mut Scope, test: TermId) -> Elab<()> {
+    /// Notes that the test for a variant failed, as `proof` says, and what the variable is if only one variant is left.
+    pub(super) fn rule_out(&mut self, inside: &mut Scope, test: TermId, proof: TermId) -> Elab<()> {
         let Some((function, arguments)) = self.tested_call(inside, test)? else { return Ok(()) };
         let (Term::Var(index), [(_, value)]) = (self.kernel.store.get(function), arguments.as_slice()) else { return Ok(()) };
         let function = inside.depth - 1 - index;
         let Some(variant) = self.variant_tests.iter().find(|known| known.test == Some(function)).map(|known| known.variant) else { return Ok(()) };
         let Some(level) = self.tested_level(inside, *value) else { return Ok(()) };
-        inside.excluded.push(Excluded { level, variant, value: *value, depth: inside.depth });
+        inside.excluded.push(Excluded { level, variant, value: *value, proof, depth: inside.depth });
         let Some(whole) = self.data[variant as usize].owner else { return Ok(()) };
         let (mut left, mut proofs) = (None, Vec::new());
         for other in whole + 1..=whole + self.data[whole as usize].variants.len() as u32 {
@@ -168,7 +167,7 @@ impl Definitions {
                 let by = inside.depth - known.depth;
                 // The proof is about the value as the test had it.
                 if self.kernel.store.shift(known.value, by)? == *value {
-                    proof = Some(self.kernel.store.var(by)?);
+                    proof = Some(self.kernel.store.shift(known.proof, by)?);
                 }
             }
             match proof {

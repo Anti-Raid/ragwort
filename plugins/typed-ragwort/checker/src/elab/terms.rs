@@ -1160,7 +1160,8 @@ impl Definitions {
         let (yes, no) = (self.kernel.store.gives(test, true)?, self.kernel.store.gives(test, false)?);
         let hint = self.below(hint, scope, 1)?;
         let mut then = self.extend(scope, "", Entry::plain(Count::Erased, yes))?;
-        let fact = self.fact(&then, test, true)?;
+        let (tested, proof) = (self.kernel.store.shift(test, 1)?, self.kernel.store.var(0)?);
+        let fact = self.fact(&then, tested, true, proof)?;
         then.facts.extend(fact);
         let whole = self.read(&then, level)?;
         let (inside, fields) = if source.tested.is_none() {
@@ -1251,14 +1252,20 @@ impl Definitions {
         if left_value == right_value {
             return Err(not_absurd.into());
         }
-        // A family that is true for `left` and false for `right` turns the equation into a proof of `False`.
-        let family = self.true_only_for(left_value)?;
+        let falsum = self.falsum(left_value, proof)?;
+        Ok(Typed { term: self.add(Term::Absurd(hint, falsum))?, ty: hint, mode: Mode::Total })
+    }
+
+    /// Returns a proof of `False` from a proof that `left` is the other `Bool`.
+    pub(super) fn falsum(&mut self, left: bool, proof: TermId) -> Elab<TermId> {
+        // A family that is true for `left` and false for the other one turns the equation into a proof of `False`.
+        let family = self.true_only_for(left)?;
+        let (left, right) = (self.kernel.store.bool(left)?, self.kernel.store.bool(!left)?);
         let trivially = self.kernel.store.call(family, &[left])?;
         let refl = self.add(Term::Refl)?;
         let start = self.add(Term::The(trivially, refl))?;
         let target = self.kernel.store.call(family, &[right])?;
-        let falsum = self.add(Term::Down(target, start, proof))?;
-        Ok(Typed { term: self.add(Term::Absurd(hint, falsum))?, ty: hint, mode: Mode::Total })
+        self.add(Term::Down(target, start, proof))
     }
 
     /// Returns `statement` as a function of the variable, or nothing if it does not mention it.

@@ -85,6 +85,8 @@ When the compiler statically knows the exact closure being called (e.g., local `
 
 The caller still reads the variable. It passes the closure on as `this`, and a call that runs before the definition raises `unbound`. Code that `Auto` compiles from bytecode calls through the closure, as for an unknown procedure.
 
+A large module has several Wasm modules of code. A call of `f` from a later one is still a native call if `f` has one clause, a native variant and no optional parameters. The caller reads the table index of the variant from the list at `Window.natives`, by the function index in the closure, and makes a `call_indirect`. It checks nothing: `f` has a value, so its form has run and its variants are in the list.
+
 ---
 
 ## 3. Spilling Live Values Across GC

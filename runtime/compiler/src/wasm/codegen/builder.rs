@@ -163,6 +163,14 @@ impl Builder {
         self.code.len().saturating_add(table).saturating_add(items.saturating_mul(HELD_PER_ITEM))
     }
 
+    /// Takes the builder of a module that is complete, and leaves one for the next module of the same load, which knows the procedures of this one.
+    pub(crate) fn take(&mut self) -> Builder {
+        let mut builder = std::mem::take(self);
+        self.defined = std::mem::take(&mut builder.defined);
+        self.defined.retain(|_, defined| defined.leave());
+        builder
+    }
+
     /// Returns whether the module can import the intrinsics that a next form needs. A module without a form always can.
     pub(super) fn has_room(&self, needs: &Needs) -> bool {
         self.forms.is_empty() || self.intrinsics.has_room(needs)
@@ -646,7 +654,12 @@ impl Builder {
 
         let mut codes = Vec::with_capacity(program.functions.len());
         for (index, (regions, native)) in plan.regions.iter().zip(&plan.natives).enumerate() {
-            codes.push(Code { entry: regions[&0] - own_base, native: native.map(|native| native - own_base), calls: plan.known.native_calls(index) });
+            codes.push(Code {
+                entry: regions[&0] - own_base,
+                native: native.map(|native| native - own_base),
+                calls: plan.known.native_calls(index),
+                shared: plan.native_slots[index].is_some(),
+            });
         }
         self.defined.extend(plan.known.defined(&codes));
         self.raise = Some(plan.raise - own_base);

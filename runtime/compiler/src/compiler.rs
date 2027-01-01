@@ -227,7 +227,7 @@ impl OpenModule {
     /// Writes the module and puts it into its code cell, then starts a new one. Does nothing without a form.
     pub(crate) fn finish(&mut self, mc: &Mutation<'_>) -> Result<(), CompileError> {
         let Some(cell) = self.cell.take() else { return Ok(()) };
-        let builder = std::mem::take(&mut self.builder);
+        let builder = self.builder.take();
         let linked = builder.finish();
         // The bytes move into the arena, which charges them as it allocates.
         self.refund(mc);

@@ -526,3 +526,23 @@ fn check_deep_terms() {
         }
     }
 }
+
+/// Looking up a variable jumps over those inside of it, and has to end at the same one as a walk.
+#[test]
+fn variables_are_found_in_long_contexts() {
+    let mut kernel = empty_kernel();
+    let mut contexts = vec![Context::EMPTY];
+    for number in 0..600 {
+        // A context can go on in several ways.
+        let outside = contexts[if number % 7 == 0 { number / 2 } else { number }];
+        let ty = kernel.store.add(Term::Lit(Lit::Int(number as i64))).expect("a term");
+        contexts.push(kernel.extend(outside, ragwort_typekernel::Entry::plain(Count::Many, ty)).expect("a context"));
+    }
+    for context in contexts {
+        let entries: Vec<_> = kernel.store.entries(context).collect();
+        for (index, entry) in (0..).zip(&entries) {
+            assert_eq!(kernel.store.entry(context, index), Some(*entry));
+        }
+        assert_eq!(kernel.store.entry(context, entries.len() as u32), None);
+    }
+}

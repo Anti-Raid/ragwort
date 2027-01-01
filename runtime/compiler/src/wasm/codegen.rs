@@ -23,7 +23,7 @@ use ragwort_common_core::Fault;
 use crate::front::Request;
 use ragwort_wasm_inline::{Import, MAX_SHARED_VALUES};
 use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
-use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_SP};
+use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_SP};
 use wasm_encoder::{BlockType, ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, MemArg, MemArgTarget, TypeSection, ValType};
 
 use crate::compiler::OpenModule;
@@ -1228,18 +1228,10 @@ fn shared_raise(convention: Convention, live: Option<u32>) -> Function {
     function
 }
 
-/// Emits a raise of `fault` from a resume function, restoring `record` as `Window.frame` first if the continuation node
-/// is inside a guard so `gcc_raise_fault` lands in that guard instead of skipping it.
-fn resume_raise(convention: Convention, code: &mut wasm_encoder::InstructionSink<'_>, guarded: bool, fault: Fault) {
-    if guarded {
-        let frame_memarg = MemArg {
-            offset: u64::from(WINDOW_FRAME),
-            align: 2,
-            target: MemArgTarget::Memory(convention.paths.memory),
-            ordering: None,
-        };
-        code.global_get(convention.paths.window).local_get(0).i32_store(frame_memarg);
-    }
+/// Emits a raise of `fault` from a resume function, whose record is at the offset in local 0. The trace finds the call in that record, and a guard around the call
+/// catches the raise.
+fn resume_raise(convention: Convention, code: &mut wasm_encoder::InstructionSink<'_>, fault: Fault) {
+    convention.reopen_record(code, 0);
     convention.raise_fault(code, fault);
 }
 
@@ -1248,7 +1240,6 @@ fn resume_raise(convention: Convention, code: &mut wasm_encoder::InstructionSink
 fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<'_, '_>, flow: &Flow, index: usize, node: u32) -> Function {
     let resume = flow.nodes[node as usize].resume;
     let live_count = flow.live_in[node as usize].len() as u32;
-    let guarded = function.blocks[flow.nodes[node as usize].block as usize].guard.is_some();
     match resume {
         Resume::Pause | Resume::Caught | Resume::Cut => {
             let mut wasm = Function::new([]);
@@ -1272,7 +1263,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
             let mut code = wasm.instructions();
             if !pass_all {
                 code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-                resume_raise(convention, &mut code, guarded, Fault::ValueCount);
+                resume_raise(convention, &mut code, Fault::ValueCount);
                 code.end();
             }
             code.local_get(1);
@@ -1344,7 +1335,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
             convention.is_values(&mut code, 1);
             if count == 1 {
                 code.if_(BlockType::Empty);
-                resume_raise(convention, &mut code, guarded, Fault::Arity);
+                resume_raise(convention, &mut code, Fault::Arity);
                 code.end();
                 code.local_get(1);
             } else {
@@ -1352,7 +1343,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
                 convention.value_count(&mut code);
                 code.i64_const(count as i64).i64_ne().else_().i32_const(1).end();
                 code.if_(BlockType::Empty);
-                resume_raise(convention, &mut code, guarded, Fault::Arity);
+                resume_raise(convention, &mut code, Fault::Arity);
                 code.end();
                 // The values are the top slots, so each is at a fixed distance below `sp`.
                 let first = convention.scratch.address;

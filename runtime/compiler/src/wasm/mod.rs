@@ -458,6 +458,15 @@ impl Convention {
         code.i64_const(RECORD_TAIL as i64).i64_or().i64_store(self.memarg(RECORD_LINK, 3));
     }
 
+    /// Makes the record at offset `record`, an `i32` local, the top record again after its callee returned into it. No tail call is above it any more.
+    pub fn reopen_record(&self, code: &mut InstructionSink<'_>, record: u32) {
+        let address = self.scratch.address;
+        code.global_get(self.paths.window).local_get(record).i32_store(self.memarg(WINDOW_FRAME, 2));
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().local_tee(address).local_get(address).i64_load(self.memarg(RECORD_LINK, 3));
+        code.i64_const(!(RECORD_TAIL as i64)).i64_and().i64_store(self.memarg(RECORD_LINK, 3));
+    }
+
     /// Pushes the funcref-table index of the module's function `offset`.
     pub fn table_index(&self, code: &mut InstructionSink<'_>, offset: u32) {
         code.global_get(self.table_base).i32_const(offset as i32).i32_add();

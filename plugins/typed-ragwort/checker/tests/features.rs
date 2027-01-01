@@ -494,3 +494,13 @@ fn branches_with_different_containers() {
         ("(define: (f [c Bool] [t (Table Symbol Int)] [v (Vector Int)]) (if c t v))", "expected `(Table Symbol Int)`, got `(Vector Int)`"),
     ]);
 }
+
+/// A constant in a test can leave one way to a branch that several parts of the test lead to.
+#[test]
+fn constants_in_tests() {
+    assert_confirmed(&[
+        "(define: (f [b Bool] [c Bool]) -> Any (let* ((t (not c))) (or (and #f b) t)))",
+        "(define: (f [b Bool] [c Bool]) -> Any (let* ((t (not c)) (u (if (and #f b) 1 t))) (list u b)))",
+        "(define: (f [b Bool] [c Bool]) -> Int (if (or #t b) 1 (if (and b c) 2 3)))",
+    ]);
+}

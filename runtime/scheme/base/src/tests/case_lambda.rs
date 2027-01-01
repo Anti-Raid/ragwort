@@ -218,7 +218,7 @@ fn calls_of_top_level_procedures_find_what_the_variable_holds() {
 /// Small procedures that call each other, in each position and at each depth. A raise or a fault at the end shows the same calls in its trace on both tiers.
 #[test]
 fn small_procedures_that_call_each_other_agree_on_both_tiers() {
-    let ends = ["(list BIG)", "(raise (list 'bad BIG))", "(car BIG)", "(vector-ref (vector 1) BIG)", "(values x BIG)", "(list (error \"bad\" BIG))"];
+    let ends = ["(list BIG)", "(raise (list 'bad BIG))", "(car BIG)", "(vector-ref (vector 1) BIG)", "(values x BIG)", "(error \"bad\" BIG)"];
     let calls = ["(NEXT x)", "(let ((more (NEXT (+ x 1))))\n (list BIG more))", "(if (> BIG 5)\n (NEXT x)\n (cons BIG (NEXT 7)))"];
     let mut programs = Vec::new();
     for end in ends {
@@ -227,7 +227,7 @@ fn small_procedures_that_call_each_other_agree_on_both_tiers() {
                 for third in calls {
                     // Each chain is a module of its own: only procedures in the same Wasm module call each other natively.
                     let mut text = format!(
-                        "(define (try thunk) (guard (e (#t (if (error-object? e) (if (eq? (error-object-kind e) 'value-count) 'count (list (error-object-kind e) (error-object-irritants e) (error-object-traceback e))) (list 'raised e))))
+                        "(define (try thunk) (guard (e (#t (if (error-object? e) (list (error-object-kind e) (error-object-irritants e) (error-object-traceback e)) (list 'raised e))))
                            (call-with-values thunk list)))\n(define (p0 x)\n {end})\n"
                     );
                     for (depth, call) in [first, second, third].into_iter().enumerate() {
@@ -255,6 +255,83 @@ fn native_procedures_fill_in_optional_parameters() {
         (define (run x) (list (one x) (two x) (call-with-values (lambda () (passes x)) list) (local x)))
         (run 1)".replace("BIG", BIG);
     assert_eq!(lite::on_both(&text), "((3 none (default 2)) ((2 2 (default 1)) 2) (2 3) ((5 none) (7 none) (2 none) (3 none)))");
+}
+
+/// The code between the two groups of procedures fills a Wasm module, so the second group calls into another one. It finds the same results, errors and traces.
+#[test]
+fn procedures_call_each_other_across_wasm_modules() {
+    let mut text = String::from(
+        "(define (try thunk) (guard (e (#t (if (error-object? e) (list (error-object-kind e) (error-object-irritants e) (error-object-traceback e)) (list 'raised e)))) (call-with-values thunk list)))
+        (define (gives x) BIG)
+        (define (fails x) (if (> BIG 5) (car BIG) BIG))
+        (define (raises x) (if (> BIG 5) (raise (list 'bad BIG)) BIG))
+        (define (several x) (values x BIG))
+        (define (optional x (y 'none)) (list BIG y))
+        (define counter (let ((n 10)) (lambda (x) (set! n (+ n 1)) (list n BIG))))
+        (define (changed x) BIG)\n",
+    );
+    for index in 0..100 {
+        text.push_str(&format!("(define (between{index} x) (list (gives x) (fails x) (raises x) (several x) (optional x) (counter x) (changed x) BIG BIG))\n"));
+    }
+    text.push_str(
+        "(define (calls x)\n (let ((more (+ (gives x) (fails x) (raises x))))\n (list more BIG)))
+        (define (ends x)\n (if (> BIG 1)\n (fails BIG)\n BIG))
+        (define (ends-raises x)\n (let ((more BIG))\n (raises more)))
+        (define (takes x)\n (call-with-values (lambda () (several x)) (lambda (a b) (list b a BIG))))
+        (define (others x)\n (list (optional x) (optional x 2) (counter x) (counter x) (changed x) (try (lambda () (list (gives)))) (try (lambda () (list (gives x x))))))
+        ; These are not native themselves, as they call `changed`.
+        (define (passes-on x)
+ (let ((more (changed x)))
+ (gives (if (pair? more) 1 x))))
+        (define (passes-on-fails x)
+ (let ((more (changed x)))
+ (fails (if (pair? more) 1 x))))
+        (set! changed (lambda (x) 'new))
+        (define (run x) (list (try (lambda () (calls x))) (try (lambda () (list (calls x)))) (try (lambda () (list (ends x)))) (try (lambda () (list (ends-raises x)))) (takes x) (others x) (try (lambda () (passes-on x))) (try (lambda () (list (passes-on-fails x))))))
+        (list (run 1) (run 7))",
+    );
+    let written = lite::on_both(&text.replace("BIG", BIG));
+    assert!(written.starts_with("((((6 2)) (((6 2))) ((3)) ((3)) (2 1 2)"), "{written}");
+    assert!(written.contains("(fails \"main\" 3) (#f \"(...tail calls...)\" #f)"), "{written}");
+}
+
+/// Each body is that of a procedure that is not inlined, on a line of its own. Its error names that line on both tiers.
+#[test]
+fn errors_at_the_end_of_a_procedure_and_of_its_calls_name_it_in_the_trace() {
+    let bodies = [
+        "(error \"bad\" x)",
+        "(if (> BIG 0) (error \"bad\" BIG) 1)",
+        "(let ((y (car (list x)))) (many y) (error \"bad\" y))",
+        "(begin (spin x) (car x))",
+        "(cons BIG (spin x))",
+        "(let ((y (spin x))) (list BIG y))",
+        "(cons BIG (spin-on x))",
+        "(call-with-values (lambda () (spin x)) (lambda (a b c) (list a BIG)))",
+        "(guard (e ((symbol? e) 1)) (list (spin x)))",
+        "(guard (e ((symbol? e) 1)) (error \"bad\" x))",
+        "(cons BIG (many x))",
+    ];
+    let mut programs = Vec::new();
+    for body in bodies {
+        programs.push(
+            format!(
+                "(define many #f) (set! many (lambda (x) (values x x)))
+                (define (spin x) (if (> x 100) (values x BIG) (spin (+ x 1))))
+                (define (spin-on x) (if (> x 100) (many x) (spin-on (+ x 1))))
+                (define f #f)
+                (set! f (lambda (x)
+                  {body}))
+                (define (show x) (guard (e (#t (map (lambda (call) (list (car call) (car (cddr call)))) (error-object-traceback e))))
+                  (list (f x))))
+                (show 1)"
+            )
+            .replace("BIG", BIG),
+        );
+    }
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    for (written, body) in lite::each_on_both(&programs).iter().zip(bodies) {
+        assert!(written.contains("(f 6) (show 8)"), "{body}: {written}");
+    }
 }
 
 /// A continuation that goes back into the definition stores another closure of the same code. Its callers use the variables of the new one.

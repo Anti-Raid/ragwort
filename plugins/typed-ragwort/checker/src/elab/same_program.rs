@@ -855,6 +855,11 @@ impl<'a> Comparison<'a> {
                 let entry = Entry { value: Some(value), ..Entry::plain(Count::Many, ty) };
                 self.kernel_let(context, entry, false, value, body)
             }
+            // A proof does not exist when the program runs.
+            Term::Let(Count::Erased, ty, value, body) => {
+                let entry = Entry { value: Some(value), ..Entry::plain(Count::Erased, ty) };
+                self.below(context, entry, Meaning::Erased, body)
+            }
             Term::LetRun(Count::Many, assigned, ty, value, body) => {
                 let entry = if assigned {
                     Entry::late(ty)

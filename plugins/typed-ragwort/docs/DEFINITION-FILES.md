@@ -276,7 +276,7 @@ It uses nothing that the elaborator found out, and refuses every difference that
 | 5 | `if`, narrowing, loops, `struct:`, `Record` | **Done:** `checker/tests/features.rs` runs all test programs through both elaborators. No program gets a worse verdict, and `a_record_never_becomes_an_any` and `a_record_has_no_field_that_can_change` test the rules of section 7 |
 | 6 | `same_program` for the new elaborator | **Done:** `checker/src/elab/same_program.rs`. It writes both programs without types (`plain.rs`) and compares them. Its test makes about 16,000 wrong versions of 21 programs, and each is noticed |
 | 7 | All test programs through both, then `ragwort-optimizer` uses the new one | **Done:** no program gets a worse verdict, with the checker's own front and with the real expander (`optimizer/tests/check.rs`). The older checker and its tests are gone since |
-| 8 | Dependent types in programs: `total:`, and proofs from tests | Needs the number of a local variable in types, see below |
+| 8 | Dependent types in programs: `total:`, and proofs from tests | Needs the number of a local variable in types, see below. Section 10 comes first: the same in definition files |
 | 9 | Enums, vectors, tables, effects | Each is a file, with as little Rust as possible. **Done for enums, vectors, boxes, tables, optional and rest parameters, `case-lambda`, `guard` and effects:** `containers`, `enums`, `several_numbers_of_arguments`, `guards` and `effects` in `checker/tests/features.rs`, and the tests of the same names in `optimizer/tests/check.rs` |
 
 One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the data of an expanded module names `n`, but does not say which variable of that name it is (`core_data.rs`, `docs/EXPANDED-MODULES.md`, `ragwort::host::expanded`).
@@ -304,3 +304,79 @@ One change is needed outside of the plugin, for step 8: in `[k (Below n)]`, the 
 - *Open:* a struct inside of a list, a procedure or a `Nullable` does not become a record.
 - *Open:* a field of a record with the name of a struct. The reader of expanded modules takes it for the struct.
 - *Open:* an unnamed type variable is shown as `_` in errors.
+
+## 10. Plan: dependent types in definition files, `type-of` and `assert-type`
+
+**Step A is built, and nothing else of this.** The order is the user's wish of 2027-01-02: first the general rule and dependent types in these files, so that `type-of` needs no logic of its own.
+
+### Step A: learn from computed tests (built)
+
+If a test is computed from smaller tests, a branch learns each smaller answer that must have held. The elaborator writes the proofs (`checker/src/elab/learned.rs`), and the kernel checks them. Nothing in the kernel or in Lean changed.
+
+```scheme
+(let ((ok (and (int? x) (int? y)))) (if ok (+ x y) 0))   ; both are an Int in the first branch
+```
+
+- It goes from one simple test to the next. If only one answer can lead to the outcome, that answer holds, and what is left of the test gives the outcome. If both can, the answers that all ways share hold.
+- The proofs come from a few lemmas about `if` that the kernel checks once (`checker/src/elab/cases.rs`).
+- What a stored test such as `ok` says is found where the variable gets its value, and has a name there. So tests can be made of other stored tests to any depth.
+- Each proof is an erased variable around the code, if the code uses it. `same_program` skips these.
+- Missing a fact is no error: the branch then knows less. The search stops after 20,000 steps, since a test can have exponentially many ways. Other misses are rare: a stored test only remembers answers that narrow a variable.
+- `checker/tests/computed_tests.rs` compares 800 random branches with all ways in which the parts of their tests can turn out. In a longer run with 23,200 branches, none knew too much, and 99.5% of what holds was found.
+- Time in a release build: 0.14 s for an `and` with 150 tests, 0.03 s for 40 stored tests that are made of each other.
+
+### Step B: dependent types and dependent pairs
+
+```scheme
+(define-type (Payload [kind Symbol])
+  (if (eq? kind 'count) Int (if (eq? kind 'name) String Any)))
+(enum: Message (MakeMessage [kind Symbol] [data (Payload kind)]))
+```
+
+| Feature | Today |
+|---|---|
+| Later parameter types that use earlier arguments, `(= a b)`, `(Where ...)` | Supported |
+| A field whose type mentions an earlier field | The code allows it, without a test |
+| `if` inside of a type | Missing |
+| A field that uses a type function, as `(Payload kind)` | Missing. A declaration cannot mention definitions, so the elaborator has to write their bodies there |
+| A test that simplifies a type: once `kind` is `'count`, `(Payload kind)` is `Int` | Missing. The kernel has the step (`cast`), and the elaborator has to write it, for the type of a value and for the expected type |
+
+- `eq?`, `eqv?` and `equal?` on two symbols become something that types can compute. The kernel has the operation (`Prim::Same`).
+- **The kernel needs a small rule:** if the test `(eq? a b)` on two symbols gave `#t`, then `a = b`. It has this rule for numbers only (`equalOfTest`). Without the equation, a true `(eq? kind 'name)` does not say that `kind` is not `'count`, so a type with three or more cases stays as it is. The rule comes first in Lean, with its proof, and then in Rust.
+- A mutable field cannot be mentioned in a type, since the type could change after the test. The kernel refuses this already.
+
+### Step C: `type-of` is a definition
+
+```scheme
+(total: (type-of/any [x Any]) -> Symbol
+  (if (number? x) 'number (if (string? x) 'string ...)))
+```
+
+Step A then narrows `x` after `(eq? (type-of x) 'string)`, also if a variable holds the kind, as in `match`. No code of the checker mentions `type-of`. This step does not need the new rule.
+
+- A value that cannot be an `Any`, such as a `(Vector Int)`, keeps the type that `type-of` has today and learns nothing. Rewriting the test into `(string? x)` would refuse such programs, which are accepted now.
+- The symbols are coarse: `'number` gives a `Number`, `'table` a `(Table Any Any)` and `'pair` a `(Pair Any Any)`. `int?` and the test of a struct are still needed.
+- `type-of` is not made from a dependent pair of a symbol and a value. For the kernel, an `Any` becomes a `(Pair Any Any)` only by a program, so types could not compute with such a pair.
+- `case` becomes `(equal? t 'string)` for a clause with one name, as `match` does it. That is a change in the expander of ragwort. A clause with several names works and teaches nothing.
+
+### Step D: `assert-type`
+
+A macro of `scheme/typed`, which the checker sees as an ordinary `if`:
+
+```scheme
+(assert-type Int e)
+(the Int (let ((t e)) (if (int? t) t (rg/intr wrong-type 'assert-type t 'Int))))
+```
+
+- A table in the macro has the tests of the built-in types, and any other type `Point` uses `Point?`. `(Nullable T)` also lets `#nil` pass. A wrong test in the table is no hole, since the checker then refuses the program. A test compares the table with these files.
+- `(assert-type (List Int) x)` is refused for an `Any`, since `list?` does not say what is in the list: use `(List Any)` and check each item. Without the checker, it only tests `list?` at run time.
+- A procedure type is refused, since no test can tell.
+- `Term::Assert` in the checker goes away.
+
+### Tests
+
+- **Wrong programs are refused:** `data` used as an `Int` without a test or after another test, and a message whose data does not fit its `kind`.
+- **`type-of`** is compared with the runtime by `optimizer/tests/definitions.rs`, as each definition is. The value of a host (`external`) cannot be made there.
+- **Speed** is measured after step C, since `type-of` has about 27 cases and a large `case` asks for many of them.
+
+After this, step 8 gives the same features to programs.

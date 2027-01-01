@@ -333,13 +333,7 @@ impl Definitions {
             };
             statements.push(statement);
             let mut inside = self.extend(scope, "", Entry::plain(Count::Erased, statement))?;
-            if value.mode == Mode::Total && is_bool {
-                let fact = self.fact(&inside, term, outcome)?;
-                inside.facts.extend(fact);
-                if !outcome {
-                    self.rule_out(&mut inside, term)?;
-                }
-            } else if value.mode == Mode::Total {
+            if value.mode == Mode::Total && !is_bool {
                 let fact = self.nil_or_not(&inside, term, exposed, outcome)?;
                 inside.facts.extend(fact);
             }
@@ -347,7 +341,14 @@ impl Definitions {
                 Next::Code(code) => code.span(),
                 _ => span,
             };
-            let value = self.next(&inside, next, hint, span)?;
+            let value = if value.mode == Mode::Total && is_bool {
+                let known = self.learn(inside.clone(), term, outcome)?;
+                let hint = self.below(hint, &inside, known.scope.depth - inside.depth)?;
+                let value = self.next(&known.scope, next, hint, span)?;
+                self.with_proofs(&known, value)?
+            } else {
+                self.next(&inside, next, hint, span)?
+            };
             branches.push(Branch { scope: inside, value, span });
         }
         let result = self.joined(scope, &mut branches, 1, hint)?;
@@ -356,9 +357,9 @@ impl Definitions {
         Ok(Typed { term: self.add(Term::The(result, term))?, ty: result, mode })
     }
 
-    /// Returns the procedure and the arguments of a test, which is below the proof that is the innermost variable of `inside`.
+    /// Returns the procedure and the arguments of a test.
     pub(super) fn tested_call(&mut self, inside: &Scope, test: TermId) -> Elab<Option<(TermId, Arguments)>> {
-        let mut test = self.kernel.store.shift(test, 1)?;
+        let mut test = test;
         // A variable that holds the result of a test tells the same.
         while let Term::Var(index) = self.kernel.store.get(test) {
             match self.kernel.store.entry(inside.context, index).and_then(|entry| entry.value) {
@@ -376,10 +377,9 @@ impl Definitions {
         Ok(Some((function, list)))
     }
 
-    /// Returns what a test says about a variable if it turns out as `outcome`. `inside` is the scope of the branch, whose innermost variable is the proof.
-    pub(super) fn fact(&mut self, inside: &Scope, test: TermId, outcome: bool) -> Elab<Option<Fact>> {
+    /// Returns what a test says about a variable. `proof` says that it gave `outcome`.
+    pub(super) fn fact(&mut self, inside: &Scope, test: TermId, outcome: bool, proof: TermId) -> Elab<Option<Fact>> {
         let Some((function, mut list)) = self.tested_call(inside, test)? else { return Ok(None) };
-        let proof = self.kernel.store.var(0)?;
         let Some(&(_, value)) = list.last() else { return Ok(None) };
         let narrowed = match self.kernel.store.get(function) {
             Term::Prim(Prim::Is(base)) if outcome => {
@@ -476,7 +476,7 @@ impl Definitions {
     }
 
     /// Returns the variable that the one at `level` is another name for, or `level` itself. A `match` gives its value a name first, and tests that one.
-    fn original(&self, scope: &Scope, level: u32) -> u32 {
+    pub(super) fn original(&self, scope: &Scope, level: u32) -> u32 {
         let mut level = level;
         while let Some(value) = self.kernel.store.entry(scope.context, scope.depth - 1 - level).and_then(|entry| entry.value)
             && let Term::Var(index) = self.kernel.store.get(value)

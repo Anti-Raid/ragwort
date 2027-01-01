@@ -3578,8 +3578,8 @@ fn a_host_reads_the_trace_of_a_raised_condition() {
     for line in &lines[..64] {
         assert!(line.starts_with("  in deep"), "{deep}");
     }
-    // A value that is not a condition has no trace.
-    assert_eq!(reported("(raise 'plain)"), "uncaught: plain");
+    // So does the report of a value that is not a condition.
+    assert_eq!(reported("(raise 'plain)"), "uncaught: plain\n  at main:1");
 }
 
 #[test]
@@ -3669,7 +3669,7 @@ fn a_host_matches_on_what_was_raised() {
     // `-` is a `case-lambda` of the prelude, and a call with no arguments is integrated by a trial, so the trace has its frame.
     let rendered = reported("(-)");
     assert!(rendered.starts_with("error: wrong number of arguments (got 0)\n  in - [inlined] (scheme/number:"), "{rendered}");
-    assert_eq!(reported("(raise 'plain)"), "uncaught: plain");
+    assert_eq!(reported("(raise 'plain)"), "uncaught: plain\n  at main:1");
     // Each procedure in progress has a line of the trace.
     let rendered = reported("(define (f x) (+ 1 (car x))) (define (g x) (+ 1 (f x))) (+ 1 (g 5))");
     assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in f [inlined] (main:1)\n  in g [inlined] (main:1)\n  at main:1");

@@ -256,6 +256,14 @@ impl Plain {
             if self.is_local(body, var) {
                 return Ok(value);
             }
+            // A branch that several places could reach, if constants leave only one of them.
+            if let (Node::Lambda(params, branch), Node::Call(function, arguments)) = (self.get(value), self.get(body))
+                && params.is_empty()
+                && arguments.is_empty()
+                && self.is_local(*function, var)
+            {
+                return Ok(*branch);
+            }
             if let Some(made) = self.kept(var, value, body)? {
                 return Ok(made);
             }

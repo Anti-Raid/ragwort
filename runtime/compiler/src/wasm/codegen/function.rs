@@ -1133,8 +1133,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let clause = self.helper(Helper::Path(ragwort_wasm_inline::Helper::CaseTarget(args.len() as u32))).expect("a helper of one value");
         code.local_get(procedure).call(clause).i32_wrap_i64().local_tee(entry).i32_eqz().br_if(1).end();
         code.local_get(entry);
-        code.i32_const(2).i32_shl().global_get(self.convention.paths.window).i32_load(self.memarg32(u64::from(WINDOW_NATIVES))).i32_add();
-        code.i32_load(self.memarg32(0)).local_tee(status);
+        self.native_slot(code);
+        code.local_tee(status);
         code.i32_eqz().br_if(0);
         // The callee may collect, and the values that this function still needs are only in its locals.
         self.convention.paths.keep(code, &self.keep);
@@ -1206,6 +1206,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.return_call(match callee {
                 Callee::Own(function) => self.plan.regions[function as usize][&0],
                 Callee::Earlier(callee) => self.plan.own_base + callee.entry,
+                Callee::Elsewhere(_) => return Err(CompileError::InvalidIrFound("a direct call of a function in another Wasm module")),
             });
             return Ok(());
         }
@@ -1223,10 +1224,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some((callee, positional)) = self.plan.known.native_callee(self.index, f, args.len()) else {
             return Err(CompileError::InvalidIrFound("a native function that ends in a call of one that is not"));
         };
-        let native = self.native_variant(callee)?;
         let result = self.wide;
-        self.push_arguments(code, f, args, positional);
-        code.call(native).local_tee(result);
+        self.call_native_variant(code, callee, f, args, positional)?;
+        code.local_tee(result);
         code.i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         // The export call clears the last-error word, which the caller reads.
         self.convention.paths.last_error(code);
@@ -1237,13 +1237,29 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(())
     }
 
-    /// Returns the function index of the native variant of `callee`.
-    fn native_variant(&self, callee: Callee) -> Result<u32, CompileError> {
+    /// Emits a Wasm `call` of the native variant of `callee`, with the parameters that [`Emitter::push_arguments`] pushes.
+    fn call_native_variant(&self, code: &mut InstructionSink<'_>, callee: Callee, f: Val, args: &[Val], positional: usize) -> Result<(), CompileError> {
+        self.push_arguments(code, f, args, positional);
         let native = match callee {
             Callee::Own(function) => self.plan.natives[function as usize],
             Callee::Earlier(callee) => callee.native.map(|native| self.plan.own_base + native),
+            Callee::Elsewhere(_) => {
+                // The form that made the closure has run, so its native variant is in the list.
+                self.convention.paths.object_address(code, self.local(f));
+                code.i32_load(self.memarg32(u64::from(WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC))));
+                self.native_slot(code);
+                code.call_indirect(self.convention.table, self.convention.types.calls[positional]);
+                return Ok(());
+            }
         };
-        native.ok_or(CompileError::InvalidIrFound("a native call of a function with no native variant"))
+        code.call(native.ok_or(CompileError::InvalidIrFound("a native call of a function with no native variant"))?);
+        Ok(())
+    }
+
+    /// Replaces the table slot of a function on the stack with that of its native variant, or 0 if it has none.
+    fn native_slot(&self, code: &mut InstructionSink<'_>) {
+        code.i32_const(2).i32_shl().global_get(self.convention.paths.window).i32_load(self.memarg32(u64::from(WINDOW_NATIVES))).i32_add();
+        code.i32_load(self.memarg32(0));
     }
 
     /// Pushes the parameters of a direct call: the closure `f`, `args`, and `Value::UNSUPPLIED` for each omitted optional
@@ -1266,13 +1282,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some((callee, positional)) = self.plan.known.native_call(self.index, inst) else {
             return Err(CompileError::InvalidIrFound("a call that splits no block"));
         };
-        let native = self.native_variant(callee)?;
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Err(CompileError::InvalidIrFound("a native call that is no call")) };
         let result = self.wide;
         // The callee may collect, and the values that this function still needs are only in its locals.
         self.convention.paths.keep(code, &self.keep);
-        self.push_arguments(code, *f, args, positional);
-        code.call(native);
+        self.call_native_variant(code, callee, *f, args, positional)?;
         let returned_all = matches!(inst, Inst::Call { dst, .. } if index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst));
         self.release_returned(code, result, returned_all);
         code.local_get(result).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
@@ -1476,9 +1490,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
-                if !tail {
-                    self.note_site(code);
-                }
+                self.note_site(code);
                 self.push_guard_records(code);
                 code.local_get(self.local(*value));
                 self.convention.control_call(code, Control::Raise);
@@ -1488,9 +1500,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
-                if !tail {
-                    self.note_site(code);
-                }
+                self.note_site(code);
                 self.push_guard_records(code);
                 code.local_get(self.local(*value)).local_get(self.local(*trace));
                 self.convention.control_call(code, Control::RaiseAgain);

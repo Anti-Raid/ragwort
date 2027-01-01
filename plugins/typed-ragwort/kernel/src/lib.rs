@@ -21,6 +21,7 @@ mod compare;
 mod count;
 mod declare;
 mod evaluate;
+mod hash;
 mod integer;
 mod kernel;
 mod module;

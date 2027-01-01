@@ -6,6 +6,7 @@ use ragwort_typekernel::{Base, Count, Ctor, Data, Entry, Lit, Mode, Place, Refus
 
 use super::conditions::Next;
 use super::effects::KernelType;
+use super::learned::Lemma;
 use super::same_program::Done;
 use super::terms::{ArmSource, Argument, Branch, Code};
 use super::{DataForm, DataNames, Definitions, Elab, Failure, Name, NativeForm, Scope, TypeName, Typed, VariantNames};
@@ -46,6 +47,8 @@ pub(super) struct Layer {
     declared: Vec<TermId>,
     /// The values of a `let`, or the assignments of a `letrec`, for [`Definitions::wrapped`].
     pub(super) values: Vec<(Typed, bool)>,
+    /// What the tests among the values say. The proofs are variables after the values.
+    pub(super) lemmas: Vec<Lemma>,
 }
 
 impl Definitions {
@@ -408,7 +411,7 @@ impl Definitions {
 
     fn field_types(&mut self, fields: &[FieldDecl]) -> Elab<Vec<TermId>> {
         // A type in a declaration cannot mention definitions.
-        let scope = Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), context: ragwort_typekernel::Context::EMPTY, depth: 0 };
+        let scope = Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), stored: Vec::new(), context: ragwort_typekernel::Context::EMPTY, depth: 0 };
         let mut types = Vec::with_capacity(fields.len());
         for field in fields {
             types.push(self.written(&scope, &field.ty)?);
@@ -1048,6 +1051,7 @@ impl Definitions {
         let hint = self.below(hint, scope, inside.depth - scope.depth)?;
         let mut value = self.infer(&inside, Code::Term(module, rest), hint)?;
         for layer in layers.into_iter().rev() {
+            value = self.with_lemmas(layer.inside.depth, &layer.lemmas, value)?;
             value = self.wrapped(&layer.inside, layer.values, value)?;
             if layer.declared.is_empty() {
                 continue;
@@ -1082,7 +1086,15 @@ impl Definitions {
             inside = self.extend_as(&inside, &variable.name, Some(binding.var), entry)?;
             bound.push((value, variable.assigned));
         }
-        Ok(Layer { depth: scope.depth, inside, declared: Vec::new(), values: bound })
+        let mut lemmas = Vec::new();
+        let around = inside.clone();
+        for (level, (value, assigned)) in (scope.depth..).zip(&bound) {
+            let ty = self.exposed(&around, value.ty)?;
+            if value.mode == Mode::Total && !assigned && matches!(self.kernel.store.get(ty), Term::Base(Base::Bool)) {
+                self.describe_test(&mut inside, level, &mut lemmas)?;
+            }
+        }
+        Ok(Layer { depth: scope.depth, inside, declared: Vec::new(), values: bound, lemmas })
     }
 
     /// The variables exist from the start and get their values in order, as by `letrec*`.
@@ -1117,7 +1129,7 @@ impl Definitions {
             steps.push((self.assign(&inside, variable, Code::Term(module, binding.value))?, false));
             inside = self.extend(&inside, "", Entry::plain(Count::Many, void))?;
         }
-        Ok(Layer { depth: scope.depth, inside, declared: types, values: steps })
+        Ok(Layer { depth: scope.depth, inside, declared: types, values: steps, lemmas: Vec::new() })
     }
 
     /// If `body` raises a value, which can be anything, the result is that of `handler`.

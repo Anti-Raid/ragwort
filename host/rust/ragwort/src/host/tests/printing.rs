@@ -51,8 +51,11 @@ fn the_runtime_names_its_own_objects_as_the_vm_does() {
 
 #[test]
 fn the_runtime_renders_raised_errors_as_the_vm_does() {
-    for source in ["(rg/intr raise 'plain)", "(rg/intr raise (rg/intr make-error \"boom\" 1 \"two\"))", "(rg/intr string-ref \"abc\" 10)"] {
-        assert_eq!(printed(source, PrintMode::Write), printed_on_vm(source, PrintMode::Write), "{source}");
+    let fault = "(rg/intr string-ref \"abc\" 10)";
+    assert_eq!(printed(fault, PrintMode::Write), printed_on_vm(fault, PrintMode::Write));
+    // The VM left out the place of a raise at the end of the code.
+    for source in ["(rg/intr raise 'plain)", "(rg/intr raise (rg/intr make-error \"boom\" 1 \"two\"))"] {
+        assert_eq!(printed(source, PrintMode::Write), format!("{}\n  at main:1", printed_on_vm(source, PrintMode::Write)), "{source}");
     }
     // The VM inlines `inner` and `outer` into the top-level form, and so does the runtime's own compile.
     let nested = "(define (inner x) (rg/intr string-ref x 10))\n(define (outer x) (rg/intr string-append \"a\" (inner x)))\n(outer \"abc\")";

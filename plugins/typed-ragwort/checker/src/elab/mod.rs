@@ -6,11 +6,13 @@
 //! This is next to the older `elaborate`, which stays until this one can do the same. So far it only checks the definition files themselves.
 
 mod clauses;
+mod cases;
 mod conditions;
 mod effects;
 mod enums;
 mod holes;
 mod items;
+mod learned;
 mod library;
 mod plain;
 mod program;
@@ -81,6 +83,8 @@ struct Scope {
     facts: Vec<Fact>,
     /// The variants that tests ruled out.
     excluded: Vec<Excluded>,
+    /// What the stored tests say, see `learned.rs`.
+    stored: Vec<learned::StoredFact>,
     context: Context,
     depth: u32,
 }
@@ -99,8 +103,9 @@ struct Fact {
 struct Excluded {
     level: u32,
     variant: u32,
-    /// The tested value, for which the innermost of `depth` variables is the proof.
+    /// The tested value, and the proof that the test failed. Both are below `depth` variables.
     value: TermId,
+    proof: TermId,
     depth: u32,
 }
 
@@ -242,6 +247,8 @@ pub struct Narrow {
 pub struct Definitions {
     kernel: Kernel,
     scope: Scope,
+    /// The lemmas about `if`, once they are defined.
+    cases: Option<cases::CaseLemmas>,
     names: HashMap<String, Name>,
     types: HashMap<String, TypeName>,
     data: Vec<DataNames>,
@@ -358,7 +365,8 @@ impl Definitions {
     pub fn new() -> Self {
         Self {
             kernel: Kernel::new(Self::LIMITS),
-            scope: Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), context: Context::EMPTY, depth: 0 },
+            scope: Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), stored: Vec::new(), context: Context::EMPTY, depth: 0 },
+            cases: None,
             names: HashMap::new(),
             types: HashMap::new(),
             data: Vec::new(),
@@ -398,6 +406,10 @@ impl Definitions {
 
     /// Adds the definitions of a file. The kernel checks each one, except for the trusted forms.
     pub fn load(&mut self, source: &str) -> Result<(), Problem> {
+        if self.cases.is_none() {
+            self.start_item();
+            self.define_cases().map_err(|failure| self.as_problem(failure, Span::default()))?;
+        }
         for item in Item::read_all(source)? {
             self.holes.clear();
             self.start_item();
@@ -933,7 +945,7 @@ impl Definitions {
         let mut ctors = Vec::with_capacity(variants.len());
         for variant in variants {
             // A type in a declaration cannot mention definitions, so this scope has none.
-            let mut inside = Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), context: Context::EMPTY, depth: 0 };
+            let mut inside = Scope { locals: Vec::new(), facts: Vec::new(), excluded: Vec::new(), stored: Vec::new(), context: Context::EMPTY, depth: 0 };
             for var in type_vars {
                 inside = self.extend(&inside, var, Entry::plain(Count::Erased, sort))?;
             }

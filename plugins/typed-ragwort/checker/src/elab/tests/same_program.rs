@@ -7,6 +7,7 @@ use crate::term::Module;
 
 /// Every form that the elaborator knows, with two parts of the same type wherever that is possible. The kernel cannot tell those apart.
 const PROGRAMS: &[&str] = &[
+    "(define: (f [x Any] [y Any]) -> Int (let* ((a (and (int? x) (int? y))) (ok (and a (< x y)))) (if ok (+ x y) 0)))",
     "(define (v) (values 1 2)) (define: (f [x Int] [y Int]) -> Any (list (call-with-values v (lambda (a . r) (list a r x))) (call-with-values v (lambda (a b . r) (list b a r y)))))",
     "(define (v) (values 1 2)) (define: (f) -> (List Any) (call-with-values v list))",
     "(define (v) (values 1 2)) (define (w) (values 1 2)) (define (g a b) a) (define (h a b) b) (define: (f) -> Any (list (call-with-values v g) (call-with-values w h)))",
@@ -137,6 +138,8 @@ impl Damage {
     /// Returns whether a part of a term exists when the program runs.
     fn runs(term: Term, index: usize) -> bool {
         match term {
+            // A proof with a name
+            Term::Let(Count::Erased, ..) => index == 2,
             Term::The(..) | Term::Up(..) | Term::Lam(..) | Term::Let(..) | Term::LetRun(..) | Term::LetRec(..) | Term::Declare(..) => index > 0,
             Term::Down(..) => index == 1,
             Term::Ite(..) => matches!(index, 0 | 2 | 4),
@@ -273,6 +276,12 @@ impl Damage {
                     Some(branch) if arguments == "done" => branch.to_string(),
                     _ => format!("(call {function} {arguments})"),
                 };
+            }
+            Term::Let(Count::Erased, _, _, body) => {
+                names.push("erased".to_string());
+                let body = self.text(body, names);
+                names.pop();
+                return body;
             }
             Term::Let(_, _, value, body) | Term::LetRun(_, false, _, value, body) if matches!(self.store.get(value), Term::Body(..)) => {
                 let value = self.text(value, names);

@@ -1,8 +1,9 @@
 //! The state of a check.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::evaluate::Depth;
+use crate::hash::HashMap;
 use crate::module::Module;
 use crate::poly::{Poly, SumOf};
 use crate::refusal::{Limits, Refusal};
@@ -45,7 +46,7 @@ pub struct Kernel {
 
 impl Kernel {
     pub fn new(limits: Limits) -> Self {
-        Self { store: Store::new(limits), module: Module::default(), memory: HashMap::new(), sums: HashMap::new(), values: HashMap::new(), used: HashSet::new() }
+        Self { store: Store::new(limits), module: Module::default(), memory: HashMap::default(), sums: HashMap::default(), values: HashMap::default(), used: HashSet::new() }
     }
 
     /// Forgets all answers. Some of them can change when new data types are known.

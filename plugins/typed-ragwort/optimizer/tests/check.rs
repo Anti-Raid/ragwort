@@ -285,6 +285,22 @@ fn tests_narrow_the_variables_of_definitions() {
     }
 }
 
+/// A branch learns from a test that other tests are in, also in the form that the macros of a real module give it.
+#[test]
+fn stored_tests_narrow_in_real_modules() {
+    let mut session = session();
+    let source = typed(
+        "(define: (sum [x Any] [y Any]) -> Int
+           (define both (and (int? x) (int? y)))
+           (let ([small (and both (< x y))]) (cond [small (+ x y)] [both (- x y)] [else -1])))
+         (define: (size [x Any]) -> Int (let ([other (not (or (string? x) (symbol? x)))] [text (and (string? x) #t)]) (cond [other 0] [text (string-length x)] [else 1])))
+         (if (equal? (list (sum 1 2) (sum 5 2) (sum 1 \"a\") (size \"abc\") (size 'a) (size 5)) '(3 3 -1 3 1 0)) (void) (error \"wrong\"))",
+    );
+    let report = session.add("lib", "lib.rg", &source).expect("a report");
+    assert_eq!(report.verdict, Verdict::Confirmed, "{report}");
+    reports(&mut session, &typed("(define: (f [x Any] [y Any]) -> Int (let ([ok (or (int? x) (int? y))]) (if ok x 0)))"), &["expected `Int`, got `Any`"]);
+}
+
 /// A variable that a test narrows must keep its value, also if a continuation gives its definition another one. That holds for a variable of a `let`, so the checker and the
 /// compiler have to agree on which definitions are one: `Module::letrec` here, and `entangled` in the compiler.
 #[test]
